@@ -16,7 +16,8 @@
 //!   the finalized blocks from `GetBlocksByRange` and the split point from `GetChainHead`.
 //!   With cl-chain's `BlocksByRange` it is the source of our BeaconBlocksByRange v2 answers
 //!   ([`IpcBlocks`], [`crate::rpc::blocks`]), and alone, through `GetBlocksByHead`, of our
-//!   BeaconBlocksByHead v1 answers ([`crate::rpc::blocks_head`]); without it cl-p2p
+//!   BeaconBlocksByHead v1 answers ([`crate::rpc::blocks_head`]), and the payload envelopes
+//!   unless `serve_envelopes` is false; without it cl-p2p
 //!   does not listen for BlocksByRange, and every BlocksByHead request is an empty
 //!   success. The finalized part of a DataColumnSidecarsByRange v1 answer comes from its
 //!   `GetDataColumnsByRange` ([`crate::rpc::store_columns`]); without it cl-chain serves the

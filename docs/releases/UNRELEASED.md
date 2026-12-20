@@ -3,6 +3,10 @@
 Operator-visible behavior changes land here during the development cycle and
 are folded into `docs/releases/vX.Y.Z.md` at release time.
 
+## cl-p2p: payload envelope protocols served with a store
+
+A cl-p2p with `store_socket` and `store_uid` listens for `execution_payload_envelopes_by_range/1` and `execution_payload_envelopes_by_root/1` unless `[p2p] serve_envelopes` is false. `serve_envelopes = true` without a store is still refused. Without a store the two ids stay unregistered.
+
 ## cl-p2p: inbound cap per /24, reserved outbound slots, column fetch from more than one /24
 
 cl-p2p admits at most 16 inbound connections from one IPv4 /24 or IPv6 /48. Inbound peers cannot take the 32 reserved outbound slots. A custody-column request prefers a peer from a /24 or /48 that has not yet served that block, when such a peer is connected.
@@ -11,8 +15,8 @@ cl-p2p admits at most 16 inbound connections from one IPv4 /24 or IPv6 /48. Inbo
 
 - `cl-p2p` serves `RequestPayloadEnvelopesByRange` on `ethswarm.p2p.v1`. The caller names the
   peer. A count above 128 is a contract violation, and no peer is asked. A missing envelope is a
-  legal answer. Inbound serving of `execution_payload_envelopes_by_range/1` stays off unless
-  `serve_envelopes` is on. Give the method to `cl-sync` in the `[methods]` table of
+  legal answer. Inbound serving of `execution_payload_envelopes_by_range/1` follows the store
+  and `serve_envelopes`. Give the method to `cl-sync` in the `[methods]` table of
   `/etc/ethswarm/cl-p2p.toml`.
 
 ## Beacon API: debug state SSZ on loopback

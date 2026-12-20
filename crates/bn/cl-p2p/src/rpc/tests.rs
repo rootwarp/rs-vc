@@ -1734,7 +1734,7 @@ async fn envelopes_by_range_need_a_responder() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The protocols that are off by default
+// The protocols that a swarm without their responders does not listen for
 
 /// The guard: the protocols the spec makes MUST-support that are served only with their responders.
 /// To serve one always means to take it off this list, off [`Unsupported`] and out of the README's

@@ -11,7 +11,7 @@
 //! stub that runs the `ipc` contract layer and then answers `UNIMPLEMENTED`. `RequestPayloadEnvelopesByRoot` dials
 //! `execution_payload_envelopes_by_root/1`. `RequestPayloadEnvelopesByRange` dials
 //! `execution_payload_envelopes_by_range/1`. The service listens for either id
-//! only with `serve_envelopes` in its config.
+//! with a store, unless `serve_envelopes` is false.
 //! `tests/contract.rs` runs the
 //! contract suite against it, in process and over a Unix socket.
 //!

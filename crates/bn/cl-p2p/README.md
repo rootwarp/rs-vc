@@ -44,7 +44,7 @@ chain_uid = 990                         # the UID of ethswarm-chain
 discv5_uid = 992                        # the UID of ethswarm-discv5
 store_socket = "/run/ethswarm/cl-store/cl-store.sock"
 store_uid = 995                         # the UID of ethswarm-store
-serve_envelopes = true
+# serve_envelopes = false               # optional: on with the store; true needs the store
 # listen = ["/ip4/0.0.0.0/tcp/9000", "/ip4/0.0.0.0/udp/9001/quic-v1"]
 # chain_socket = "/run/ethswarm/cl-chain/cl-chain.sock"
 # discv5_socket = "/run/ethswarm/cl-discv5/cl-discv5.sock"
@@ -122,10 +122,11 @@ open streams per connection, so the peer's two and our two never take each other
 a peer's third concurrent stream is reset. Those, plus `BeaconBlocksByRange` v2 (only with the
 store socket), `BeaconBlocksByHead` v1, `BeaconBlocksByRoot` v2 and the column protocols
 `DataColumnSidecarsByRange` v1 and
-`DataColumnSidecarsByRoot` v1, are the only protocols offered by default: any other fails
-multistream-select negotiation. With `serve_envelopes` in `[p2p]`, the MUST-support
-`ExecutionPayloadEnvelopesByRange` v1 and `ExecutionPayloadEnvelopesByRoot` v1 are offered too (see
-[Deviations](#the-execution-payload-envelope-protocols-off-by-default)).
+`DataColumnSidecarsByRoot` v1, are the only protocols offered without a store: any other fails
+multistream-select negotiation. With a store, the MUST-support
+`ExecutionPayloadEnvelopesByRange` v1 and `ExecutionPayloadEnvelopesByRoot` v1 are offered too,
+unless `serve_envelopes = false` (see
+[Deviations](#the-execution-payload-envelope-protocols-not-listened-for-without-a-store)).
 
 - **Status**: sent first on every connection we dial, and answered on every one. A peer
   Status with another fork digest, or another finalized root at our finalized epoch, gets
@@ -312,10 +313,9 @@ multistream-select negotiation. With `serve_envelopes` in `[p2p]`, the MUST-supp
   does, and books one token per root named in its own bucket. Without the store socket every
   request is an empty success.
 - **ExecutionPayloadEnvelopesByRange v1** (`rpc::envelopes_range`; `gloas/p2p-interface.md`
-  L1396): off by default. `serve_envelopes = true` in `[p2p]` turns it on and needs the store
-  socket. Set it only when cl-store and cl-chain give their envelope calls to cl-p2p: cl-chain
-  mounts them in node mode. When it is off, cl-p2p does not listen for the protocol and makes no
-  envelope call. cl-store serves the range below its finalized slot, and cl-chain serves the rest
+  L1396): on with the store socket. `serve_envelopes = false` in `[p2p]` turns it off.
+  `serve_envelopes = true` without the store is refused. When it is off, cl-p2p does not listen
+  for the protocol and makes no envelope call. cl-store serves the range below its finalized slot, and cl-chain serves the rest
   for the chain of its head. A block has a chunk only if its payload is on that chain. An answer ends
   before a block whose payload is on the chain and whose envelope is not stored. If that is the first
   one, the answer is `3`, because an empty success would say that the block has no payload. A `count`
@@ -414,7 +414,7 @@ Metrics, on the same registry as the peer metrics (`rpc::metrics::RpcMetrics`):
 - `rpc_inbound_unsupported_total{protocol}`: peers' proposals of a protocol we leave
   unregistered, refused at negotiation; counted only with `rpc::unsupported::layer` in the
   tracing subscriber (see
-  [Deviations](#the-execution-payload-envelope-protocols-off-by-default)).
+  [Deviations](#the-execution-payload-envelope-protocols-not-listened-for-without-a-store)).
 
 Every received Goodbye logs one `goodbye_received` line (`peer`, `reason`, `status_valid`,
 `direction`, `unix_ms`) and emits one `ControlEvent::GoodbyeReceived`; every sent one logs
@@ -716,12 +716,13 @@ The spec makes each node serve the blocks of the serve window. A node without `s
 devnet tools) has no blocks to serve, so it does not listen for `BeaconBlocksByRange` v2
 (#1858). It answered `3` to each request before, and a peer can ban a node for that.
 
-### The execution payload envelope protocols off by default
+### The execution payload envelope protocols not listened for without a store
 
-[6.19b] closed the deviation of [3.14] that these protocols are not served: `serve_envelopes` turns
-on a responder for both (#1553, #1609). It is off by default, because it needs
-the `[methods]` of cl-chain and cl-store for it. The protocols are MUST-support,
-so this entry stays until the default is on:
+[6.19b] closed the deviation of [3.14] that these protocols are not served (#1553, #1609). A
+cl-p2p with `store_socket` serves both. A node without `store_socket` (the
+devnet tools) has no envelopes to serve, so it does not listen for either id. `serve_envelopes =
+false` does the same on a node that has a store. The protocols are MUST-support,
+so this entry stays for a node that does not listen:
 
 - `/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy`:
   `gloas/p2p-interface.md` (consensus-specs v1.7.0-beta.4, §ExecutionPayloadEnvelopesByRange
@@ -737,7 +738,7 @@ so this entry stays until the default is on:
   requests of these payload envelopes" (L1489–1491), and "MUST respond with at least one
   payload envelope, if they have it" (L1493).
 
-While the setting is off, cl-p2p listens for neither id, so a peer's request fails
+While they are not listened for, a peer's request fails
 multistream-select negotiation (`phase0` L187–196): the answer to the proposal is `na`, no handler
 sees a stream, and the connection stays up. Our own requests still dial
 `execution_payload_envelopes_by_root/1` and
@@ -753,8 +754,9 @@ the count is taken from that event: `rpc::unsupported::layer(metrics)` is a `tra
 owner adds to its subscriber (without it the counter stays at 0). It enables that one debug
 event for itself only, and its label set is the two names above, whatever a peer proposes.
 
-`rpc::tests::unsupported_ids_stay_unregistered` lists the two ids. A change that serves them by
-default takes them off that list, `rpc::unsupported` and this section together. BeaconBlocksByHead v1 was listed here too until [6.42] (#230) served it (see
+`rpc::tests::unsupported_ids_stay_unregistered` lists the two ids. A change that listens for them
+on every swarm, including one without a store, takes them off that list, `rpc::unsupported` and
+this section together. BeaconBlocksByHead v1 was listed here too until [6.42] (#230) served it (see
 BeaconBlocksByHead v1 above).
 
 ## m2a-session

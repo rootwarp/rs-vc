@@ -9,7 +9,7 @@
 //! discv5_uid = 992                                       # the UID of ethswarm-discv5
 //! store_socket = "/run/ethswarm/cl-store/cl-store.sock"  # optional, with store_uid
 //! store_uid = 994                                        # the UID of ethswarm-store
-//! serve_envelopes = false                                # optional: needs store_socket
+//! serve_envelopes = false                                # optional: on with a store; needs store_socket
 //! gossip_topics = "/etc/ethswarm/gossip-topics.toml"     # optional, this default
 //! state_dir = "/var/lib/ethswarm-p2p"                    # optional, this default
 //! target_peers = 32                                      # optional: 1 to 32, our dials
@@ -40,14 +40,16 @@
 //!   connection caps do not apply to them.
 //! - **`store_socket`** and **`store_uid`** (both or neither): cl-store's socket and the UID its
 //!   server must run as. With them cl-p2p serves BeaconBlocksByRange v2 from cl-store's
-//!   finalized blocks and cl-chain's above them ([`crate::rpc::blocks`]), and BeaconBlocksByHead
-//!   v1 from cl-store's parent walk ([`crate::rpc::blocks_head`]); without them
+//!   finalized blocks and cl-chain's above them ([`crate::rpc::blocks`]), BeaconBlocksByHead
+//!   v1 from cl-store's parent walk ([`crate::rpc::blocks_head`]), and the payload envelopes
+//!   unless `serve_envelopes` is false; without them
 //!   cl-p2p does not listen for BlocksByRange, and every BlocksByHead request is an empty
 //!   success.
 //! - **`serve_envelopes`**: serves ExecutionPayloadEnvelopesByRange v1
 //!   ([`crate::rpc::envelopes_range`]) and ExecutionPayloadEnvelopesByRoot v1
-//!   ([`crate::rpc::envelopes_root`]). Set it only when cl-store and cl-chain serve their envelope
-//!   calls to cl-p2p. When it is off, cl-p2p listens for neither protocol and makes no such call.
+//!   ([`crate::rpc::envelopes_root`]). With a store it is on unless the table sets it false.
+//!   `true` without a store is refused. When it is off, cl-p2p listens for neither protocol and
+//!   makes no such call.
 //! - **`mode`** is the IP rule of the candidates' addresses (`p2p_wire::ip::ip_rule`), the
 //!   rule of cl-discv5's `mode`: give both the same value. The static peers do not obey it.
 //! - **`asn_table`** and **`asn_table_sha256`** (both or neither): the pinned prefix-to-AS file
@@ -116,7 +118,7 @@ struct P2pTable {
     store_socket: Option<PathBuf>,
     store_uid: Option<u32>,
     #[serde(default)]
-    serve_envelopes: bool,
+    serve_envelopes: Option<bool>,
     gossip_topics: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     target_peers: Option<usize>,
@@ -147,7 +149,8 @@ pub struct P2pSettings {
     pub discv5_socket: PathBuf,
     /// The UID cl-discv5 runs as.
     pub discv5_uid: u32,
-    /// Whether the payload envelopes are served: only with [`Self::store`].
+    /// Whether the payload envelopes are served: on with [`Self::store`] unless the table
+    /// turns them off.
     pub serve_envelopes: bool,
     /// The configured gossip topics.
     pub topics: TopicList,
@@ -256,7 +259,8 @@ impl P2pSettings {
             (Some(_), None) => return Err(key("store_uid", together)),
             (None, Some(_)) => return Err(key("store_socket", together)),
         };
-        if raw.serve_envelopes && store.is_none() {
+        let serve_envelopes = raw.serve_envelopes.unwrap_or(store.is_some());
+        if serve_envelopes && store.is_none() {
             return Err(key("serve_envelopes", "needs store_socket and store_uid"));
         }
         let chain_uid = raw.chain_uid.ok_or(P2pConfigError::Missing("chain_uid"))?;
@@ -326,7 +330,7 @@ impl P2pSettings {
             chain_uid,
             discv5_socket,
             discv5_uid,
-            serve_envelopes: raw.serve_envelopes,
+            serve_envelopes,
             topics,
             state_dir,
             target_peers,
@@ -617,14 +621,27 @@ mod tests {
         }
     }
 
-    /// The envelopes are served only where the config says so, and only with a cl-store.
+    /// With a store the envelopes are served unless the config turns them off. Without a
+    /// store they stay off, and `serve_envelopes = true` without a store is refused.
     #[test]
-    fn the_envelopes_are_off_by_default_and_need_a_store() {
+    fn the_envelopes_are_served_with_a_store() {
         let t = topics(TOPICS);
         let store = "store_socket = \"/run/cl-store.sock\"\nstore_uid = 994\n";
-        assert!(!settings(store, &t).unwrap().serve_envelopes);
+        assert!(
+            settings(store, &t).unwrap().serve_envelopes,
+            "a store serves the envelopes unless the config turns them off"
+        );
+        let off = format!("{store}serve_envelopes = false\n");
+        assert!(
+            !settings(&off, &t).unwrap().serve_envelopes,
+            "serve_envelopes = false keeps the envelopes off"
+        );
         let on = format!("{store}serve_envelopes = true\n");
         assert!(settings(&on, &t).unwrap().serve_envelopes);
+        assert!(
+            !settings("", &t).unwrap().serve_envelopes,
+            "without a store the envelopes stay off"
+        );
         let err = settings("serve_envelopes = true", &t).unwrap_err();
         assert!(
             matches!(&err, P2pConfigError::Key { key, .. } if *key == "serve_envelopes"),
