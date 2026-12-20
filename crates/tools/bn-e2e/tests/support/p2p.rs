@@ -40,7 +40,7 @@ const STEP: Duration = Duration::from_secs(2);
 
 const KINDS: [GossipKind; 2] = [GossipKind::BeaconBlock, GossipKind::ExecutionPayload];
 
-/// cl-p2p with `validate_gossip`, on a runtime of its own as in its process.
+/// cl-p2p, on a runtime of its own as in its process.
 pub struct ClP2p {
     /// Where it listens, with its peer ID.
     addr: Multiaddr,
@@ -126,7 +126,7 @@ impl ClP2p {
             "network_dir = \"{}\"\nmetrics_port = 9101\ndrain_timeout_ms = {}\n\n\
              [socket]\nroot = \"{}\"\ngroup = {gid}\n\n[callers]\ncl-chain = {uid}\n\n[methods]\n\
              {methods}\n\
-             [p2p]\nvalidate_gossip = true\nmode = \"local\"\nlisten = [\"{addr}\"]\n\
+             [p2p]\nmode = \"local\"\nlisten = [\"{addr}\"]\n\
              static_peers = {peers:?}\n\
              chain_socket = \"{}\"\nchain_uid = {uid}\n\
              discv5_socket = \"{}\"\ndiscv5_uid = {uid}\n\

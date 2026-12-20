@@ -201,6 +201,15 @@ impl<V: Waits> Queue<V> {
         due.into_iter().map(|(_, group)| group).collect()
     }
 
+    /// Drops the votes of `group`, and gives their number.
+    fn discard(&mut self, group: &Group) -> u64 {
+        let of = self.groups.remove(group).unwrap_or_default();
+        for number in &of {
+            self.votes.remove(&(group.slot, *number));
+        }
+        of.len() as u64
+    }
+
     /// Takes the votes of `group`, the first to come first.
     fn take(&mut self, group: &Group) -> Vec<V> {
         let of = self.groups.remove(group).unwrap_or_default();
@@ -328,7 +337,7 @@ impl<E: Preset> Votes<E> {
         for group in self.held.due(slot) {
             match turn(store, &group) {
                 Turn::Wait => {}
-                Turn::Drop => self.dropped += self.held.take(&group).len() as u64,
+                Turn::Drop => self.dropped += self.held.discard(&group),
                 Turn::Now(kept) => {
                     let from_block = group.from_block;
                     for ValidVote {
@@ -346,7 +355,7 @@ impl<E: Preset> Votes<E> {
         for group in self.singles.due(slot) {
             match turn(store, &group) {
                 Turn::Wait => {}
-                Turn::Drop => self.dropped += self.singles.take(&group).len() as u64,
+                Turn::Drop => self.dropped += self.singles.discard(&group),
                 Turn::Now(kept) => {
                     for vote in self.singles.take(&group) {
                         let Some(vote) = of_one::<E>(&vote, &kept) else {

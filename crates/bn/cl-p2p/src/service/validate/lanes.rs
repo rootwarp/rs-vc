@@ -1,4 +1,4 @@
-//! The gossip messages that cl-chain validates (`validate_gossip`).
+//! The gossip messages that cl-chain validates: each one of a subscribed topic.
 //!
 //! gossipsub reports nothing for a message until its verdict is here
 //! ([`crate::gossip::IgnoreAll`]). [`start`] gives the [`Handler`] that takes each message, and the
@@ -356,7 +356,7 @@ pub fn start<E: EthSpec>(
         // A lane that ended drops the ticket, which reports IGNORE.
         let _ = lane.queue.try_send(Handed {
             message: gossip_message(&topic, captured, slot),
-            ticket: Some(ticket),
+            ticket,
         });
         true
     };
@@ -471,4 +471,4 @@ fn slot_of_digest(link: &Link, digest: [u8; 4], now: u64) -> u64 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

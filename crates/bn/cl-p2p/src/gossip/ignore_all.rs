@@ -1,6 +1,18 @@
-//! [`IgnoreAll`]: gossipsub that reports IGNORE for every message and so forwards none.
+//! [`IgnoreAll`]: gossipsub that reports the verdicts of its [`Handler`], and without one IGNORE for
+//! every message.
 //!
-//! The probe has no state transition, so it cannot validate a block, and unverified blocks are
+//! # With verdicts
+//!
+//! The service gives the behaviour a [`Handler`] ([`IgnoreAll::with_handler`]), which hands each
+//! message to cl-chain. The handler takes each message of a subscribed topic, and the poll then reports
+//! nothing. The owner reports the verdict with [`IgnoreAll::report`], and gossipsub forwards the
+//! message only after ACCEPT. IGNORE in the poll is for a message that the handler does not take, and
+//! for one of a topic that is not in the subscribed set, as after we left it
+//! ([`IgnoreAll::unsubscribe`]) or its fork digest retired ([`IgnoreAll::retire_digest`]).
+//!
+//! # Without verdicts
+//!
+//! `devnet-probe` has no state transition, so it cannot validate a block, and unverified blocks are
 //! never relayed (`phase0/p2p-interface.md`). With manual validation gossipsub forwards a
 //! message only after the application reports `Accept`; IGNORE drops it from the message
 //! cache with no P4 penalty, and the cache never gossips (IHAVE) or serves (IWANT) a message
@@ -11,21 +23,6 @@
 //! inside its own `poll`, the moment gossipsub hands it over and before the swarm's owner sees
 //! anything, and it exposes no `publish`: no code path can send a data message. The owner gets
 //! [`IgnoreAllEvent::Ignored`] for each message, and every other gossipsub event as is.
-//!
-//! Each message also goes to an optional [`CaptureTap`] with its receive time: a bounded queue
-//! that drops (and counts) when the reader is behind, so capture never slows the swarm. A tap
-//! can keep only some topics ([`CaptureTap::keeping`]): the others never enter its queue, so
-//! the queue holds at most its capacity of messages of those topics. A topic that is not in the
-//! subscribed set, as after we left it ([`IgnoreAll::unsubscribe`]) or its fork digest retired
-//! ([`IgnoreAll::retire_digest`]), never reaches the tap either.
-//!
-//! # With verdicts
-//!
-//! A node whose cl-chain validates gossip gives the behaviour a [`Handler`]
-//! ([`IgnoreAll::with_handler`]). The handler takes each message of a subscribed topic, and the
-//! poll then reports nothing. The owner reports the verdict with [`IgnoreAll::report`], and
-//! gossipsub forwards the message only after ACCEPT. A message that the handler does not take is
-//! IGNORE in the poll, as without a handler.
 
 use super::config::{digest_of, topic_hash, HEARTBEAT_INTERVAL};
 use super::{GossipConfig, GossipError, TopicSet};
@@ -44,9 +41,7 @@ use libp2p::{Multiaddr, PeerId};
 use p2p_wire::gossip::topic::ATTESTATION_SUBNET_COUNT;
 use p2p_wire::gossip::{GossipKind, GossipTopic};
 use p2p_wire::rpc::messages::ForkDigest;
-use prometheus_client::metrics::counter::Counter;
 use prometheus_client::registry::Registry;
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -83,7 +78,7 @@ where
     }
 }
 
-/// One received message, as [`IgnoreAll`] hands it to the capture tap.
+/// One received message, as [`IgnoreAll`] hands it to its [`Handler`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Captured {
     /// When gossipsub delivered it, monotonic.
@@ -103,90 +98,6 @@ pub struct Captured {
 /// Takes a message whose verdict comes later, through [`IgnoreAll::report`]. It must not wait.
 /// `false` says that it has no place for the message, which is then IGNORE at once.
 pub type Handler = Box<dyn FnMut(Captured) -> bool + Send>;
-
-/// The sending side of a bounded capture queue: [`CaptureTap::offer`] never waits.
-#[derive(Clone, Debug)]
-pub struct CaptureTap {
-    tx: SyncSender<Captured>,
-    dropped: Counter,
-    /// The topics the tap keeps; `None` keeps every topic.
-    keep: Option<fn(&str) -> bool>,
-}
-
-/// The reading side of a capture queue.
-#[derive(Debug)]
-pub struct CaptureReader {
-    rx: Receiver<Captured>,
-    dropped: Counter,
-}
-
-/// A capture queue holding at most `capacity` messages (at least one).
-pub fn capture_tap(capacity: usize) -> (CaptureTap, CaptureReader) {
-    capture_tap_counted(capacity, Counter::default())
-}
-
-/// [`capture_tap`], its drops counted on `dropped` (a metric's counter, which it shares).
-pub fn capture_tap_counted(capacity: usize, dropped: Counter) -> (CaptureTap, CaptureReader) {
-    let (tx, rx) = mpsc::sync_channel(capacity.max(1));
-    (
-        CaptureTap {
-            tx,
-            dropped: dropped.clone(),
-            keep: None,
-        },
-        CaptureReader { rx, dropped },
-    )
-}
-
-impl CaptureTap {
-    /// The same tap, keeping only the messages whose full topic string `keep` accepts. The
-    /// others never enter the queue, and they are no drop.
-    #[must_use]
-    pub fn keeping(mut self, keep: fn(&str) -> bool) -> Self {
-        self.keep = Some(keep);
-        self
-    }
-
-    /// Whether the tap keeps messages of `topic`.
-    #[must_use]
-    pub fn wants(&self, topic: &str) -> bool {
-        self.keep.is_none_or(|keep| keep(topic))
-    }
-
-    /// Queues `captured`, or drops and counts it if the queue is full or its reader is gone.
-    pub fn offer(&self, captured: Captured) -> bool {
-        match self.tx.try_send(captured) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                self.dropped.inc();
-                false
-            }
-        }
-    }
-
-    /// Messages dropped so far.
-    pub fn dropped(&self) -> u64 {
-        self.dropped.get()
-    }
-}
-
-impl CaptureReader {
-    /// The next queued message, if any, without waiting.
-    pub fn try_next(&self) -> Option<Captured> {
-        self.rx.try_recv().ok()
-    }
-
-    /// The next message: waits for one, and blocks the thread while it waits. `None` once the
-    /// queue is empty and every [`CaptureTap`] of it is gone (the swarm was dropped).
-    pub fn recv(&self) -> Option<Captured> {
-        self.rx.recv().ok()
-    }
-
-    /// Messages the tap dropped so far.
-    pub fn dropped(&self) -> u64 {
-        self.dropped.get()
-    }
-}
 
 /// What [`IgnoreAll`] tells the swarm's owner.
 #[derive(Debug)]
@@ -240,7 +151,6 @@ pub struct IgnoreAll<G = ProbeGossipsub> {
     heartbeat: Duration,
     /// Its graylist threshold.
     graylist: f64,
-    tap: Option<CaptureTap>,
     handler: Option<Handler>,
     ignored: u64,
 }
@@ -315,8 +225,8 @@ impl IgnoreAll<ProbeGossipsub> {
     /// cl-chain asks for, [`crate::custody`]); returns how many were not subscribed yet.
     ///
     /// They join the whitelist and then the subscribed [`TopicSet`] first, so the transform
-    /// decodes their messages from the moment gossipsub announces them; IGNORE-all applies to
-    /// them like to every topic. gossipsub keeps a peer's subscription only to a whitelisted
+    /// decodes their messages from the moment gossipsub announces them, and the
+    /// [`Handler`] gets them like those of every topic. gossipsub keeps a peer's subscription only to a whitelisted
     /// topic, and meshes (by our GRAFT or the peer's) only with a peer it holds subscribed. The
     /// whitelist holds every column subnet of the configured fork digests from the start
     /// ([`GossipConfig::whitelist`]), so peers that announced one before we subscribe it join
@@ -449,21 +359,13 @@ impl<G> IgnoreAll<G> {
             topic_params: TopicParams::default(),
             heartbeat: HEARTBEAT_INTERVAL,
             graylist: DEFAULT_GRAYLIST_THRESHOLD,
-            tap: None,
             handler: None,
             ignored: 0,
         }
     }
 
-    /// Sends every received message to `tap` too.
-    #[must_use]
-    pub fn with_tap(mut self, tap: CaptureTap) -> Self {
-        self.tap = Some(tap);
-        self
-    }
-
-    /// Gives every received message of a subscribed topic to `handler`, and not to the tap. The
-    /// owner then reports each one that the handler took ([`Self::report`]).
+    /// Gives every received message of a subscribed topic to `handler`. The owner then reports each one
+    /// that the handler took ([`Self::report`]).
     #[must_use]
     pub fn with_handler(mut self, handler: Handler) -> Self {
         self.handler = Some(handler);
@@ -515,32 +417,25 @@ impl<G: ValidationSink> IgnoreAll<G> {
         message_id: MessageId,
         message: gossipsub::Message,
     ) -> IgnoreAllEvent {
-        let recv_mono = Instant::now();
-        let recv_wall = SystemTime::now();
+        let (recv_mono, recv_wall) = (Instant::now(), SystemTime::now());
         let gossipsub::Message { topic, data, .. } = message;
-        let captured = |topic: String| Captured {
-            recv_mono,
-            recv_wall,
-            topic,
-            message_id: message_id.0.clone(),
-            source,
-            data,
-        };
-        // Only a topic still subscribed (its digest live, not retired) reaches the handler or the
-        // tap.
+        // Only a topic still subscribed (its digest live, not retired) reaches the handler.
         let live = self.topics.contains(&topic);
         if let Some(handler) = self.handler.as_mut().filter(|_| live) {
-            if handler(captured(topic.to_string())) {
+            let taken = handler(Captured {
+                recv_mono,
+                recv_wall,
+                topic: topic.to_string(),
+                message_id: message_id.0.clone(),
+                source,
+                data,
+            });
+            if taken {
                 return IgnoreAllEvent::Handed {
                     source,
                     message_id,
                     topic,
                 };
-            }
-        } else if let Some(tap) = self.tap.as_ref().filter(|_| live) {
-            let topic = topic.to_string();
-            if tap.wants(&topic) {
-                tap.offer(captured(topic));
             }
         }
         let in_cache = self.report(&message_id, &source, MessageAcceptance::Ignore);
@@ -836,37 +731,6 @@ mod tests {
         assert_eq!(behaviour.ignored(), 1);
     }
 
-    #[test]
-    fn the_tap_gets_each_message_and_drops_when_full() {
-        let peer = PeerId::random();
-        let mut inner = Scripted {
-            cached: true,
-            ..Default::default()
-        };
-        for i in 0..4 {
-            inner.events.push_back(message(i, peer));
-        }
-        let (tap, reader) = capture_tap(2);
-        let before = SystemTime::now();
-        let mut behaviour = live(IgnoreAll::with_inner(inner).with_tap(tap.clone()));
-        assert_eq!(drain(&mut behaviour).len(), 4);
-        let first = reader.try_next().unwrap();
-        assert_eq!(first.topic, TOPIC);
-        assert_eq!(first.message_id, vec![0]);
-        assert_eq!(first.source, peer);
-        assert_eq!(first.data, vec![0; 3]);
-        assert!(first.recv_wall >= before);
-        assert_eq!(reader.try_next().unwrap().message_id, vec![1]);
-        assert!(reader.try_next().is_none());
-        assert_eq!((reader.dropped(), tap.dropped()), (2, 2));
-        // Every message was reported, captured or not.
-        assert_eq!(behaviour.gossipsub().reports.len(), 4);
-        // A reader that is gone counts as full.
-        drop(reader);
-        assert!(!tap.offer(first));
-        assert_eq!(tap.dropped(), 3);
-    }
-
     /// `behaviour` with [`TOPIC`] in its subscribed set, as `IgnoreAll::new` subscribes a topic.
     fn live(behaviour: IgnoreAll<Scripted>) -> IgnoreAll<Scripted> {
         behaviour
@@ -888,7 +752,7 @@ mod tests {
         for i in 0..2 {
             inner.events.push_back(message(i, peer));
         }
-        let (handed, taken) = mpsc::channel();
+        let (handed, taken) = std::sync::mpsc::channel();
         let handler: Handler = Box::new(move |captured: Captured| {
             let first = captured.message_id == [0];
             handed.send(captured).unwrap();
@@ -917,96 +781,6 @@ mod tests {
         let late = drain(&mut behaviour);
         assert!(matches!(late[..], [IgnoreAllEvent::Ignored { .. }]));
         assert_eq!(taken.try_iter().count(), 1, "only the second message");
-    }
-
-    /// The tap follows the live digests: a message of a topic that is not (or no longer) in the
-    /// subscribed set, as after its digest retired, is reported IGNORE and never tapped.
-    #[test]
-    fn the_tap_keeps_only_the_live_topics() {
-        let peer = PeerId::random();
-        let mut inner = Scripted {
-            cached: true,
-            ..Default::default()
-        };
-        inner.events.push_back(message(0, peer));
-        let (tap, reader) = capture_tap(4);
-        let mut behaviour = live(IgnoreAll::with_inner(inner).with_tap(tap));
-        drain(&mut behaviour);
-        assert_eq!(reader.try_next().unwrap().message_id, vec![0]);
-        // The digest of TOPIC retires; a late message of it is not tapped.
-        assert_eq!(behaviour.topics.remove_digest([0; 4]), 1);
-        let mut inner = Scripted {
-            cached: true,
-            ..Default::default()
-        };
-        inner.events.push_back(message(1, peer));
-        let mut late = IgnoreAll::with_inner(inner).with_tap(behaviour.tap.take().unwrap());
-        late.topics = behaviour.topics.clone();
-        assert_eq!(drain(&mut late).len(), 1, "still reported IGNORE");
-        assert_eq!(late.gossipsub().reports.len(), 1);
-        assert!(
-            reader.try_next().is_none(),
-            "a retired digest's message is not tapped"
-        );
-    }
-
-    /// A tap that keeps only some topics gets nothing of the others, and its drops count on
-    /// the counter it was given.
-    #[test]
-    fn a_filtered_tap_keeps_only_its_topics_and_counts_its_drops() {
-        let peer = PeerId::random();
-        let mut inner = Scripted {
-            cached: true,
-            ..Default::default()
-        };
-        for i in 0..3 {
-            inner.events.push_back(message(i, peer));
-        }
-        let none = |_: &str| false;
-        let (tap, reader) = capture_tap(4);
-        let mut behaviour = live(IgnoreAll::with_inner(inner).with_tap(tap.keeping(none)));
-        assert_eq!(
-            drain(&mut behaviour).len(),
-            3,
-            "every message is still reported"
-        );
-        assert!(reader.try_next().is_none(), "no topic kept");
-        assert_eq!(reader.dropped(), 0, "a topic not kept is no drop");
-        let counter = Counter::default();
-        let (tap, reader) = capture_tap_counted(1, counter.clone());
-        let kept = tap.keeping(|topic| topic == TOPIC);
-        assert!(kept.wants(TOPIC) && !kept.wants("/eth2/00000000/execution_payload/ssz_snappy"));
-        let mut inner = Scripted {
-            cached: true,
-            ..Default::default()
-        };
-        inner.events.push_back(message(0, peer));
-        inner.events.push_back(message(1, peer));
-        let mut behaviour = live(IgnoreAll::with_inner(inner).with_tap(kept));
-        drain(&mut behaviour);
-        assert_eq!(reader.try_next().unwrap().message_id, vec![0]);
-        assert_eq!((counter.get(), reader.dropped()), (1, 1));
-    }
-
-    /// `recv` waits for the next message, and ends once every tap is gone.
-    #[test]
-    fn recv_waits_for_a_message_and_ends_with_the_taps() {
-        let (tap, reader) = capture_tap(2);
-        let sender = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            let captured = Captured {
-                recv_mono: Instant::now(),
-                recv_wall: SystemTime::now(),
-                topic: TOPIC.into(),
-                message_id: vec![7],
-                source: PeerId::random(),
-                data: vec![1],
-            };
-            assert!(tap.offer(captured));
-        });
-        assert_eq!(reader.recv().unwrap().message_id, vec![7]);
-        sender.join().unwrap();
-        assert!(reader.recv().is_none(), "the tap is gone");
     }
 
     #[test]

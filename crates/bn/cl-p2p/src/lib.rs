@@ -19,8 +19,8 @@
 //! [`transport`] the TCP muxers (yamux first, then mplex under its stream, buffer and
 //! per-connection caps) and the probe swarm over them ([`transport::build_swarm`], with
 //! [`behaviour`]), and [`identity`] the service's node key from its systemd credential.
-//! [`gossip`] is the probe's gossipsub, which reports IGNORE for every message and so forwards
-//! none; [`custody`] subscribes it to exactly the custody column subnets cl-chain names.
+//! [`gossip`] is the gossipsub, which forwards what cl-chain ACCEPTs, and nothing in
+//! `devnet-probe`, which has no cl-chain; [`custody`] subscribes it to exactly the custody column subnets cl-chain names.
 //! [`enr_text`] reads one field of a textual node record.
 //! [`peers`] records what the probe learns of its peers: the Goodbye ledger
 //! ([`peers::manager::GoodbyeLedger`]), reason-3 Goodbyes from Status-valid peers per hour,

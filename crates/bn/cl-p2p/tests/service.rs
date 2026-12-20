@@ -530,8 +530,8 @@ async fn the_service_runs_and_stops_cleanly_on_sigterm() {
         "# TYPE p2p_goodbye_received counter",
         "# TYPE mesh_peer_counts gauge",
         "ethswarm_rpc_inflight 0",
-        // The column hand-off to cl-chain's Validate, and the column answers to peers.
-        "p2p_column_handoff_total{result=\"unsent\"} 0",
+        // The lanes to cl-chain's Validate, with no key for them, and the column answers to peers.
+        "p2p_gossip_handoff_total{lane=\"blocks\",result=\"answered\"} 0",
         "# TYPE rpc_column_sidecars_answered counter",
     ] {
         assert!(metrics.contains(name), "{name}:\n{metrics}");

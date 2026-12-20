@@ -16,21 +16,21 @@
 //! # Why a missing message costs nothing (P3 and P3b have weight 0)
 //!
 //! gossipsub counts a delivery, the first (P2) as well as one within the mesh window (P3), only
-//! when the application reports ACCEPT (`PeerScore::deliver_message`). [`crate::gossip::IgnoreAll`]
-//! reports IGNORE for every message, unless cl-chain gives the verdicts
-//! ([`crate::service::validate::lanes`]), so both counters can stay at 0 for every peer. With any
-//! weight on P3, each honest peer of a mesh would fall below 0 one activation window after its
-//! GRAFT. P3 needs both of these before it gets a weight:
+//! when the application reports ACCEPT (`PeerScore::deliver_message`). The service reports the verdict
+//! of cl-chain ([`crate::service::validate::lanes`]), which is IGNORE while cl-chain syncs, is slow or
+//! is away. `devnet-probe` reports IGNORE for every message ([`crate::gossip::IgnoreAll`]). So both
+//! counters can stay at 0 for every peer. With any weight on P3, each honest peer of a mesh would fall
+//! below 0 one activation window after its GRAFT. P3 needs both of these before it gets a weight:
 //!
-//! - our node reports ACCEPT for valid messages of every topic, always (#1555);
+//! - our node reports ACCEPT for the valid messages of every topic, also in those times;
 //! - thresholds from measured rates (#1550), low enough for empty slots and for a devnet with few
 //!   validators.
 //!
 //! # Invalid messages (P4)
 //!
 //! Those that gossipsub or our transform refuses: an author, a signature or a sequence number
-//! (StrictNoSign), data that does not decompress or is over its topic's cap. With
-//! `validate_gossip`, those that cl-chain REJECTs too ([`crate::service::validate::lanes`]): a
+//! (StrictNoSign), data that does not decompress or is over its topic's cap. And those that cl-chain
+//! REJECTs ([`crate::service::validate::lanes`]): a
 //! proven violation of the rules of the topic. No honest peer sends one of either kind.
 //!
 //! # The topics that we leave

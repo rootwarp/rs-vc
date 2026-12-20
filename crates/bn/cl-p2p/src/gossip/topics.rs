@@ -10,7 +10,7 @@
 //! `p2p-wire` does not handle, or a subnet id that is not canonical and in range, refuses the
 //! whole file, and so does a name listed twice. The probe subscribes every name under each fork
 //! digest it follows ([`TopicList::topics`]) and reports IGNORE for every message
-//! ([`super::IgnoreAll`]). A node subscribes them in the same way, and can use the verdicts of
+//! ([`super::IgnoreAll`]). A node subscribes them in the same way, and reports the verdicts of
 //! cl-chain.
 //!
 //! The bounds of [`super::config`] hold for any list: a name is a Gloas topic name, so at most

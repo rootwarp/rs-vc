@@ -158,11 +158,11 @@ On the wire the prefix makes `ethswarm_rpc_requests_total` and the other four na
 
 Production registrations on `hooks.unprefixed`:
 
-`crates/bn/cl-p2p` registers 21 families of its own, and gossipsub registers 30 more.
-The 21 are 15 counters and 6 gauges.
+`crates/bn/cl-p2p` registers 23 families of its own, and gossipsub registers 30 more.
+The 23 are 16 counters and 7 gauges.
 There is no histogram of our own.
-The counters are `p2p_column_handoff`, `p2p_conn_budget_exceeded`, `rpc_timeouts`, `rpc_invalid_data`, `p2p_goodbye_sent`, `p2p_goodbye_received`, `rpc_rate_limited`, `rpc_inbound_unsupported`, `rpc_column_unrequested`, `rpc_column_sidecars_answered`, `rpc_inbound_streams_refused`, `rpc_block_lookup_failures`, `queue_dropped`, `p2p_dial_failures`, and `p2p_ledger_feed_dropped`.
-The gauges are `p2p_status_valid_peers`, `rpc_outbound_inflight`, `rpc_column_answers`, `rpc_column_answer_bytes`, `rpc_block_window_gap_slots`, and `p2p_peers`.
+The counters are `p2p_gossip_handoff`, `p2p_gossip_verdicts`, `p2p_conn_budget_exceeded`, `rpc_timeouts`, `rpc_invalid_data`, `p2p_goodbye_sent`, `p2p_goodbye_received`, `rpc_rate_limited`, `rpc_inbound_unsupported`, `rpc_column_unrequested`, `rpc_column_sidecars_answered`, `rpc_inbound_streams_refused`, `rpc_block_lookup_failures`, `queue_dropped`, `p2p_dial_failures`, and `p2p_ledger_feed_dropped`.
+The gauges are `p2p_gossip_stream_open`, `p2p_status_valid_peers`, `rpc_outbound_inflight`, `rpc_column_answers`, `rpc_column_answer_bytes`, `rpc_block_window_gap_slots`, and `p2p_peers`.
 Scrape tests assert the OpenMetrics shape, for example `# TYPE p2p_conn_budget_exceeded counter` and the sample `p2p_conn_budget_exceeded_total`.
 
 `crates/bn/cl-discv5` registers `discv5_table_evictions` from `process::serve`.

@@ -8,7 +8,7 @@
 //! data messages) are counted apart from subscriptions and control.
 
 use super::config::{max_message_size, message_id, GossipConfig, MCACHE_LEN};
-use super::{capture_tap, CaptureReader, IgnoreAll, IgnoreAllEvent, WireTransform};
+use super::{IgnoreAll, IgnoreAllEvent, WireTransform};
 use crate::behaviour::BehaviourEvent;
 use crate::transport::{build_swarm_with_gossip, MuxerBudget, SwarmConfig, TransportMetrics};
 use consensus_types::caps::NetworkCaps;
@@ -196,13 +196,12 @@ impl Center {
 /// The probe, built by the production [`build_swarm_with_gossip`], on 127.0.0.1.
 pub(super) struct Probe {
     pub center: Center,
-    pub capture: CaptureReader,
     registry: Registry,
 }
 
 impl Probe {
-    /// The probe with a capture queue of `capture` messages, running on its own task.
-    pub(super) async fn spawn(capture: usize) -> Self {
+    /// The probe, running on its own task.
+    pub(super) async fn spawn() -> Self {
         let mut registry = Registry::default();
         let transport = TransportMetrics::register(&mut registry);
         let mut cfg = SwarmConfig::new(MuxerBudget::with_defaults(&transport));
@@ -213,10 +212,7 @@ impl Probe {
         let mut gossip_cfg = GossipConfig::new(vec![topic()], caps(), Duration::from_secs(60));
         gossip_cfg.heartbeat_interval = HEARTBEAT;
         gossip_cfg.heartbeat_initial_delay = HEARTBEAT;
-        let (tap, reader) = capture_tap(capture);
-        let gossip = IgnoreAll::new(&gossip_cfg, &mut registry)
-            .unwrap()
-            .with_tap(tap);
+        let gossip = IgnoreAll::new(&gossip_cfg, &mut registry).unwrap();
         let (req_resp, _) = crate::testkit::control(
             &mut registry,
             crate::testkit::control_config(Some(p2p_wire::testkit::status())),
@@ -253,11 +249,7 @@ impl Probe {
             _ => None,
         })
         .await;
-        Self {
-            center,
-            capture: reader,
-            registry,
-        }
+        Self { center, registry }
     }
 
     /// The probe's metrics as scraped now.
@@ -704,6 +696,22 @@ impl Neighbour {
                 view.mesh,
                 view.connected
             );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Waits until `peer` is connected but not in this neighbour's mesh for the topic, for at most
+    /// [`WAIT`].
+    pub(crate) async fn wait_for_no_mesh_with(&self, peer: PeerId) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let view = self.mesh().await;
+            assert!(view.connected.contains(&peer), "{peer} is not connected");
+            if !view.mesh.contains(&peer) {
+                return;
+            }
+            let in_time = tokio::time::Instant::now() < deadline;
+            assert!(in_time, "still a mesh with {peer} after {WAIT:?}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -1377,7 +1385,7 @@ pub(super) async fn handled(center: &Center, scripted: &mut Scripted, tag: &str)
 /// the topics it subscribes itself.
 #[tokio::test]
 async fn off_list_subscriptions_are_not_kept() {
-    let probe = Probe::spawn(1).await;
+    let probe = Probe::spawn().await;
     let center = &probe.center;
     let mut scripted = Scripted::connect(&center.addr).await;
     let topic = topic().to_string();
@@ -1400,7 +1408,7 @@ async fn off_list_subscriptions_are_not_kept() {
 #[tokio::test]
 async fn an_rpc_over_the_subscription_cap_is_ignored() {
     use super::config::MAX_SUBSCRIPTIONS_PER_REQUEST;
-    let probe = Probe::spawn(1).await;
+    let probe = Probe::spawn().await;
     let center = &probe.center;
     let mut scripted = Scripted::connect(&center.addr).await;
     let topic = topic().to_string();
@@ -1424,7 +1432,7 @@ async fn an_rpc_over_the_subscription_cap_is_ignored() {
 /// topic's metrics count only our messages.
 #[tokio::test]
 async fn off_list_topics_get_no_metric_labels() {
-    let probe = Probe::spawn(1).await;
+    let probe = Probe::spawn().await;
     let center = &probe.center;
     let mut scripted = Scripted::connect(&center.addr).await;
     for name in [
@@ -1463,7 +1471,7 @@ async fn off_list_topics_get_no_metric_labels() {
 #[tokio::test]
 async fn a_full_two_fork_announcement_is_taken() {
     use super::config::MAX_SUBSCRIPTIONS_PER_REQUEST;
-    let probe = Probe::spawn(1).await;
+    let probe = Probe::spawn().await;
     let center = &probe.center;
     let mut scripted = Scripted::connect(&center.addr).await;
     let names: Vec<String> = [
@@ -1517,7 +1525,7 @@ async fn a_full_two_fork_announcement_is_taken() {
 /// same connection. Until then a message on that subnet is refused before it is decoded.
 #[tokio::test]
 async fn a_column_subnet_announced_before_we_subscribe_it_meshes() {
-    let probe = Probe::spawn(4).await;
+    let probe = Probe::spawn().await;
     let center = &probe.center;
     let mut scripted = Scripted::connect(&center.addr).await;
     let column = GossipTopic::new(
@@ -1557,7 +1565,7 @@ async fn a_column_subnet_announced_before_we_subscribe_it_meshes() {
 /// mesh pushes to it.
 #[tokio::test]
 async fn ihave_gets_no_iwant() {
-    let probe = Probe::spawn(1).await;
+    let probe = Probe::spawn().await;
     let center = &probe.center;
     let mut scripted = Scripted::connect(&center.addr).await;
     let topic = topic().to_string();
@@ -1607,160 +1615,4 @@ async fn a_neighbour_dial_that_fails_names_the_address() {
                 .unwrap(),
         )
         .await;
-}
-
-// ---------------------------------------------------------------------------------------------
-// Capturing custody columns.
-
-/// The probe on a custody column subnet: every message is reported IGNORE, and its sidecar goes from
-/// the capture tap to the hand-off, as it was published.
-mod custody_columns {
-    use super::*;
-    use consensus_types::gloas;
-    use ssz::{Decode as _, Encode as _};
-    use std::collections::BTreeMap;
-
-    /// A custody column of node `U256::MAX` (columns 1, 47, 87 and 102), on its own subnet.
-    const COLUMN: u64 = 47;
-    /// Blocks whose column each neighbour publishes.
-    const PER_NEIGHBOUR: usize = 4;
-
-    /// The SSZ of column [`COLUMN`] of the block at `slot`.
-    fn sidecar(slot: u64) -> Vec<u8> {
-        gloas::DataColumnSidecar::<Mainnet> {
-            index: COLUMN,
-            column: vec![vec![slot as u8; 2048].try_into().unwrap()]
-                .try_into()
-                .unwrap(),
-            kzg_proofs: vec![[0x0b; 48]].try_into().unwrap(),
-            slot,
-            beacon_block_root: [slot as u8; 32].into(),
-        }
-        .as_ssz_bytes()
-    }
-
-    /// Three forwarding neighbours and the scripted peer on a custody column subnet, around the
-    /// probe. The neighbours publish that column of twelve blocks, each message reaching the
-    /// probe through every neighbour, and every one is captured; the scripted peer then asks
-    /// IWANT for each, now and again after more than `mcache_len` heartbeats. The probe
-    /// sends no data message on the subnet (or anywhere), while the same taps see the
-    /// neighbours forward to each other.
-    #[tokio::test]
-    async fn capturing_custody_columns_sends_no_data() {
-        let probe = Probe::spawn(64).await;
-        let center = &probe.center;
-        let subnet = GossipTopic::new(
-            topic().fork_digest,
-            GossipKind::DataColumnSidecar { subnet_id: COLUMN },
-        );
-        let name = subnet.to_string();
-        assert_eq!(center.subscribe(vec![subnet]).await, 1);
-
-        let slots: Vec<u64> = (0..3 * PER_NEIGHBOUR as u64).map(|i| 40 + i).collect();
-
-        let mut neighbours = Vec::new();
-        for _ in 0..3 {
-            neighbours.push(Neighbour::spawn_on(subnet).await);
-        }
-        for (i, n) in neighbours.iter().enumerate() {
-            n.dial(center.addr.clone()).await;
-            for other in &neighbours[i + 1..] {
-                n.dial(other.addr.clone()).await;
-            }
-        }
-        let mut scripted = Scripted::connect(&center.addr).await;
-        scripted.send(&rpc::subscribe(&name)).await;
-        scripted.send(&rpc::graft(&name)).await;
-        for n in &neighbours {
-            n.wait_for_mesh_with(center.peer).await;
-            for other in &neighbours {
-                if other.peer != n.peer {
-                    n.wait_for_mesh_with(other.peer).await;
-                }
-            }
-        }
-
-        let mut ids = Vec::new();
-        for (n, slots) in neighbours.iter().zip(slots.chunks(PER_NEIGHBOUR)) {
-            for &slot in slots {
-                ids.push(n.publish(sidecar(slot)).await);
-            }
-        }
-        let mut captured = BTreeMap::new();
-        eventually("every column to be captured", || {
-            while let Some(message) = probe.capture.try_next() {
-                assert_eq!(message.topic, name);
-                let slot = gloas::DataColumnSidecar::<Mainnet>::from_ssz_bytes(&message.data)
-                    .unwrap()
-                    .slot;
-                assert!(
-                    captured.insert(slot, message.data).is_none(),
-                    "twice: {slot}"
-                );
-            }
-            (captured.len() == slots.len()).then_some(())
-        })
-        .await;
-        let published: BTreeMap<_, _> = slots.iter().map(|&s| (s, sidecar(s))).collect();
-        assert!(captured == published, "not the bytes that were published");
-
-        // IWANT every captured column now, and again after more than mcache_len heartbeats, as
-        // run_scenarios does.
-        let wanted: Vec<&[u8]> = ids.iter().map(|id| &id.0[..]).collect();
-        scripted.send(&rpc::iwant(wanted.clone())).await;
-        let heartbeats = || probe.metrics().sum("heartbeat_duration_count");
-        let start = heartbeats();
-        let deadline = tokio::time::Instant::now() + WAIT;
-        while heartbeats() <= start + MCACHE_LEN as u64 {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the probe's heartbeat stalled"
-            );
-            scripted.send(&rpc::subscribe(&name)).await;
-            tokio::time::sleep(HEARTBEAT / 4).await;
-        }
-        scripted.send(&rpc::iwant(wanted)).await;
-        tokio::time::sleep(HEARTBEAT * 5).await;
-
-        let (traffic, from_probe) = eventually("every tap to end on a frame boundary", || {
-            let n: Result<Vec<_>, _> = neighbours.iter().map(|n| n.traffic(center.peer)).collect();
-            Some((n.ok()?, scripted.traffic().ok()?))
-        })
-        .await;
-        for (i, n) in traffic.iter().enumerate() {
-            assert_eq!(
-                (n.from_center.publish_msgs, n.from_center.publish_bytes),
-                (0, 0),
-                "neighbour {i} received column data from the probe: {n:?}"
-            );
-            assert!(n.from_center.frames > 0, "neighbour {i}: no probe traffic");
-            assert!(
-                n.from_neighbours.publish_bytes > 0,
-                "neighbour {i}: the tap saw no forwards between neighbours"
-            );
-        }
-        assert_eq!(
-            (
-                from_probe.publish_msgs,
-                from_probe.publish_bytes,
-                from_probe.ihave_ids
-            ),
-            (0, 0, 0),
-            "{from_probe:?}"
-        );
-        assert!(from_probe.frames > 0, "the scripted peer read nothing");
-
-        let metrics = probe.metrics();
-        for zero in ["topic_msg_sent_counts", "topic_msg_published"] {
-            assert_eq!(metrics.sum(zero), 0, "{zero}");
-        }
-        let delivered = center.delivered().len();
-        assert_eq!(delivered, slots.len(), "each column reached the probe once");
-        assert_eq!(
-            metrics.sum_matching("ignored_messages_per_topic", &name),
-            delivered as u64
-        );
-        assert_eq!(metrics.sum("accepted_messages_per_topic"), 0);
-        assert_eq!((captured.len(), probe.capture.dropped()), (delivered, 0));
-    }
 }

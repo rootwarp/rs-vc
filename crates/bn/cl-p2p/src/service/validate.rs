@@ -1,30 +1,10 @@
-//! The hand-off of gossip to cl-chain: `ethswarm.chain.v1.GossipService/Validate`. It has two
-//! forms, which share the batches and the stream below:
+//! The hand-off of gossip to cl-chain: `ethswarm.chain.v1.GossipService/Validate`. cl-chain validates
+//! every message, and gossipsub uses its verdicts. [`lanes`] has the messages and the verdicts, and
+//! this module has the stream of one lane:
 //!
-//! - with `validate_gossip`, cl-chain validates every message, and gossipsub uses its verdicts
-//!   ([`lanes`]);
-//! - without it, as in the probe, cl-chain gets copies of the columns from the gossip capture tap.
-//!
-//! # The column copies
-//!
-//! The ignore-all gossipsub reports every message IGNORE in the poll that delivers it, before
-//! anything else sees it, and gives the capture tap a copy ([`crate::gossip::IgnoreAll`]). This
-//! module sends the copies of the `data_column_sidecar_{subnet_id}` messages to cl-chain, which
-//! stores its custody columns from them. The verdicts change nothing: each message was
-//! reported IGNORE already, so no verdict can make it travel on. They are read for their fences
-//! and counted.
-//!
-//! - **The tap** keeps only the `data_column_sidecar_*` topics ([`is_column_topic`]), so it
-//!   holds at most [`crate::service::TAP_CAPACITY`] column sidecars, each within its topic's
-//!   cap. When it is full, it drops and counts (it never slows the swarm).
-//! - **The bridge** ([`bridge_tap`]): a thread of its own blocks on the tap, makes each column
-//!   sidecar a gossip message ([`column_message`]: the topic's fork digest, the sidecar's slot,
-//!   read without decoding, and its subnet) and passes it to a bounded queue of
-//!   [`COLUMN_QUEUE`] messages. When the queue is full (cl-chain stalls or restarts), the bridge
-//!   drops and counts the message: it never waits, so the tap behind it does not fill.
 //! - **The batches** ([`Batcher`]): up to [`MAX_BATCH_MESSAGES`] messages or [`BATCH_WINDOW`]
 //!   after the first one, whichever comes first, and at most [`MAX_BATCH_SSZ_BYTES`] of SSZ (a
-//!   larger sidecar goes alone).
+//!   larger message goes alone).
 //! - **The stream** ([`hand_off`]): our hello, then cl-chain's, compared in full and
 //!   with its server generation ([`Link::open`]). Then fenced batches ([`Outstanding`]): each
 //!   carries its `request_id` and the generation, its envelopes carry `seq` from 1, and its
@@ -34,16 +14,14 @@
 //!   come, which are dropped and counted. Once every place is held so, cl-chain holds the stream
 //!   but answers nothing, and the stream fails. A verdict batch that breaks its fence fails the
 //!   stream too, and so does one with an unspecified verdict. A stream that does not open within
-//!   [`OPEN_TIMEOUT`], ends or fails is opened again after a wait (1 s, doubled up to 30 s), and its
+//!   [`OPEN_TIMEOUT`], ends or fails is opened again after a wait (1 s, then 2 s), and its
 //!   open batches fail as IGNORE.
-//! - **The metric** `p2p_column_handoff_total{result}`: the column sidecars that cl-chain
-//!   answered (`answered`), that failed as IGNORE at their deadline or with their stream
-//!   (`ignored`), whose verdicts came after that and were dropped (`late`), that were not sent
-//!   (`unsent`: the stream ended), and that the tap (`tap_dropped`) or the
-//!   queue (`queue_dropped`) had no room for.
+//! - **While no stream is open**, a message does not wait: it is IGNORE at once.
+//! - **The metric** `p2p_gossip_handoff_total{lane,result}`: the messages that cl-chain answered
+//!   (`answered`), that failed as IGNORE at their deadline or with their stream (`ignored`), whose
+//!   verdicts came after that and were dropped (`late`), that were not sent (`unsent`), and that the
+//!   lane had no room for (`queue_dropped`).
 
-use crate::gossip::{CaptureReader, Captured};
-use consensus_types::{forked, EthSpec};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::Verdict;
 use ipc::fence::{FenceError, FencedRequest, Outstanding};
@@ -51,7 +29,6 @@ use ipc::frame::{Inbound, OutFrame, SeqCounter};
 use ipc::hello::Generation;
 use ipc::{ContractError, Link};
 use lanes::{Lane, Place, Ticket};
-use p2p_wire::gossip::{GossipKind, GossipTopic};
 use pb::gossip_service_client::GossipServiceClient;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -88,85 +65,21 @@ pub const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// many there are.
 const REJECT_LOG_EVERY: Duration = Duration::from_secs(60);
 
-/// Batches open on one stream at most \[est\]: a deadline's worth of batches at a high rate.
-pub const MAX_OUTSTANDING: usize = 16;
-
-/// Column sidecars that wait between the bridge and the stream at most \[est\]: a few slots of
-/// the custody subnets' columns.
-pub const COLUMN_QUEUE: usize = 1024;
+/// Batches open on one stream at most \[est\]. cl-chain answers the batches of a stream in order, so
+/// the deadline has time for a few open ones only.
+pub const MAX_OUTSTANDING: usize = 4;
 
 /// The first wait before a stream is opened again.
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 
 /// The longest wait before a stream is opened again.
-const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const MAX_BACKOFF: Duration = Duration::from_secs(2);
 
-/// The thread name of the bridge.
-pub const BRIDGE_THREAD: &str = "column-tap";
-
-/// Whether `topic` is a `data_column_sidecar_{subnet_id}` topic: the topics the tap keeps.
-#[must_use]
-pub fn is_column_topic(topic: &str) -> bool {
-    GossipTopic::parse(topic).is_ok_and(|t| matches!(t.kind, GossipKind::DataColumnSidecar { .. }))
-}
-
-/// The `data_column_sidecar_{subnet_id}` message of `captured`, as cl-chain takes it: its
-/// envelope carries the topic's fork digest and the sidecar's slot, read without decoding
-/// (`peek_slot`), and its `seq` is set when it is sent. `None` for another topic, a topic that
-/// does not parse, or bytes that hold no slot.
-#[must_use]
-pub fn column_message<E: EthSpec>(captured: &Captured) -> Option<pb::GossipMessage> {
-    let topic = GossipTopic::parse(&captured.topic).ok()?;
-    if !matches!(topic.kind, GossipKind::DataColumnSidecar { .. }) {
-        return None;
-    }
-    let slot = forked::DataColumnSidecar::<E>::peek_slot(&captured.data).ok()?;
-    Some(lanes::gossip_message(&topic, captured.clone(), slot))
-}
-
-/// Starts the bridge (see the module docs): a thread named [`BRIDGE_THREAD`] that reads `tap`
-/// and passes its column sidecars ([`column_message`]) to `columns`, or drops and counts one
-/// (`queue_dropped` in `metrics`) while `columns` is full. It ends once every tap of the queue
-/// is gone or `columns` is closed.
-///
-/// # Errors
-///
-/// The thread could not be spawned.
-pub fn bridge_tap<E: EthSpec>(
-    tap: CaptureReader,
-    columns: mpsc::Sender<pb::GossipMessage>,
-    metrics: HandOffMetrics,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name(BRIDGE_THREAD.into())
-        .spawn(move || {
-            while let Some(captured) = tap.recv() {
-                let Some(message) = column_message::<E>(&captured) else {
-                    continue;
-                };
-                match columns.try_send(message) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => metrics.add(QUEUE_DROPPED, 1),
-                    Err(mpsc::error::TrySendError::Closed(_)) => return,
-                }
-            }
-        })
-}
-
-/// A message for cl-chain, with its ticket if gossipsub waits for the verdict.
+/// A message for cl-chain, with the ticket that gives its verdict to gossipsub.
 #[derive(Debug)]
 pub struct Handed {
     message: pb::GossipMessage,
-    ticket: Option<Ticket>,
-}
-
-impl From<pb::GossipMessage> for Handed {
-    fn from(message: pb::GossipMessage) -> Self {
-        Self {
-            message,
-            ticket: None,
-        }
-    }
+    ticket: Ticket,
 }
 
 /// One batch that fills up: the messages, the SSZ bytes they carry, and when the first came.
@@ -181,8 +94,7 @@ impl Batcher {
     /// Adds `message`, received at `now`. Returns a batch that is due because of it: the one
     /// before, if `message` does not fit in it, or this one, once it holds
     /// [`MAX_BATCH_MESSAGES`] messages or [`MAX_BATCH_SSZ_BYTES`].
-    pub fn push(&mut self, message: impl Into<Handed>, now: Instant) -> Option<Vec<Handed>> {
-        let message = message.into();
+    pub fn push(&mut self, message: Handed, now: Instant) -> Option<Vec<Handed>> {
         let size = message.message.payload.as_ref().map_or(0, |p| p.ssz.len());
         let earlier = if !self.messages.is_empty() && self.bytes + size > MAX_BATCH_SSZ_BYTES {
             self.take()
@@ -231,8 +143,8 @@ impl Batcher {
     }
 }
 
-/// The counts of one hand-off, by result: `p2p_column_handoff_total{result}` (see the module docs),
-/// or one lane of `p2p_gossip_handoff_total{lane,result}`.
+/// The counts of one lane: `p2p_gossip_handoff_total{lane,result}` (see the module docs), and those
+/// of its verdicts and its stream.
 #[derive(Clone, Debug, Default)]
 pub struct HandOffMetrics {
     /// In the order of [`RESULTS`].
@@ -241,13 +153,8 @@ pub struct HandOffMetrics {
     verdicts: [Counter; VERDICTS.len()],
     /// 1 while the stream is open.
     open: Gauge,
-    /// The name of the hand-off in the log: the one of its lane, or [`COLUMN_COPIES`].
+    /// The name of the lane in the log.
     lane: &'static str,
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct ResultLabel {
-    result: &'static str,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
@@ -267,9 +174,6 @@ struct LaneLabel {
     lane: &'static str,
 }
 
-/// The name of the hand-off of the column copies in the log.
-const COLUMN_COPIES: &str = "column_copies";
-
 /// cl-chain answered the batch.
 const ANSWERED: &str = "answered";
 /// The batch failed as IGNORE: its deadline passed, or its stream was replaced.
@@ -278,36 +182,16 @@ const IGNORED: &str = "ignored";
 const LATE: &str = "late";
 /// The batch was not sent.
 const UNSENT: &str = "unsent";
-/// The tap was full.
-const TAP_DROPPED: &str = "tap_dropped";
-/// The column queue was full.
+/// The lane had no room.
 const QUEUE_DROPPED: &str = "queue_dropped";
 
-/// Every result, the label set of `p2p_column_handoff_total`.
-const RESULTS: [&str; 6] = [ANSWERED, IGNORED, LATE, UNSENT, TAP_DROPPED, QUEUE_DROPPED];
+/// Every result, the label set of `p2p_gossip_handoff_total`.
+const RESULTS: [&str; 5] = [ANSWERED, IGNORED, LATE, UNSENT, QUEUE_DROPPED];
 
 /// The verdicts of the answered messages. An unknown one is the last.
 const VERDICTS: [&str; 3] = ["accept", "reject", "ignore"];
 
 impl HandOffMetrics {
-    /// The family on `registry`, each result at 0.
-    pub fn register(registry: &mut Registry) -> Self {
-        let family = Family::<ResultLabel, Counter>::default();
-        let counters = RESULTS.map(|result| family.get_or_create(&ResultLabel { result }).clone());
-        registry.register(
-            "p2p_column_handoff",
-            "Column sidecars handed to cl-chain's Validate, by result: answered, ignored (no \
-             verdict by the deadline, or the stream replaced), late (verdicts after that, \
-             dropped), unsent, tap_dropped or queue_dropped (no room)",
-            family,
-        );
-        Self {
-            counters,
-            lane: COLUMN_COPIES,
-            ..Self::default()
-        }
-    }
-
     /// The families of the lanes on `registry`, each result at 0: the counts of each lane, in the
     /// order of [`Lane::ALL`].
     pub fn register_lanes(registry: &mut Registry) -> [Self; Lane::ALL.len()] {
@@ -347,13 +231,6 @@ impl HandOffMetrics {
         lanes
     }
 
-    /// The counter of `tap_dropped`, for the capture tap to count its drops on
-    /// ([`crate::gossip::capture_tap_counted`]).
-    #[must_use]
-    pub fn tap_counter(&self) -> Counter {
-        self.counter(TAP_DROPPED).clone()
-    }
-
     fn counter(&self, result: &'static str) -> &Counter {
         let at = RESULTS.iter().position(|r| *r == result);
         &self.counters[at.expect("a result of RESULTS")]
@@ -379,37 +256,31 @@ impl HandOffMetrics {
         self.counter(result).get()
     }
 
-    /// Column sidecars cl-chain answered.
+    /// Messages cl-chain answered.
     #[must_use]
     pub fn answered(&self) -> u64 {
         self.count(ANSWERED)
     }
 
-    /// Column sidecars that failed as IGNORE.
+    /// Messages that failed as IGNORE.
     #[must_use]
     pub fn ignored(&self) -> u64 {
         self.count(IGNORED)
     }
 
-    /// Column sidecars that were not sent.
+    /// Messages that were not sent.
     #[must_use]
     pub fn unsent(&self) -> u64 {
         self.count(UNSENT)
     }
 
-    /// Column sidecars whose verdicts came late.
+    /// Messages whose verdicts came late.
     #[must_use]
     pub fn late(&self) -> u64 {
         self.count(LATE)
     }
 
-    /// Column sidecars the tap had no room for.
-    #[must_use]
-    pub fn tap_dropped(&self) -> u64 {
-        self.count(TAP_DROPPED)
-    }
-
-    /// Column sidecars the column queue had no room for.
+    /// Messages the lane had no room for.
     #[must_use]
     pub fn queue_dropped(&self) -> u64 {
         self.count(QUEUE_DROPPED)
@@ -429,23 +300,6 @@ pub struct HandOffLimits {
     pub first_backoff: Duration,
     /// The longest wait before a stream is opened again.
     pub max_backoff: Duration,
-    /// Whether the messages wait in the queue while no stream is open. The column copies do. A
-    /// message whose verdict gossipsub waits for does not: it is IGNORE at once.
-    pub queues: bool,
-}
-
-impl HandOffLimits {
-    /// The bounds of a lane \[est\]. cl-chain answers the batches of a stream in order, so the
-    /// deadline has time for a few open ones only.
-    #[must_use]
-    pub fn lanes() -> Self {
-        Self {
-            max_outstanding: 4,
-            max_backoff: Duration::from_secs(2),
-            queues: false,
-            ..Self::default()
-        }
-    }
 }
 
 impl Default for HandOffLimits {
@@ -456,7 +310,6 @@ impl Default for HandOffLimits {
             open_timeout: OPEN_TIMEOUT,
             first_backoff: FIRST_BACKOFF,
             max_backoff: MAX_BACKOFF,
-            queues: true,
         }
     }
 }
@@ -483,10 +336,10 @@ impl RejectLog {
 
 /// Hands `messages` to cl-chain over `chain` (see the module docs) until `stop` turns true or its
 /// sender goes, or `messages` closes. A stream that ends or fails is opened again after a wait.
-pub async fn hand_off<M: Into<Handed>>(
+pub async fn hand_off(
     chain: Channel,
     link: Link,
-    mut messages: mpsc::Receiver<M>,
+    mut messages: mpsc::Receiver<Handed>,
     metrics: HandOffMetrics,
     limits: HandOffLimits,
     mut stop: watch::Receiver<bool>,
@@ -513,14 +366,13 @@ pub async fn hand_off<M: Into<Handed>>(
                 }
             }
         }
-        // While no stream is open, the column copies fill the queue, and then the tap drops.
         let reopen = tokio::time::sleep(backoff);
         tokio::pin!(reopen);
         loop {
             tokio::select! {
                 () = &mut reopen => break,
                 _ = stop.changed() => return,
-                Some(_) = messages.recv(), if !limits.queues => metrics.add(UNSENT, 1),
+                Some(_) = messages.recv() => metrics.add(UNSENT, 1),
             }
         }
         backoff = (backoff * 2).min(limits.max_backoff);
@@ -538,7 +390,7 @@ enum Ended {
 }
 
 /// One batch sent and not settled: its id, its deadline, its message count, and the tickets of its
-/// messages. The column copies have none.
+/// messages.
 struct Open {
     id: u64,
     deadline: Instant,
@@ -584,11 +436,11 @@ impl<'a> OpenStream<'a> {
     }
 
     /// Opens the stream and runs it until it ends.
-    async fn run<M: Into<Handed>>(
+    async fn run(
         &mut self,
         chain: &Channel,
         link: &Link,
-        messages: &mut mpsc::Receiver<M>,
+        messages: &mut mpsc::Receiver<Handed>,
     ) -> Ended {
         // The hello and every batch the table lets out fit, so a send never waits.
         let (requests, outbound) = mpsc::channel(self.limits.max_outstanding + 1);
@@ -613,7 +465,7 @@ impl<'a> OpenStream<'a> {
         let opened = loop {
             tokio::select! {
                 opened = &mut opening => break opened,
-                Some(_) = messages.recv(), if !self.limits.queues => self.metrics.add(UNSENT, 1),
+                Some(_) = messages.recv() => self.metrics.add(UNSENT, 1),
             }
         };
         let (mut guarded, generation) = match opened {
@@ -674,8 +526,7 @@ impl<'a> OpenStream<'a> {
     ) -> Result<(), Ended> {
         // A message that waited too long is IGNORE: its ticket says so when it is dropped here.
         let all = batch.len();
-        let late = |ticket: &Ticket| ticket.is_older(self.limits.deadline);
-        batch.retain(|handed| !handed.ticket.as_ref().is_some_and(late));
+        batch.retain(|handed| !handed.ticket.is_older(self.limits.deadline));
         let n = batch.len();
         self.metrics.add(UNSENT, all - n);
         if n == 0 {
@@ -702,7 +553,7 @@ impl<'a> OpenStream<'a> {
             let messages = batch
                 .into_iter()
                 .map(|handed| {
-                    tickets.extend(handed.ticket);
+                    tickets.push(handed.ticket);
                     let mut message = handed.message;
                     if let Some(payload) = message.payload.as_mut() {
                         payload.seq = seq.next_seq();
@@ -784,7 +635,6 @@ impl<'a> OpenStream<'a> {
                 }
                 self.metrics.add(ANSWERED, messages);
                 self.answered = true;
-                let used = !tickets.is_empty();
                 for (ticket, verdict) in tickets.into_iter().zip(&verdicts.verdicts) {
                     self.metrics.judged(verdict.verdict);
                     if verdict.verdict == Verdict::Reject as i32 {
@@ -800,15 +650,6 @@ impl<'a> OpenStream<'a> {
                         }
                     }
                     ticket.settle(verdict.verdict);
-                }
-                let other = |v: &&pb::GossipVerdict| v.verdict != Verdict::Ignore as i32;
-                if let (false, Some(v)) = (used, verdicts.verdicts.iter().find(other)) {
-                    tracing::warn!(
-                        verdict = v.verdict,
-                        reason = %v.reason,
-                        "cl-chain answered a column with another verdict than IGNORE; the \
-                         probe reported IGNORE to gossipsub already"
-                    );
                 }
                 Ok(())
             }

@@ -27,8 +27,8 @@ use tokio::time::{sleep, Instant};
 /// The program of a [`host::Host`].
 const CL_CHAIN: &str = env!("CARGO_BIN_EXE_bn-e2e-cl-chain");
 
-/// The real cl-p2p with `validate_gossip` uses the verdicts of the node: a valid block and its envelope
-/// go on to another peer, and so does a custody column, which the node then has in its store. A block with a
+/// The real cl-p2p, with no key for it, uses the verdicts of the node: a valid block and its envelope go
+/// on to another peer, and so does a custody column, which the node then has in its store. A block with a
 /// bad signature is a REJECT. While cl-chain is away, nothing goes on. After its restart, a block on the head
 /// of before does.
 ///

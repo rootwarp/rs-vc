@@ -1,4 +1,4 @@
-//! Our node (the ignore-all gossipsub) and three gossipsub peers on a `MemoryTransport`, all
+//! Our node ([`IgnoreAll`]) and three gossipsub peers on a `MemoryTransport`, all
 //! driven by the test's own task. gossipsub's timers are not tokio's, so a test that needs time
 //! to pass waits for heartbeats or for the score itself.
 
@@ -8,7 +8,7 @@ use super::*;
 use crate::behaviour::{Behaviour, ConnectionCaps};
 use crate::gossip::config::MAX_TOPICS;
 use crate::gossip::config::{message_id, topic_hash, GossipConfig, WireTransform};
-use crate::gossip::{capture_tap, GossipError, Handler, IgnoreAllEvent, TopicList, TopicSet};
+use crate::gossip::{Captured, GossipError, Handler, IgnoreAllEvent, TopicList, TopicSet};
 use crate::rpc::metrics::RpcMetrics;
 use crate::service::digests::{tests as devnet, DigestTopics};
 use cl_chain::gossip::subscriptions::Subscriptions;
@@ -1369,7 +1369,7 @@ fn count(registry: &Registry, name: &str) -> u64 {
 }
 
 /// Data that is no snappy costs its peer the score (P4), each copy of it again, and neither the
-/// owner of the swarm nor the capture tap sees it. The same peer's valid message on the same topic
+/// owner of the swarm nor the handler sees it. The same peer's valid message on the same topic
 /// arrives. The deviation "Invalid snappy has no message-id" of the README rests on this test and
 /// the next one.
 #[tokio::test]
@@ -1388,8 +1388,13 @@ async fn invalid_snappy_penalised() {
         let params = TopicParams::gloas::<Mainnet>(12_000, ACTIVE_VALIDATORS);
         cfg.scoring = Scoring::new(12_000, 32, defaults).with_topics(params);
         let mut registry = Registry::default();
-        let (tap, reader) = capture_tap(8);
-        let gossip = IgnoreAll::new(&cfg, &mut registry).unwrap().with_tap(tap);
+        let (handed, seen) = std::sync::mpsc::channel();
+        let refuse: Handler = Box::new(move |message: Captured| {
+            handed.send(message.data).unwrap();
+            false
+        });
+        let gossip = IgnoreAll::new(&cfg, &mut registry).unwrap();
+        let gossip = gossip.with_handler(refuse);
         let mut node = swarm(Keypair::generate_secp256k1(), gossip);
         let mut peer = raw_peer(&topic);
         let id = *peer.local_peer_id();
@@ -1412,7 +1417,7 @@ async fn invalid_snappy_penalised() {
         let ignored = |e: &IgnoreAllEvent| matches!(e, IgnoreAllEvent::Ignored { .. });
         assert!(!events.iter().any(ignored), "{topic}: {events:?}");
         assert_eq!(count(&registry, "topic_msg_recv_counts_total"), 0);
-        assert!(reader.try_next().is_none());
+        assert!(seen.try_recv().is_err());
 
         let wire = SnappyTransform::new(caps());
         let good = wire.outbound(&topic.to_string(), b"valid").unwrap();
@@ -1420,7 +1425,7 @@ async fn invalid_snappy_penalised() {
         gossipsub.publish(ident_of(&topic), good).unwrap();
         let done = |node: &Swarm<IgnoreAll>, _: &RawPeer| node.behaviour().ignored() == 1;
         drive(&mut node, &mut peer, "valid message", done).await;
-        assert_eq!(reader.try_next().unwrap().data, b"valid");
+        assert_eq!(seen.try_recv().unwrap(), b"valid");
     }
 }
 

@@ -2,8 +2,7 @@
 
 //! The lanes against a cl-chain that names its verdicts, and the swarm of the service with them.
 
-use super::super::tests::{eventually, link, net, serve, Answer, FakeChain};
-use super::super::UNSENT;
+use super::super::tests::{eventually, link, net, serve, Answer, FakeChain, NO_VERDICT};
 use super::*;
 use crate::custody::CustodySubscriptions;
 use crate::gossip::tests::Neighbour;
@@ -32,6 +31,20 @@ fn captured(digest: [u8; 4], kind: GossipKind, source: PeerId, data: Vec<u8>) ->
         message_id: data.iter().rev().take(20).copied().collect(),
         source,
         data,
+    }
+}
+
+/// A ticket whose verdict goes to `verdicts`.
+pub(in crate::service::validate) fn ticket(verdicts: mpsc::UnboundedSender<Judged>) -> Ticket {
+    let source = PeerId::random();
+    Ticket {
+        id: MessageId(vec![1; 20]),
+        topic: GossipTopic::new([0; 4], GossipKind::BeaconBlock),
+        source,
+        received: Instant::now(),
+        verdict: V::Ignore,
+        verdicts,
+        place: Room::new(Lane::Blocks.limits()).take(source, 1).unwrap(),
     }
 }
 
@@ -267,7 +280,7 @@ fn a_peer_fills_only_its_share() {
 #[tokio::test(flavor = "multi_thread")]
 async fn each_message_gets_the_verdict_of_cl_chain() {
     let now = Answer::Late(Duration::ZERO);
-    let mut running = Running::start(now, HandOffLimits::lanes()).await;
+    let mut running = Running::start(now, HandOffLimits::default()).await;
     for (last, want) in [
         (V::Accept as i32, MessageAcceptance::Accept),
         (V::Reject as i32, MessageAcceptance::Reject),
@@ -305,7 +318,7 @@ async fn a_warning_names_its_lane_and_its_topic() {
         .with_writer(writer)
         .finish();
     let _logged = tracing::subscriber::set_default(logged);
-    let mut running = Running::start(Answer::Late(Duration::ZERO), HandOffLimits::lanes()).await;
+    let mut running = Running::start(Answer::Late(Duration::ZERO), HandOffLimits::default()).await;
     let topic = GossipTopic::new(running.digest, GossipKind::ExecutionPayload);
     let line = |what: &str| {
         let log = std::fs::read_to_string(&path).unwrap();
@@ -331,7 +344,7 @@ async fn a_warning_names_its_lane_and_its_topic() {
 async fn an_unspecified_verdict_fails_the_stream() {
     let limits = HandOffLimits {
         first_backoff: Duration::from_millis(10),
-        ..HandOffLimits::lanes()
+        ..HandOffLimits::default()
     };
     let mut running = Running::start(Answer::Late(Duration::ZERO), limits).await;
     assert_eq!(running.streams.load(Ordering::SeqCst), Lane::ALL.len());
@@ -352,7 +365,7 @@ async fn a_stream_that_does_not_open_is_ignore() {
     let mut limits = HandOffLimits {
         open_timeout: WAIT * 10,
         first_backoff: Duration::from_millis(10),
-        ..HandOffLimits::lanes()
+        ..HandOffLimits::default()
     };
     let mut running = Running::opening(Answer::NoStream, limits).await;
     assert!(running.hand(GossipKind::BeaconBlock, V::Accept as i32));
@@ -371,7 +384,7 @@ async fn timeout_is_ignore() {
     for answer in [Answer::Silent, Answer::Late(Duration::from_millis(300))] {
         let limits = HandOffLimits {
             deadline: Duration::from_millis(100),
-            ..HandOffLimits::lanes()
+            ..HandOffLimits::default()
         };
         let mut running = Running::start(answer, limits).await;
         assert!(running.hand(GossipKind::BeaconBlock, V::Accept as i32));
@@ -387,7 +400,7 @@ async fn timeout_is_ignore() {
 async fn a_lane_that_waits_does_not_hold_up_another() {
     let limits = HandOffLimits {
         deadline: WAIT,
-        ..HandOffLimits::lanes()
+        ..HandOffLimits::default()
     };
     let vote = GossipKind::BeaconAttestation { subnet_id: 5 };
     for (kind, topic) in [
@@ -409,7 +422,7 @@ async fn a_lane_that_waits_does_not_hold_up_another() {
 async fn a_late_message_keeps_its_place_while_cl_chain_has_it() {
     let limits = HandOffLimits {
         deadline: Duration::from_millis(100),
-        ..HandOffLimits::lanes()
+        ..HandOffLimits::default()
     };
     let mut running = Running::start(Answer::Late(Duration::from_secs(2)), limits).await;
     assert!(running.hand(GossipKind::BeaconBlock, V::Accept as i32));
@@ -421,44 +434,35 @@ async fn a_late_message_keeps_its_place_while_cl_chain_has_it() {
     eventually(|| place.upgrade().is_none()).await;
 }
 
-/// Without a stream to cl-chain, each message is IGNORE at once, and is not sent later.
+/// After a stream failed, a message is IGNORE at once, and does not wait for the next stream. The
+/// verdict of the first message comes once the stream is closed, so the second one is in the wait.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_stream_is_ignore() {
-    let net = net();
-    let link = link(&net);
-    let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
-    let (_stop, stopped) = watch::channel(false);
     let limits = HandOffLimits {
-        first_backoff: WAIT,
-        max_backoff: WAIT,
-        ..HandOffLimits::lanes()
+        deadline: WAIT * 10,
+        first_backoff: WAIT * 10,
+        max_backoff: WAIT * 10,
+        ..HandOffLimits::default()
     };
-    let metrics = HandOffMetrics::default();
-    let (tx, rx) = mpsc::channel(4);
-    let task = hand_off(channel, link, rx, metrics.clone(), limits, stopped);
-    tokio::spawn(task);
-    let (verdicts, mut judged) = mpsc::unbounded_channel();
-    let source = PeerId::random();
-    let ticket = Ticket {
-        id: MessageId(vec![1; 20]),
-        topic: GossipTopic::new([0; 4], GossipKind::BeaconBlock),
-        source,
-        received: Instant::now(),
-        verdict: V::Ignore,
-        verdicts,
-        place: Room::new(Lane::Blocks.limits()).take(source, 1).unwrap(),
-    };
-    let handed = Handed {
-        message: pb::GossipMessage::default(),
-        ticket: Some(ticket),
-    };
-    tx.send(handed).await.unwrap();
-    eventually(|| metrics.count(UNSENT) == 1).await;
-    assert!(is(&judged.recv().await.unwrap(), MessageAcceptance::Ignore));
+    let mut running = Running::start(Answer::Substituted, limits).await;
+    for result in ["ignored", "unsent"] {
+        assert!(running.hand(GossipKind::BeaconBlock, V::Accept as i32));
+        let judged = running.verdict().await;
+        assert!(is(&judged, MessageAcceptance::Ignore), "{judged:?}");
+        let text = running.metrics();
+        for line in [
+            format!("p2p_gossip_handoff_total{{lane=\"blocks\",result=\"{result}\"}} 1"),
+            "p2p_gossip_stream_open{lane=\"blocks\"} 0".into(),
+        ] {
+            assert!(text.contains(&line), "{line}: {text}");
+        }
+    }
+    assert_eq!(running.streams.load(Ordering::SeqCst), Lane::ALL.len());
 }
 
-/// The swarm of the service with the lanes: it forwards the block that cl-chain ACCEPTs to its
-/// other peer, and none that cl-chain REJECTs, IGNOREs or does not answer.
+/// The swarm of the service with the lanes between four peers that know only us: each block that
+/// cl-chain ACCEPTs goes to the other peers, and none that it REJECTs, IGNOREs or does not answer
+/// does. The peer whose block it REJECTs, and no other, gets a score below 0, and so leaves the mesh.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_an_accepted_message_is_forwarded() {
     let sepolia = network_config::Network::Sepolia;
@@ -478,7 +482,12 @@ async fn only_an_accepted_message_is_forwarded() {
     let (channel, _dir) = serve(routes).await;
     let mut registry = Registry::default();
     let (stop, stopped) = watch::channel(false);
-    let limits = HandOffLimits::lanes();
+    // Time for a busy host, and less than gossipsub keeps a message (6 heartbeats): a late ACCEPT of the
+    // block without a verdict would still forward it.
+    let limits = HandOffLimits {
+        deadline: Duration::from_secs(2),
+        ..HandOffLimits::default()
+    };
     let judging = start::<Mainnet>(&channel, &link, slot_now, limits, &mut registry, &stopped);
 
     let status: Arc<dyn crate::rpc::inbound::StatusSource> = Arc::new(SharedStatus::new(None));
@@ -486,12 +495,12 @@ async fn only_an_accepted_message_is_forwarded() {
     let topic = GossipTopic::new(digest, GossipKind::BeaconBlock);
     let gossip = swarm::Gossip {
         topics: vec![topic],
-        tap: None,
         handler: Some(judging.handler),
         thresholds: Default::default(),
     };
     let listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
-    owner.swarm = sepolia_swarm(status, listen, Some(gossip), &mut Registry::default());
+    let mut of_swarm = Registry::default();
+    owner.swarm = sepolia_swarm(status, listen, Some(gossip), &mut of_swarm);
     owner.verdicts = judging.verdicts;
     let named = CustodySubscriptions::from_chain(&body(Vec::new(), &[digest])).unwrap();
     let list = TopicList::parse("topics = [\"beacon_block\"]\n").unwrap();
@@ -507,26 +516,70 @@ async fn only_an_accepted_message_is_forwarded() {
     let (_subscriptions, subscriptions) = mpsc::channel(1);
     tokio::spawn(owner.drive(candidates, subscriptions, stopped));
 
-    let from = Neighbour::spawn_on(topic).await;
-    let to = Neighbour::spawn_on(topic).await;
-    for neighbour in [&from, &to] {
-        neighbour.dial(addr.clone()).await;
-        neighbour.wait_for_mesh_with(center).await;
+    let mut peers = Vec::new();
+    for _ in 0..4 {
+        let peer = Neighbour::spawn_on(topic).await;
+        peer.dial(addr.clone()).await;
+        peer.wait_for_mesh_with(center).await;
+        peers.push(peer);
     }
-    // The accepted ones are the first and the last, so the others had their time.
-    let verdicts = [V::Accept, V::Reject, V::Ignore, V::Accept];
-    for (i, last) in verdicts.into_iter().enumerate() {
+    let [honest, bad, others @ ..] = &peers[..] else {
+        unreachable!("four peers");
+    };
+    let name = topic.to_string();
+    let got = |peer: &Neighbour| peer.metrics().sum_matching("topic_msg_recv_counts", &name);
+    let all_got = || peers.iter().map(got).collect::<Vec<_>>();
+    let shows = |registry: &Registry, count: &str| {
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, registry).unwrap();
+        text.lines().any(|line| line.contains(count))
+    };
+    let block = |index: u64, last: u8| {
         let mut block = wire::gloas_block::<Mainnet>(slot);
-        block.message.proposer_index = i as u64;
+        block.message.proposer_index = index;
         let mut ssz = block.as_ssz_bytes();
-        *ssz.last_mut().unwrap() = last as u8;
-        from.publish(ssz).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        *ssz.last_mut().unwrap() = last;
+        ssz
+    };
+
+    let open = "p2p_gossip_stream_open{lane=\"blocks\"} 1";
+    eventually(|| shows(&registry, open)).await;
+    honest.publish(block(0, V::Accept as u8)).await;
+    eventually(|| all_got() == [0, 1, 1, 1]).await;
+
+    for (index, last, count) in [
+        (
+            1,
+            V::Ignore as u8,
+            "verdicts_total{lane=\"blocks\",verdict=\"ignore\"} 1",
+        ),
+        (
+            2,
+            NO_VERDICT,
+            "handoff_total{lane=\"blocks\",result=\"ignored\"} 1",
+        ),
+    ] {
+        honest.publish(block(index, last)).await;
+        eventually(|| shows(&registry, count)).await;
     }
-    let topic = topic.to_string();
-    let got = || to.metrics().sum_matching("topic_msg_recv_counts", &topic);
-    eventually(|| got() == 2).await;
+    bad.publish(block(3, V::Reject as u8)).await;
+    bad.wait_for_no_mesh_with(center).await;
+    let below = format!("score_per_mesh_bucket{{le=\"-1000.0\",hash=\"{name}\"}} 1");
+    assert!(shows(&of_swarm, &below), "one peer, one time");
+    for peer in others.iter().chain([honest]) {
+        peer.wait_for_mesh_with(center).await;
+    }
+
+    // The last block comes after the others had their time, and is the only one that travels.
+    honest.publish(block(4, V::Accept as u8)).await;
+    eventually(|| others.iter().all(|peer| got(peer) >= 2)).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(got(), 2, "only the accepted blocks");
+    // The bad peer can still ask for the last block (IWANT), because its score is above the gossip
+    // threshold.
+    let got = all_got();
+    assert!(
+        matches!(got[..], [0, 1 | 2, 2, 2]),
+        "only the accepted blocks: {got:?}"
+    );
     stop.send_replace(true);
 }

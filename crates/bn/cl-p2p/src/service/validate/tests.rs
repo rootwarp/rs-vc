@@ -1,26 +1,28 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! The column hand-off: the messages it builds, its batches, and its stream against cl-chain's
-//! own `GossipService` (with no chain) and against fake cl-chains, some of which break the contract.
+//! The hand-off: its batches, and the stream of one lane against cl-chain's own `GossipService` (with no chain) and against fake cl-chains, some of which break the contract.
 
+use super::lanes::tests::ticket;
 use super::*;
+use crate::gossip::Captured;
 use cl_chain::core::queue;
 use cl_chain::gossip::{Dispatch, GossipServer};
 use cl_chain::network::{chain_link, ChainNetwork};
 use cl_chain::verify::client::{BlsOutcome, BlsVerifier};
 use consensus_types::Minimal;
+use ethswarm_proto::common::Envelope;
 use ethswarm_proto::common::Hello;
-use ethswarm_proto::common::{Envelope, PayloadType};
 use ethswarm_proto::verify::BlsSet;
 use ipc::fence::FencedResult;
 use ipc::hello::stream_hello;
 use ipc::stub::StubStream;
 use ipc::testkit::devnet::{kurtosis_config, DEVNET_GENESIS};
 use libp2p::PeerId;
+use p2p_wire::gossip::{GossipKind, GossipTopic};
 use pb::gossip_service_server::{GossipService, GossipServiceServer};
 use ssz::Encode;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use tonic::{Request, Response, Status, Streaming};
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -33,62 +35,37 @@ pub(super) fn link(net: &ChainNetwork) -> Link {
     chain_link::<Minimal>(net, ipc::hello::system_ms()).unwrap()
 }
 
-/// A captured Gloas column sidecar of `slot` and `index` on its subnet's topic under `digest`.
-fn captured(digest: [u8; 4], slot: u64, index: u64) -> Captured {
+/// `message` with a ticket whose verdict nobody reads.
+fn handed(message: pb::GossipMessage) -> Handed {
+    Handed {
+        message,
+        ticket: ticket(mpsc::unbounded_channel().0),
+    }
+}
+
+/// The Gloas column sidecar `index` of slot 24 on its subnet's topic under `digest`.
+fn column(digest: [u8; 4], index: u64) -> Handed {
     let subnet_id = consensus_types::das::compute_subnet_for_data_column_sidecar(index);
     let topic = GossipTopic::new(digest, GossipKind::DataColumnSidecar { subnet_id });
-    Captured {
+    let captured = Captured {
         recv_mono: std::time::Instant::now(),
         recv_wall: SystemTime::now(),
         topic: topic.to_string(),
         message_id: vec![u8::try_from(index).unwrap(); 20],
         source: PeerId::random(),
-        data: p2p_wire::testkit::gloas_sidecar::<Minimal>(slot, index).as_ssz_bytes(),
-    }
+        data: p2p_wire::testkit::gloas_sidecar::<Minimal>(24, index).as_ssz_bytes(),
+    };
+    handed(lanes::gossip_message(&topic, captured, 24))
 }
 
-fn message(ssz_len: usize) -> pb::GossipMessage {
-    pb::GossipMessage {
+fn message(ssz_len: usize) -> Handed {
+    handed(pb::GossipMessage {
         payload: Some(Envelope {
             ssz: vec![0; ssz_len],
             ..Default::default()
         }),
         ..Default::default()
-    }
-}
-
-/// A column message carries its topic's digest, the sidecar's own slot and subnet, its message
-/// ID and source; anything else is no column message.
-#[test]
-fn a_column_message_names_its_digest_slot_and_subnet() {
-    let one = captured([1, 2, 3, 4], 24, 3);
-    let built = column_message::<Minimal>(&one).unwrap();
-    let payload = built.payload.as_ref().unwrap();
-    assert_eq!(payload.fork_digest, [1, 2, 3, 4]);
-    assert_eq!(payload.slot, 24);
-    assert_eq!(payload.ssz, one.data);
-    assert_eq!(payload.payload_type, PayloadType::DataColumnSidecar as i32);
-    assert_eq!(payload.seq, 0, "set when it is sent");
-    assert_eq!(built.topic, pb::Topic::DataColumnSidecar as i32);
-    assert_eq!(built.subnet_id, 3);
-    assert_eq!(built.message_id, one.message_id);
-    assert_eq!(built.propagation_source.unwrap().id, one.source.to_string());
-    assert!(built.received_unix_ms > 0);
-    let block = Captured {
-        topic: GossipTopic::new([1, 2, 3, 4], GossipKind::BeaconBlock).to_string(),
-        ..one.clone()
-    };
-    assert!(column_message::<Minimal>(&block).is_none());
-    let garbage = Captured {
-        topic: "/eth2/zz/x/ssz_snappy".into(),
-        ..one.clone()
-    };
-    assert!(column_message::<Minimal>(&garbage).is_none());
-    let short = Captured {
-        data: vec![1, 2, 3],
-        ..one
-    };
-    assert!(column_message::<Minimal>(&short).is_none());
+    })
 }
 
 /// A batch is due at 256 messages, at the SSZ cap, or at its window; a message that does not
@@ -169,8 +146,7 @@ async fn the_columns_reach_cl_chain_and_are_answered() {
     let dispatch = Dispatch::new(core, Arc::new(NoCall), *net.config().fork_schedule());
     let server = GossipServer::new(link.clone(), dispatch, chain_stopped);
     let (channel, _dir) = serve(tonic::service::Routes::new(server.into_service())).await;
-    let mut registry = Registry::default();
-    let metrics = HandOffMetrics::register(&mut registry);
+    let metrics = HandOffMetrics::default();
     let (tx, rx) = mpsc::channel(8);
     let (stop, stopped) = watch::channel(false);
     let task = tokio::spawn(hand_off(
@@ -181,19 +157,13 @@ async fn the_columns_reach_cl_chain_and_are_answered() {
         HandOffLimits::default(),
         stopped,
     ));
+    eventually(|| metrics.open.get() == 1).await;
     let digest = net.digest_at(3).unwrap();
     for index in [3, 67, 3] {
-        let built = column_message::<Minimal>(&captured(digest, 24, index)).unwrap();
-        tx.send(built).await.unwrap();
+        tx.send(column(digest, index)).await.unwrap();
     }
     eventually(|| metrics.answered() == 3).await;
     assert_eq!((metrics.ignored(), metrics.unsent()), (0, 0));
-    let mut text = String::new();
-    prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
-    assert!(
-        text.contains("p2p_column_handoff_total{result=\"answered\"} 3"),
-        "{text}"
-    );
     stop.send_replace(true);
     tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
 }
@@ -223,10 +193,16 @@ pub(super) struct FakeChain {
     pub columns: Arc<Mutex<Vec<(u64, u32)>>>,
 }
 
-/// The verdict that the last byte of `message` names. A column gets IGNORE, as in the probe.
+/// The last byte of a message whose batch gets no answer, whatever the [`Answer`] is.
+pub(super) const NO_VERDICT: u8 = 98;
+
+fn last_byte(message: &pb::GossipMessage) -> Option<u8> {
+    message.payload.as_ref()?.ssz.last().copied()
+}
+
+/// The verdict that the last byte of `message` names. A column gets IGNORE.
 fn named(message: &pb::GossipMessage) -> pb::GossipVerdict {
-    let ssz = message.payload.as_ref().map(|p| &p.ssz);
-    let last = ssz.and_then(|ssz| ssz.last()).map_or(0, |b| i32::from(*b));
+    let last = last_byte(message).map_or(0, i32::from);
     let column = message.topic() == pb::Topic::DataColumnSidecar;
     pb::GossipVerdict {
         verdict: if column { Verdict::Ignore as i32 } else { last },
@@ -278,6 +254,13 @@ impl GossipService for FakeChain {
                     verdicts: batch.messages.iter().map(named).collect(),
                     request_id: batch.request_id,
                 };
+                if batch
+                    .messages
+                    .iter()
+                    .any(|m| last_byte(m) == Some(NO_VERDICT))
+                {
+                    continue;
+                }
                 let mut fences = batch.result_fences();
                 match answer {
                     Answer::Silent | Answer::NoStream => continue,
@@ -343,7 +326,7 @@ async fn against(
     fake: FakeChain,
     limits: HandOffLimits,
 ) -> (
-    mpsc::Sender<pb::GossipMessage>,
+    mpsc::Sender<Handed>,
     HandOffMetrics,
     watch::Sender<bool>,
     tokio::task::JoinHandle<()>,
@@ -362,6 +345,7 @@ async fn against(
         limits,
         stopped,
     ));
+    eventually(|| metrics.open.get() == 1).await;
     (tx, metrics, stop, task, dir)
 }
 
@@ -378,8 +362,7 @@ async fn the_columns_arrive_with_their_slot_and_subnet() {
     let (tx, metrics, stop, task, _dir) = against(fake.clone(), HandOffLimits::default()).await;
     let digest = net.digest_at(3).unwrap();
     for index in [3, 67, 3] {
-        let built = column_message::<Minimal>(&captured(digest, 24, index)).unwrap();
-        tx.send(built).await.unwrap();
+        tx.send(column(digest, index)).await.unwrap();
     }
     eventually(|| metrics.answered() == 3).await;
     assert_eq!(*fake.columns.lock().unwrap(), [(24, 3), (24, 67), (24, 3)]);
@@ -389,7 +372,7 @@ async fn the_columns_arrive_with_their_slot_and_subnet() {
 
 /// A cl-chain that holds the stream but never answers: each batch fails as IGNORE at its
 /// deadline, and once every place of the stream is held by such a batch, the stream is opened
-/// again, so the columns after it are sent. The stop ends the hand-off.
+/// again, so the messages after it are sent. The stop ends the hand-off.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_silent_cl_chain_makes_every_batch_ignore_and_the_stream_open_again() {
     let net = net();
@@ -407,12 +390,11 @@ async fn a_silent_cl_chain_makes_every_batch_ignore_and_the_stream_open_again() 
     };
     let (tx, metrics, stop, task, _dir) = against(fake.clone(), limits).await;
     let digest = net.digest_at(3).unwrap();
-    let column = || column_message::<Minimal>(&captured(digest, 24, 3)).unwrap();
-    tx.send(column()).await.unwrap();
+    tx.send(column(digest, 3)).await.unwrap();
     eventually(|| metrics.ignored() == 1).await;
     // The expired batch held the stream's only place: the stream is opened again.
-    eventually(|| fake.streams.load(Ordering::SeqCst) >= 2).await;
-    tx.send(column()).await.unwrap();
+    eventually(|| fake.streams.load(Ordering::SeqCst) >= 2 && metrics.open.get() == 1).await;
+    tx.send(column(digest, 3)).await.unwrap();
     eventually(|| metrics.ignored() == 2).await;
     assert_eq!((metrics.answered(), metrics.unsent()), (0, 0));
     stop.send_replace(true);
@@ -435,9 +417,7 @@ async fn late_verdicts_are_dropped_and_counted() {
     };
     let (tx, metrics, stop, task, _dir) = against(fake.clone(), limits).await;
     let digest = net.digest_at(3).unwrap();
-    tx.send(column_message::<Minimal>(&captured(digest, 24, 3)).unwrap())
-        .await
-        .unwrap();
+    tx.send(column(digest, 3)).await.unwrap();
     eventually(|| metrics.late() == 1).await;
     assert_eq!((metrics.ignored(), metrics.answered()), (1, 0));
     assert_eq!(
@@ -466,72 +446,12 @@ async fn substituted_verdicts_fail_the_stream_and_it_opens_again() {
     };
     let (tx, metrics, stop, task, _dir) = against(fake.clone(), limits).await;
     let digest = net.digest_at(3).unwrap();
-    tx.send(column_message::<Minimal>(&captured(digest, 24, 3)).unwrap())
-        .await
-        .unwrap();
+    tx.send(column(digest, 3)).await.unwrap();
     eventually(|| metrics.ignored() == 1).await;
     eventually(|| fake.streams.load(Ordering::SeqCst) >= 2).await;
     assert_eq!(metrics.answered(), 0);
     stop.send_replace(true);
     tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
-}
-
-/// A stalled cl-chain fills the column queue, and the bridge then drops and counts what does
-/// not fit: it never waits, so the tap behind it never fills.
-#[test]
-fn a_full_queue_makes_the_bridge_drop_never_wait() {
-    let metrics = HandOffMetrics::default();
-    let (tap, reader) = crate::gossip::capture_tap_counted(8, metrics.tap_counter());
-    let (tx, _stalled) = mpsc::channel(1);
-    let bridge = bridge_tap::<Minimal>(reader, tx, metrics.clone()).unwrap();
-    for index in [3, 67, 3, 67, 3] {
-        assert!(tap.offer(captured([1, 2, 3, 4], 24, index)));
-    }
-    drop(tap);
-    let by = std::time::Instant::now() + WAIT;
-    while !bridge.is_finished() {
-        assert!(
-            std::time::Instant::now() < by,
-            "the bridge waits on a full queue"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    bridge.join().unwrap();
-    assert_eq!(metrics.queue_dropped(), 4);
-    assert_eq!(metrics.tap_dropped(), 0);
-}
-
-/// Only the column topics go to the tap ([`is_column_topic`]).
-#[test]
-fn only_column_topics_are_tapped() {
-    let column = GossipTopic::new([1; 4], GossipKind::DataColumnSidecar { subnet_id: 3 });
-    assert!(is_column_topic(&column.to_string()));
-    let block = GossipTopic::new([1; 4], GossipKind::BeaconBlock);
-    assert!(!is_column_topic(&block.to_string()));
-    assert!(!is_column_topic("/eth2/zz/x/ssz_snappy"));
-}
-
-/// The bridge passes on only the column sidecars of the tap, and ends with the tap.
-#[test]
-fn the_bridge_keeps_the_columns_and_ends_with_the_tap() {
-    let (tap, reader) = crate::gossip::capture_tap(8);
-    let (tx, mut rx) = mpsc::channel(8);
-    let bridge = bridge_tap::<Minimal>(reader, tx, HandOffMetrics::default()).unwrap();
-    let column = captured([1, 2, 3, 4], 24, 3);
-    let block = Captured {
-        topic: GossipTopic::new([1, 2, 3, 4], GossipKind::BeaconBlock).to_string(),
-        ..column.clone()
-    };
-    assert!(tap.offer(block));
-    assert!(tap.offer(column.clone()));
-    drop(tap);
-    bridge.join().unwrap();
-    let got = rx.blocking_recv().unwrap();
-    assert_eq!(got.message_id, column.message_id);
-    assert!(
-        rx.blocking_recv().is_none(),
-        "only the column, then the end"
-    );
 }
 
 /// A stream that ends counts the batch that was filling up as unsent, and its open batches as

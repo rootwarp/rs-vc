@@ -92,7 +92,7 @@ pub const MAX_COLUMN_REQUESTS: usize = 32;
 /// | our block requests ([`MAX_BLOCK_BYTES`]) | 64 MiB |
 /// | our envelope requests ([`MAX_ENVELOPE_BYTES`](super::envelopes::MAX_ENVELOPE_BYTES)) | 32 MiB |
 /// | their unread stream windows: 32 × 256 KiB of yamux | 8 MiB |
-/// | gossip with `validate_gossip` ([`GOSSIP_BYTES`](crate::service::validate::lanes::GOSSIP_BYTES)) | 331 MiB |
+/// | gossip ([`GOSSIP_BYTES`](crate::service::validate::lanes::GOSSIP_BYTES)) | 331 MiB |
 /// | the AS numbers of the cap per AS ([`TABLE_BYTES`](crate::peers::ip_asn::TABLE_BYTES)); 84 MiB while they are read ([`LOAD_BYTES`](crate::peers::ip_asn::LOAD_BYTES)), before the swarm starts and any other row is used | 49 MiB |
 /// | sum | 1,000 MiB |
 ///

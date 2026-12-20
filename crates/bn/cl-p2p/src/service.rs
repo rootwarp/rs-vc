@@ -21,7 +21,7 @@
 //!   success. The finalized part of a DataColumnSidecarsByRange v1 answer comes from its
 //!   `GetDataColumnsByRange` ([`crate::rpc::store_columns`]); without it cl-chain serves the
 //!   whole range.
-//! - **The swarm** ([`swarm::serving_swarm`]): the ignore-all gossipsub on the topic list
+//! - **The swarm** ([`swarm::serving_swarm`]): the gossipsub on the topic list
 //!   (`gossip_topics`), the attestation subnets and the custody column subnets, under the fork digests that cl-chain's
 //!   subscriptions name ([`digests::DigestTopics`]): a superseded digest's topics leave two
 //!   epochs after its change ([`DIGEST_GRACE_EPOCHS`]), so the topic set stays within its bound
@@ -36,12 +36,10 @@
 //!   one autonomous system gets at most 25 % of the dials and of the connections
 //!   ([`crate::peers::ip_asn`]); on a public network without one the start logs a warning. A dial
 //!   waits for our first Status: a reference CL drops a peer that sends none.
-//! - **The column hand-off** ([`validate`]): the gossipsub's capture tap gives a copy of each
-//!   `data_column_sidecar_*` message, and they go to cl-chain's `GossipService/Validate`, from
-//!   which cl-chain stores its custody columns. Every message is reported IGNORE before that,
-//!   so cl-chain's verdicts change nothing. With `validate_gossip` there is no tap: every message
-//!   waits for the verdict of cl-chain ([`validate::lanes`]), and gossipsub forwards what cl-chain
-//!   ACCEPTs.
+//! - **The gossip verdicts** ([`validate`]): every gossip message goes to cl-chain's
+//!   `GossipService/Validate` and waits for the verdict ([`validate::lanes`]). gossipsub forwards what
+//!   cl-chain ACCEPTs, and a REJECT lowers the score of the peer. Without a verdict in time a message
+//!   is IGNORE. cl-chain stores its custody columns from these messages too.
 //! - **The bans** ([`crate::peers::bans`], [`bans`]): a peer that a fatal `ReportPeer` or
 //!   `DisconnectPeer` cuts off, or whose score is graylisted
 //!   ([`crate::peers::manager::GraylistWatch`]), is banned for an hour. The list is in
@@ -158,11 +156,6 @@ pub const DIAL_EVERY: Duration = Duration::from_secs(2);
 
 /// How long a connection with no open stream stays up.
 pub const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Column sidecars the capture tap holds for the column hand-off at most \[est\]: a few slots
-/// of the column subnets. The tap keeps only those topics, so it holds at most this many
-/// sidecars, each within its topic's cap. Past it the tap drops and counts them.
-pub const TAP_CAPACITY: usize = 1024;
 
 /// How many epochs the topics of a superseded fork digest stay subscribed:
 /// `altair/p2p-interface.md`, "Transitioning the gossip" (which the Fulu and Gloas specs point
@@ -569,38 +562,21 @@ pub async fn serve<E: EthSpec>(
         gossip: None,
         limits,
     };
-    // The hand-off of gossip ends at the stop, and the bridge thread with the swarm's tap.
-    let (tap, handler, verdicts, handing_off) = if settings.validate_gossip {
-        let judging = validate::lanes::start::<E>(
-            &chain,
-            &link,
-            current_slot(&network),
-            validate::HandOffLimits::lanes(),
-            &mut hooks.unprefixed,
-            &stop,
-        );
-        (None, Some(judging.handler), judging.verdicts, judging.tasks)
-    } else {
-        let metrics = validate::HandOffMetrics::register(&mut hooks.unprefixed);
-        let (tap, reader) = crate::gossip::capture_tap_counted(TAP_CAPACITY, metrics.tap_counter());
-        let (columns, handed) = mpsc::channel(validate::COLUMN_QUEUE);
-        validate::bridge_tap::<E>(reader, columns, metrics.clone())
-            .map_err(|e| ServeError::Software(format!("the column hand-off thread: {e}")))?;
-        let task = tokio::spawn(validate::hand_off(
-            chain.clone(),
-            link.clone(),
-            handed,
-            metrics,
-            validate::HandOffLimits::default(),
-            stop.clone(),
-        ));
-        let tap = tap.keeping(validate::is_column_topic);
-        (Some(tap), None, mpsc::unbounded_channel().1, vec![task])
-    };
+    let validate::lanes::Judging {
+        handler,
+        verdicts,
+        tasks: handing_off,
+    } = validate::lanes::start::<E>(
+        &chain,
+        &link,
+        current_slot(&network),
+        validate::HandOffLimits::default(),
+        &mut hooks.unprefixed,
+        &stop,
+    );
     let gossip = swarm::Gossip {
         topics,
-        tap,
-        handler,
+        handler: Some(handler),
         thresholds: settings.score_thresholds,
     };
     let genesis = network.genesis();
@@ -953,7 +929,7 @@ pub struct Owner<E: EthSpec> {
     banned: watch::Sender<Vec<Ban>>,
     /// The calls that wait for their ban to be on disk ([`bans::keep_saved`]).
     faulted: mpsc::Sender<network::Fault>,
-    /// The verdicts of the gossip messages that cl-chain validates; closed if it validates none.
+    /// The verdicts of cl-chain on the gossip messages.
     verdicts: mpsc::UnboundedReceiver<validate::lanes::Judged>,
 }
 

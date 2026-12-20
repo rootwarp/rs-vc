@@ -44,7 +44,6 @@ discv5_uid = 992                        # the UID of ethswarm-discv5
 store_socket = "/run/ethswarm/cl-store/cl-store.sock"
 store_uid = 995                         # the UID of ethswarm-store
 serve_envelopes = true
-validate_gossip = true                  # cl-chain gives the verdicts; false: IGNORE for each message
 # listen = ["/ip4/0.0.0.0/tcp/9000", "/ip4/0.0.0.0/udp/9001/quic-v1"]
 # chain_socket = "/run/ethswarm/cl-chain/cl-chain.sock"
 # discv5_socket = "/run/ethswarm/cl-discv5/cl-discv5.sock"
@@ -465,7 +464,7 @@ time (a skipped hour is still closed, with the peers connected throughout).
 
 ## Gossip
 
-`gossip::IgnoreAll::new(&gossip_cfg, &mut registry)` builds the probe's gossipsub (`src/gossip`):
+`gossip::IgnoreAll::new(&gossip_cfg, &mut registry)` builds the gossipsub of the service and of `devnet-probe` (`src/gossip`):
 StrictNoSign (`ValidationMode::Anonymous`, `MessageAuthenticity::Anonymous`), manual
 validation, the Altair message-id, `max_message_size()` as the RPC cap and the phase0 mesh and
 cache parameters. It subscribes exactly `gossip_cfg.topics` (by default only
@@ -480,7 +479,7 @@ digest `compute_max_data_column_sidecar_size()` (44,072 bytes on Sepolia and Hoo
 off the schedule, or a Gloas topic under a Fulu digest, has no cap, and its message is refused
 unread.
 
-What this crate bounds in the probe's gossipsub:
+What this crate bounds in gossipsub:
 
 - **Subscriptions**: per peer, only subscriptions to whitelisted topics, at most 418 plus 4;
   an RPC with more than 418 subscriptions (every topic of two fork digests: a supernode's
@@ -508,7 +507,8 @@ What this crate bounds in the probe's gossipsub:
   of topics and peers.
 - **Payloads**: compressed data at most `max_compressed_len(MAX_PAYLOAD_SIZE)`, decompressed
   data at most the topic's SSZ cap at its fork digest, RPCs at most `max_message_size()`.
-- **IHAVE**: ignored (`max_ihave_messages_heartbeat` 0). The probe uses mesh push only.
+- **IHAVE**: ignored (`max_ihave_messages_heartbeat` 0), so a node gets only what its mesh pushes. #1955
+  decides on lazy pull for the service.
 
 - **Score state**: gossipsub keeps the score of a peer that left for one epoch (384 s on Mainnet,
   `retain_score`) if it is 0 or less. The application scores are of at most 1,024 peers. The
@@ -520,9 +520,10 @@ gossipsub's other internal per-peer state is bounded only by upstream's own limi
 
 ### The verdicts of cl-chain
 
-By default every message is IGNORE and cl-p2p forwards none. `validate_gossip = true` in `[p2p]`
-gives every message to cl-chain (`service::validate::lanes`). The `gossip-topics.toml` of this crate
-names each topic that cl-chain validates. The subnets are not in it, because cl-chain names them.
+cl-p2p gives every message to cl-chain (`service::validate::lanes`). No key turns this off: cl-chain
+gets its blocks, payload envelopes and columns only from these messages and from its own requests.
+The `gossip-topics.toml` of this crate names each topic that cl-chain validates. The subnets are not
+in it, because cl-chain names them.
 
 - cl-p2p forwards a message after ACCEPT only. REJECT lowers the score of the peer that sent it. No
   verdict by the deadline, no stream, no room and an unknown verdict are IGNORE. A late ACCEPT
@@ -555,10 +556,10 @@ Every topic that the node subscribes has parameters (`TopicParams::gloas`): `bea
 
 - **Up to 5 points** for an epoch in the mesh.
 - **Up to 20 points** for first deliveries, at twice its share of the expected rate. gossipsub
-  counts only the messages that we ACCEPT, so this is 0 without `validate_gossip`.
-- **Nothing for a missing message.** The mesh delivery penalties have weight 0. With IGNORE no
-  delivery counts, so they would take every honest peer below 0. They need ACCEPT (#1555) and
-  thresholds from measured rates (#1550).
+  counts only the messages that we ACCEPT.
+- **Nothing for a missing message.** The mesh delivery penalties have weight 0. Only a message that we
+  ACCEPT counts as a delivery, so while cl-chain syncs or is away they would take every honest peer
+  below 0. They need thresholds from measured rates (#1550).
 - **−1,250 × n²** for n invalid messages, also those that cl-chain REJECTs, which is more than all
   topics of every live digest can give. They are forgotten in an epoch.
 

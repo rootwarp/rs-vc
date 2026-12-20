@@ -1,13 +1,13 @@
-//! The gossipsub of cl-p2p, subscribed to the configured topics (`beacon_block` by default). It
-//! reports IGNORE for every message, as the probe does, and forwards no data message at all. With a
-//! [`Handler`], it reports the verdicts of cl-chain, and forwards what cl-chain ACCEPTs.
+//! The gossipsub of cl-p2p, subscribed to the configured topics (`beacon_block` by default). In
+//! the service it has a [`Handler`]: it reports the verdicts of cl-chain, and forwards what cl-chain
+//! ACCEPTs. In `devnet-probe` it has none: it reports IGNORE for every message, and forwards no data
+//! message at all.
 //!
 //! - [`config`]: [`GossipConfig`] (topics, caps, timings), the gossipsub settings it builds
 //!   (StrictNoSign, manual validation, the Altair message-id) and [`WireTransform`], the
 //!   bounded snappy transform from `p2p-wire`.
 //! - [`ignore_all`]: [`IgnoreAll`], the behaviour that wraps gossipsub, reports IGNORE for each
-//!   message, or its verdict, and exposes no way to publish, with an optional bounded
-//!   [`CaptureTap`].
+//!   message, or its verdict, and exposes no way to publish.
 //! - [`topics`]: [`TopicList`], the configured topic names (`gossip-topics.toml`),
 //!   each loaded through `GossipTopic::parse`, and their [`ByteBudget`].
 //!
@@ -24,14 +24,13 @@ pub(crate) mod tests;
 
 pub use config::{GossipConfig, TopicSet, WireTransform};
 pub use ignore_all::{
-    capture_tap, capture_tap_counted, CaptureReader, CaptureTap, Captured, Handler, IgnoreAll,
-    IgnoreAllEvent, ProbeGossipsub, ValidationSink,
+    Captured, Handler, IgnoreAll, IgnoreAllEvent, ProbeGossipsub, ValidationSink,
 };
 pub use topics::{ByteBudget, TopicList, TopicListError, MAX_FORK_DIGESTS};
 
 use libp2p::gossipsub::{ConfigBuilderError, SubscriptionError};
 
-/// Why the probe's gossipsub could not be built.
+/// Why the gossipsub could not be built.
 #[derive(Debug, thiserror::Error)]
 pub enum GossipError {
     /// A zero heartbeat interval.
@@ -66,7 +65,7 @@ pub enum GossipError {
 async fn ignore_all_reports_every_message() {
     use std::collections::HashSet;
     const N: usize = 25;
-    let probe = tests::Probe::spawn(N).await;
+    let probe = tests::Probe::spawn().await;
     let neighbour = tests::Neighbour::spawn().await;
     neighbour.dial(probe.center.addr.clone()).await;
     neighbour.wait_for_mesh_with(probe.center.peer).await;
@@ -98,27 +97,16 @@ async fn ignore_all_reports_every_message() {
     let theirs = neighbour.metrics();
     assert_eq!(theirs.sum("topic_msg_published"), N as u64);
     assert!(theirs.sum("topic_msg_sent_counts") >= N as u64);
-
-    // The tap got every message, with its decompressed bytes.
-    let mut captured = 0;
-    while let Some(c) = probe.capture.try_next() {
-        assert!(sent.contains(&libp2p::gossipsub::MessageId::new(&c.message_id)));
-        assert_eq!(c.data.len(), 200);
-        captured += 1;
-    }
-    assert_eq!((captured, probe.capture.dropped()), (N, 0));
 }
 
 /// Three forwarding gossipsub neighbours and a scripted meshsub peer around the probe. Each
 /// neighbour's transport taps the bytes it reads from every stream, and the scripted peer reads
 /// the probe's stream itself; the data messages (`RPC.publish`) in what the probe sent are
 /// counted from those bytes. Through a flood with duplicates, IWANT for every seen id (before
-/// and after the message cache has shifted them out) and an overload burst past the capture
-/// queue, the probe sends none, while the same taps see the neighbours' forwards to each other.
+/// and after the message cache has shifted them out) and an overload burst, the probe sends none, while the same taps see the neighbours' forwards to each other.
 #[tokio::test]
 async fn zero_egress_wire_bytes() {
-    const CAPTURE: usize = 64;
-    let probe = tests::Probe::spawn(CAPTURE).await;
+    let probe = tests::Probe::spawn().await;
     let observed = tests::run_scenarios(&probe.center, || {
         probe.metrics().sum("heartbeat_duration_count")
     })
@@ -173,15 +161,4 @@ async fn zero_egress_wire_bytes() {
     assert!(metrics.sum_matching("mesh_peer_counts", &tests::topic().to_string()) >= 3);
     // The message cache shifted past every message: more than mcache_len heartbeats ran.
     assert!(metrics.sum("heartbeat_duration_count") > config::MCACHE_LEN as u64);
-
-    // The capture queue held CAPTURE messages and counted the rest as dropped.
-    let mut captured = 0;
-    while probe.capture.try_next().is_some() {
-        captured += 1;
-    }
-    assert_eq!(captured, CAPTURE);
-    assert_eq!(
-        captured as u64 + probe.capture.dropped(),
-        observed.delivered as u64
-    );
 }

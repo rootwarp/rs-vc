@@ -197,7 +197,7 @@ pub fn build_swarm<E: EthSpec>(
     build(keypair, cfg, req_resp, None)
 }
 
-/// [`build_swarm`] with `gossip`, the ignore-all gossipsub, in the gossipsub slot.
+/// [`build_swarm`] with `gossip` in the gossipsub slot.
 ///
 /// # Errors
 ///

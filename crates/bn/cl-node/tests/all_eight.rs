@@ -247,7 +247,7 @@ fn write_config(execution_client: &str) {
         &format!(
             "[p2p]\nlisten = [\"/ip4/127.0.0.1/tcp/0\"]\nmode = \"local\"\nchain_uid = {chain}\n\
              discv5_uid = {discv5}\nstore_socket = \"/run/ethswarm/cl-store/cl-store.sock\"\n\
-             store_uid = {store}\nserve_envelopes = true\nvalidate_gossip = true\n"
+             store_uid = {store}\nserve_envelopes = true\n"
         ),
     );
     config(

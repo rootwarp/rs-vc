@@ -74,7 +74,7 @@ pub type ProbeSpec = consensus_types::Mainnet;
 /// (listened for only with a responder) and the custody columns by range and by root.
 pub type ReqRespSlot = Control<ProbeSpec>;
 
-/// The gossipsub slot: ignore-all gossipsub, or nothing.
+/// The gossipsub slot: [`IgnoreAll`], or nothing.
 pub type GossipsubSlot = Toggle<IgnoreAll>;
 
 /// [`SpecBehaviour`] over [`ProbeSpec`].

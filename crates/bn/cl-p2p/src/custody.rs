@@ -1,9 +1,9 @@
 //! The subnets of the node: cl-chain's `WatchSubscriptions` body (`ethswarm.chain.v1`)
 //! names the node's custody columns, its attestation subnets and the fork digests to join them
 //! under, and [`subscribe`] joins exactly their `data_column_sidecar_{subnet_id}` and
-//! `beacon_attestation_{subnet_id}` topics on the ignore-all gossipsub
-//! ([`IgnoreAll::subscribe`]), which reports IGNORE for their messages like for every other
-//! topic. The attestation subnets are also what peers are told, in the MetaData
+//! `beacon_attestation_{subnet_id}` topics on the gossipsub
+//! ([`IgnoreAll::subscribe`]). cl-chain validates their messages like those of every other topic.
+//! The attestation subnets are also what peers are told, in the MetaData
 //! ([`CustodySubscriptions::metadata`]) and in the ENR ([`CustodySubscriptions::attnets`]).
 //!
 //! The body is checked before anything is subscribed ([`CustodySubscriptions::from_chain`]): at

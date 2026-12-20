@@ -1,19 +1,19 @@
-//! What the probe's gossipsub is built from: the subscribed topics (configuration, so custody
+//! What the gossipsub of the service and of `devnet-probe` is built from: the subscribed topics (configuration, so custody
 //! column subnets and capture topics are added without code), the topic caps, and the
-//! gossipsub settings the ignore-all profile needs.
+//! gossipsub settings.
 //!
 //! - `StrictNoSign`: `ValidationMode::Anonymous` with `MessageAuthenticity::Anonymous`
 //!   (`phase0/p2p-interface.md` "Topics and messages"); messages carrying `from`, `seqno`,
 //!   `signature` or `key` are refused.
 //! - Manual validation (`validate_messages`): nothing is forwarded until the application
-//!   reports `Accept`, which [`super::IgnoreAll`] never does.
+//!   reports `Accept`, which [`super::IgnoreAll`] does only for a verdict of cl-chain.
 //! - The Altair message-id over the decompressed data, and [`WireTransform`], the bounded
 //!   snappy transform, which decodes and caches only subscribed topics.
 //! - `max_message_size()` as the RPC cap, and the phase0 mesh and cache parameters.
 //! - A subscription filter ([`ProbeSubscriptionFilter`]): gossipsub keeps, for each peer, only
 //!   the subscriptions to whitelisted topics, from RPCs of bounded size.
 //! - Two [`TopicSet`]s, which grow all or nothing and never past [`MAX_TOPICS`], and shrink
-//!   by a whole fork digest ([`TopicSet::remove_digest`], when the probe retires it). Single topics
+//!   by a whole fork digest ([`TopicSet::remove_digest`], when the node retires it). Single topics
 //!   leave only the first ([`super::IgnoreAll::unsubscribe`]):
 //!   - the subscribed set, behind the transform: [`GossipConfig::topics`] at start, and the
 //!     topics subscribed later ([`super::IgnoreAll::subscribe`], e.g. the custody column
@@ -25,7 +25,7 @@
 //!     announced it still meshes with them on the same connection. A whitelisted topic we do
 //!     not subscribe is still refused by the transform before decompression.
 //! - Metric labels for our own topics only ([`metrics_config`]).
-//! - Mesh push only: IHAVE is ignored, so no IWANT is sent.
+//! - Mesh push only: IHAVE is ignored, so no IWANT is sent (#1955).
 //!
 //! [`GossipConfig::ethereum_profile`] takes `seen_ttl` from a network's [`ChainConfig`].
 
@@ -349,8 +349,8 @@ impl GossipConfig {
             .message_id_fn(message_id)
             .max_transmit_size(max_message_size())
             .max_control_message_size(MAX_CONTROL_MESSAGE_SIZE)
-            // The probe uses mesh push only; lazy pull is off: it asks for no message a peer
-            // announces in IHAVE, because it forwards none and needs only what its mesh pushes.
+            // Lazy pull is off: the node asks for no message that a peer announces in IHAVE, and gets
+            // only what its mesh pushes. devnet-probe needs no more. #1955 decides on the service.
             .max_ihave_messages_heartbeat(0)
             .heartbeat_interval(self.heartbeat_interval)
             .heartbeat_initial_delay(self.heartbeat_initial_delay)
@@ -713,7 +713,7 @@ mod tests {
         use crate::gossip::tests::{compressed, handled, id_of, payload, rpc, topic};
         use crate::gossip::tests::{Probe, Scripted};
         use libp2p::identity::Keypair;
-        let probe = Probe::spawn(16).await;
+        let probe = Probe::spawn().await;
         let center = &probe.center;
         let mut scripted = Scripted::connect(&center.addr).await;
         let topic = topic().to_string();

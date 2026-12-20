@@ -1,12 +1,12 @@
 //! The probe swarm of a network: [`build_swarm`] (TCP, Noise XX, yamux then mplex, connection
 //! limits, identify) with its req/resp behaviour ([`Control`]) over the network's preset and fork
-//! digests, and, if asked for, the ignore-all gossipsub ([`IgnoreAll`],
-//! [`build_swarm_with_gossip`]) on the given topics, with a capture tap.
+//! digests, and, if asked for, the gossipsub ([`IgnoreAll`],
+//! [`build_swarm_with_gossip`]) on the given topics.
 //!
 //! The service ([`super`]) and `devnet-probe` build it the same way ([`serving_swarm`]).
 
 use crate::behaviour::SpecBehaviour;
-use crate::gossip::{CaptureTap, GossipConfig, Handler, IgnoreAll};
+use crate::gossip::{GossipConfig, Handler, IgnoreAll};
 use crate::peers::scoring::{self, ScoreThresholds};
 use crate::rpc::blocks::{BlockSource, ByRangeResponder, WindowStart};
 use crate::rpc::codec::Deadlines;
@@ -91,10 +91,8 @@ pub fn fixed_metadata(custody_group_count: u64) -> Arc<SharedMetaData> {
 pub struct Gossip {
     /// The topics it subscribes.
     pub topics: Vec<GossipTopic>,
-    /// Every message, as gossipsub delivers it.
-    pub tap: Option<CaptureTap>,
-    /// Takes every message in place of the tap, if cl-chain gives the verdicts
-    /// ([`super::validate::lanes`]). Without it every message is IGNORE.
+    /// Takes every message, and cl-chain gives the verdicts ([`super::validate::lanes`]). Without it,
+    /// as in `devnet-probe`, every message is IGNORE.
     pub handler: Option<Handler>,
     /// The thresholds of the peer score.
     pub thresholds: ScoreThresholds,
@@ -142,7 +140,7 @@ fn envelope_window_start<E: EthSpec>(config: &ChainConfig, genesis: &Genesis) ->
 /// The probe swarm of the network of `config` and `genesis` under the preset `E`, with the
 /// node key `key`, answering from `sources` (BeaconBlocksByRange through a [`ByRangeResponder`]
 /// over `sources.blocks`, BeaconBlocksByHead through its head responder, at most
-/// `plan.limits.max_block_lookups` answers of either holding IPC calls), with the ignore-all
+/// `plan.limits.max_block_lookups` answers of either holding IPC calls), with the
 /// gossipsub on `gossip`'s topics if given (`plan.gossip` is not read). Every column answer is read and served under the
 /// network's caps ([`crate::rpc::network_context_table`]). Its metrics (`p2p_peers` excepted,
 /// which the owner of the swarm keeps: [`crate::transport::PeerMetrics`]) go to `registry`:
@@ -246,9 +244,6 @@ pub fn serving_swarm_in<E: EthSpec>(
             control.set_score_params(&gossip_cfg.scoring.params);
             let mut ignore_all =
                 IgnoreAll::new(&gossip_cfg, registry).map_err(|e| format!("gossipsub: {e}"))?;
-            if let Some(tap) = gossip.tap {
-                ignore_all = ignore_all.with_tap(tap);
-            }
             if let Some(handler) = gossip.handler {
                 ignore_all = ignore_all.with_handler(handler);
             }

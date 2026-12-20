@@ -45,7 +45,7 @@ fn big_list() -> String {
     format!("topics = [{}]\n", names.join(", "))
 }
 
-/// cl-chain's subscriptions on the fixture schedule, followed on a real ignore-all gossipsub.
+/// cl-chain's subscriptions on the fixture schedule, followed on a real gossipsub.
 struct Run {
     net: ChainNetwork,
     subs: Subscriptions,

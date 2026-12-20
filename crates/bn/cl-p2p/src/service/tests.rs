@@ -133,7 +133,6 @@ async fn the_metric_names_the_reports_read() {
     };
     let gossip = swarm::Gossip {
         topics: vec![GossipTopic::new(digest, GossipKind::BeaconBlock)],
-        tap: None,
         handler: None,
         thresholds: crate::peers::scoring::ScoreThresholds {
             graylist: -17_000.5,
@@ -227,7 +226,6 @@ async fn static_peers_make_room_on_an_ip() {
             Some((
                 swarm::Gossip {
                     topics: vec![GossipTopic::new([1; 4], GossipKind::BeaconBlock)],
-                    tap: None,
                     handler: None,
                     thresholds,
                 },

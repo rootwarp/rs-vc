@@ -1,7 +1,7 @@
 # The gossip topics of the node, on every network. Install the file as
 # /etc/ethswarm/gossip-topics.toml. cl-p2p subscribes each name under every fork digest it follows
-# (the current fork's, and the next one's ahead of a fork: two at most). It reports IGNORE for every
-# message, so it forwards none, unless `validate_gossip` is set. Read as data by
+# (the current fork's, and the next one's ahead of a fork: two at most). It forwards a message only
+# after cl-chain ACCEPTs it. Read as data by
 # cl_p2p::gossip::TopicList: each name must load through p2p-wire's GossipTopic::parse. A name that
 # it does not handle, a subnet id that is not canonical decimal in range, or a name listed twice
 # refuses the file.
