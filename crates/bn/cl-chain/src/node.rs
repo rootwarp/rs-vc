@@ -6,7 +6,7 @@
 //! |---|---|---|
 //! | `.` | [`DATA_DIR_MODE`] at its creation. An existing one keeps its mode | 0700 |
 //! | [`STORE_DIR`] | the MDBX env of blocks, states and the stamp ([`store_schema::env`]). cl-store reads it | 0750, a setgid bit kept |
-//! | `durable` | the restart base and the import log ([`crate::persist::durable`]) | by the umask |
+//! | `durable` | the restart base and the import log ([`crate::persist::durable`]) | 0700, its base directories too, and each file 0600. A start takes the bits of other users off an older one |
 //! | [`COLUMNS_DIR`] | the MDBX env of the data columns ([`cl_chain_columns`]), in `env`. cl-store reads it | 0700 at its creation. An existing one keeps its mode |
 //!
 //! cl-store opens the two envs read-only, as another user. It needs three things:

@@ -99,6 +99,11 @@ mod tests {
         for (links, from) in [(true, SLOT), (false, SLOT + 1)] {
             let dir = tempfile::tempdir().unwrap();
             unstamped_probe_store(dir.path(), links);
+            if !links {
+                // Without the migration, the open would take the chance for it.
+                let refused = store_schema::env::open_writer(dir.path(), opts());
+                assert!(matches!(refused, Err(store_schema::Error::NeedsColumnWriter)));
+            }
             let writer = open_rw(dir.path(), opts()).expect("the migration's rows are allowed");
             let txn = writer.begin_ro_txn().unwrap();
             assert_eq!(meta_u64(&txn, CONTIGUOUS_FROM_KEY).unwrap(), Some(from), "links {links}");

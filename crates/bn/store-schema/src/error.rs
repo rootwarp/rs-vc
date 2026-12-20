@@ -86,6 +86,10 @@ pub enum Error {
         /// The stored version.
         found: u64,
     },
+    /// [`open_writer`](crate::env::open_writer) met a column store from before `column_links`.
+    /// Open it with cl-chain-columns' `ColumnWriter` first, which migrates it. Nothing was written.
+    #[error("the column store has no column_links table: open it with ColumnWriter first")]
+    NeedsColumnWriter,
     /// The env holds a named table that is not in [`TABLES`](crate::tables::TABLES): a newer
     /// or foreign layout. Nothing was written.
     #[error("env holds table {name:?}, which this schema does not know")]

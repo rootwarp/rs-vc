@@ -41,7 +41,7 @@ pub enum BaseKind {
 }
 
 /// The bytes of a base to write, stored as given.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct BaseFiles<'a> {
     /// The block's SSZ.
     pub block: &'a [u8],
@@ -49,6 +49,17 @@ pub struct BaseFiles<'a> {
     pub state: &'a [u8],
     /// Its Gloas payload envelope's SSZ, if any.
     pub envelope: Option<&'a [u8]>,
+}
+
+impl fmt::Debug for BaseFiles<'_> {
+    /// Lengths, as for a [`Base`].
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BaseFiles")
+            .field("block_len", &self.block.len())
+            .field("state_len", &self.state.len())
+            .field("envelope_len", &self.envelope.map(<[u8]>::len))
+            .finish()
+    }
 }
 
 /// The restart base CURRENT names.
@@ -123,5 +134,23 @@ impl fmt::Display for BaseName {
             BaseKind::Finalized => "finalized",
         };
         write!(f, "{kind}-{}", hex::encode(self.root))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_debug_text_of_the_files_of_a_base_has_only_lengths() {
+        let files = BaseFiles {
+            block: &[7; 3],
+            state: &[7; 5],
+            envelope: Some(&[7; 2]),
+        };
+        assert_eq!(
+            format!("{files:?}"),
+            "BaseFiles { block_len: 3, state_len: 5, envelope_len: Some(2) }"
+        );
     }
 }

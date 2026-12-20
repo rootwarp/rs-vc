@@ -35,6 +35,11 @@ const ANCHOR: Checkpoint = Checkpoint {
     root: ROOT_A,
     epoch: 7,
 };
+/// An anchor of another chain.
+const OTHER: Checkpoint = Checkpoint {
+    root: ROOT_B,
+    epoch: 9,
+};
 
 fn files(tag: &'static str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (
@@ -657,7 +662,7 @@ fn install_anchor_fail_points_leave_old_or_new() {
     }
 }
 
-/// A crash at every step of the first open's VERSION write: the next open finds no VERSION and
+/// A crash at every step of the first open, which writes VERSION: the next open finds no VERSION and
 /// starts fresh, or finds it whole. Never a partial VERSION.
 #[test]
 fn version_fail_points_leave_none_or_whole() {
@@ -670,10 +675,16 @@ fn version_fail_points_leave_none_or_whole() {
     })
     .unwrap();
     let steps = seen.lock().unwrap().clone();
-    let want: Vec<(Step, String)> = [Step::Written, Step::Synced, Step::Renamed]
-        .into_iter()
-        .map(|s| (s, "VERSION".to_owned()))
-        .collect();
+    // The directories above `durable/` are fsync'd before there is a VERSION.
+    let want: Vec<(Step, String)> = [
+        (Step::DirSynced, "datadir"),
+        (Step::Written, "VERSION"),
+        (Step::Synced, "VERSION"),
+        (Step::Renamed, "VERSION"),
+    ]
+    .into_iter()
+    .map(|(s, n)| (s, n.to_owned()))
+    .collect();
     assert_eq!(steps, want);
     for (nth, (step, name)) in steps.iter().enumerate() {
         let datadir = tempfile::tempdir().unwrap();
@@ -858,6 +869,18 @@ fn log_bytes(datadir: &Path) -> Vec<u8> {
 
 fn write_log(datadir: &Path, bytes: &[u8]) {
     fs::write(durable(datadir).join("import.log"), bytes).unwrap();
+}
+
+/// The log of [`three_records`].
+fn three_records_bytes() -> Vec<u8> {
+    let datadir = tempfile::tempdir().unwrap();
+    three_records(datadir.path()).1
+}
+
+/// An open set that crashes at the first step `at`.
+fn open_to_crash(datadir: &Path, at: (Step, String)) -> FileSet {
+    let crash = move |step: Step, name: &str| (step, name) == (at.0, at.1.as_str());
+    FileSet::open_crashing(datadir, crash).unwrap().0
 }
 
 /// A log of three records, and their frames' bytes.
@@ -1162,6 +1185,349 @@ fn the_import_log_dir_entry_is_synced_before_an_append_is_acked() {
     assert!(durable(datadir.path()).join("import.log").exists());
     set.record_import(&record(ROOT_B, 2)).unwrap();
     assert_eq!(take_steps(&seen), steps(&[written, dir_synced]));
+}
+
+/// A new anchor is a new trust root. Until CURRENT names it, a crash leaves the old base with each of
+/// its imports. From then on the log is empty, also if a crash stops the open that empties it, and the
+/// imports after that stay.
+#[test]
+fn a_new_anchor_starts_with_an_empty_import_log() {
+    let (a, b) = (files("A"), files("B"));
+    let setup = |datadir: &Path| {
+        let (mut set, _) = open(datadir);
+        set.install_anchor(ANCHOR, &base_files(&a)).unwrap();
+        set.record_import(&record(ROOT_F, 1)).unwrap();
+    };
+    let datadir = tempfile::tempdir().unwrap();
+    setup(datadir.path());
+    let steps = steps_of(datadir.path(), |set| {
+        set.install_anchor(OTHER, &base_files(&b)).unwrap();
+    });
+    let named = (Step::Renamed, "CURRENT".to_owned());
+    let named = steps.iter().position(|step| *step == named).unwrap();
+    let of_log = |(_, name): &(Step, String)| name == "import.log";
+    assert!(!steps[..named].iter().any(of_log), "{steps:?}");
+    assert!(steps[named..].iter().any(of_log), "{steps:?}");
+    for (nth, at) in steps.iter().enumerate() {
+        // A crash of the next open too, at each step on the log.
+        for again in [
+            None,
+            Some(Step::Written),
+            Some(Step::Synced),
+            Some(Step::Renamed),
+        ] {
+            let what = format!("{at:?}, {again:?}");
+            let datadir = tempfile::tempdir().unwrap();
+            setup(datadir.path());
+            let mut set = open_to_crash(datadir.path(), at.clone());
+            set.install_anchor(OTHER, &base_files(&b)).unwrap_err();
+            drop(set);
+            if let Some(step) = again {
+                let crash = move |s: Step, name: &str| s == step && name == "import.log";
+                let opened = FileSet::open_crashing(datadir.path(), crash);
+                assert_eq!(opened.is_err(), nth >= named, "{what}");
+            }
+            let (mut set, loaded) = open(datadir.path());
+            let (root, mut imports) = if nth < named {
+                (ROOT_A, vec![record(ROOT_F, 1)])
+            } else {
+                (ROOT_B, vec![])
+            };
+            assert_eq!(loaded.base.unwrap().root, root, "{what}");
+            assert_eq!(loaded.imports, imports, "{what}");
+            set.record_import(&record(ROOT_G, 2)).unwrap();
+            drop(set);
+            imports.push(record(ROOT_G, 2));
+            assert_eq!(open(datadir.path()).1.imports, imports, "{what}");
+        }
+    }
+}
+
+/// An install that fails in a process that goes on: before CURRENT the old base takes the next import.
+/// After it the log can be of the old chain, so the set takes none until the next open.
+#[test]
+fn a_failed_install_takes_no_import_into_the_old_log() {
+    let (a, b) = (files("A"), files("B"));
+    for (step, name, named) in [
+        (Step::Synced, "CURRENT", false),
+        (Step::Renamed, "CURRENT", true),
+        (Step::Written, "import.log", true),
+    ] {
+        let datadir = tempfile::tempdir().unwrap();
+        let (mut set, _) = open(datadir.path());
+        set.install_anchor(ANCHOR, &base_files(&a)).unwrap();
+        write_log(datadir.path(), &three_records_bytes());
+        drop(set);
+        let mut set = open_to_crash(datadir.path(), (step, name.to_owned()));
+        set.install_anchor(OTHER, &base_files(&b)).unwrap_err();
+        let next = set.record_import(&record(ROOT_G, 2));
+        drop(set);
+        let imports = open(datadir.path()).1.imports.len();
+        if named {
+            assert!(matches!(next, Err(Error::Poisoned)), "{step:?}: {next:?}");
+            assert_eq!(imports, 0, "{step:?}");
+        } else {
+            next.unwrap();
+            assert_eq!(imports, 4, "{step:?}");
+        }
+    }
+}
+
+/// A directory in the place of the log fails the install before it writes anything.
+#[test]
+fn a_directory_in_the_place_of_the_log_fails_the_install() {
+    let (a, b) = (files("A"), files("B"));
+    let datadir = tempfile::tempdir().unwrap();
+    let (mut set, _) = open(datadir.path());
+    set.install_anchor(ANCHOR, &base_files(&a)).unwrap();
+    let log = durable(datadir.path()).join("import.log");
+    fs::create_dir(&log).unwrap();
+    let before = tree(&durable(datadir.path()));
+    let err = set.install_anchor(OTHER, &base_files(&b)).unwrap_err();
+    assert!(
+        err.to_string().contains("import.log is a directory"),
+        "{err}"
+    );
+    assert_eq!(tree(&durable(datadir.path())), before);
+    fs::remove_dir(&log).unwrap();
+    set.install_anchor(OTHER, &base_files(&b)).unwrap();
+}
+
+/// The anchor that a finalized base carries is not written again, so no crash can lose its dir.
+#[test]
+fn the_anchor_of_a_finalized_base_is_not_installed_again() {
+    let datadir = tempfile::tempdir().unwrap();
+    let (a, f) = (files("A"), files("F"));
+    let (mut set, _) = open(datadir.path());
+    set.install_anchor(ANCHOR, &base_files(&a)).unwrap();
+    set.advance_finality(ROOT_F, &base_files(&f)).unwrap();
+    set.record_import(&record(ROOT_G, 2)).unwrap();
+    let err = set.install_anchor(ANCHOR, &base_files(&f)).unwrap_err();
+    assert!(matches!(err, Error::AnchorIsInstalled { .. }), "{err:?}");
+    drop(set);
+    assert_anchor_dir(datadir.path(), "refused");
+    let (_, loaded) = open(datadir.path());
+    assert_base(&loaded, BaseKind::Finalized, ROOT_F, "F");
+    assert_eq!(loaded.imports, [record(ROOT_G, 2)]);
+}
+
+/// A set with a finalized base, its anchor and one record.
+fn full_set(datadir: &Path) {
+    let (a, f) = (files("A"), files("F"));
+    let (mut set, _) = open(datadir);
+    set.install_anchor(ANCHOR, &base_files(&a)).unwrap();
+    set.advance_finality(ROOT_F, &base_files(&f)).unwrap();
+    set.record_import(&record(ROOT_F, 1)).unwrap();
+}
+
+/// Each path of [`full_set`], relative to `durable/`: the directories, then the files.
+fn paths_of_a_full_set() -> (Vec<String>, Vec<String>) {
+    let bases = [("anchor", ROOT_A), ("finalized", ROOT_F)];
+    let bases = bases.map(|(kind, root)| format!("{kind}-{}", hex(&root)));
+    let mut paths = ["VERSION", "CURRENT", "import.log"]
+        .map(String::from)
+        .to_vec();
+    for base in &bases {
+        for file in ["anchor", "block.ssz", "state.ssz", "envelope.ssz"] {
+            paths.push(format!("{base}/{file}"));
+        }
+    }
+    ([vec![String::new()], bases.to_vec()].concat(), paths)
+}
+
+/// Each path under `path` with its mode and, of a file, its bytes.
+fn tree(path: &Path) -> Vec<(PathBuf, u32, Vec<u8>)> {
+    if path.is_file() {
+        return vec![(path.to_path_buf(), mode(path), fs::read(path).unwrap())];
+    }
+    let mut found = vec![(path.to_path_buf(), mode(path), vec![])];
+    let mut paths: Vec<_> = fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    paths.sort();
+    found.extend(paths.iter().flat_map(|path| tree(path)));
+    found
+}
+
+/// The open does not go through a symlink in the place of `durable/`, of a base directory or of a file,
+/// also if the target has the good bytes. The target keeps its bytes and its modes, which are open to
+/// other users here.
+#[test]
+fn a_symlink_in_the_set_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dirs, paths) = paths_of_a_full_set();
+    for path in dirs.iter().chain(&paths) {
+        let datadir = tempfile::tempdir().unwrap();
+        full_set(datadir.path());
+        let mut at = durable(datadir.path());
+        if !path.is_empty() {
+            at = at.join(path);
+        }
+        let target = datadir.path().join("target");
+        fs::rename(&at, &target).unwrap();
+        if path == "import.log" {
+            // A torn tail, which an open would cut.
+            let torn = fs::read(&target).unwrap()[..49].to_vec();
+            fs::write(&target, torn).unwrap();
+        }
+        for (path, mode, _) in tree(&target) {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o044)).unwrap();
+        }
+        let before = tree(&target);
+        std::os::unix::fs::symlink(&target, &at).unwrap();
+        match FileSet::open(datadir.path()).unwrap_err() {
+            Error::Io(e) => assert!(e.to_string().contains("is a symlink"), "{path}: {e}"),
+            // The base that CURRENT names.
+            Error::BaseNotDir { .. } => assert!(path.starts_with("finalized-"), "{path}"),
+            e => panic!("{path}: {e:?}"),
+        }
+        assert_eq!(tree(&target), before, "{path}");
+    }
+}
+
+/// A new anchor does not read the old log: with a corrupt frame, with only a short tail, and with a
+/// symlink in its place, the log is empty after it. A crash before CURRENT names the anchor leaves the
+/// log as it was, and one after it leaves a set that opens.
+#[test]
+fn a_new_anchor_replaces_a_log_that_does_not_read() {
+    let (a, b) = (files("A"), files("B"));
+    let mut corrupt = three_records_bytes();
+    corrupt[20] ^= 1;
+    let new = format!("anchor-{}", hex(&ROOT_B));
+    for (what, log) in [("corrupt", corrupt), ("short", vec![7; 49])] {
+        for (crash, named) in [
+            (Some((Step::Synced, new.as_str())), false),
+            (Some((Step::Renamed, new.as_str())), false),
+            (Some((Step::Synced, "CURRENT")), false),
+            (Some((Step::Renamed, "CURRENT")), true),
+            (Some((Step::Swapped, new.as_str())), true),
+            (Some((Step::Synced, "import.log")), true),
+            (Some((Step::Renamed, "import.log")), true),
+            (None, true),
+        ] {
+            let at = format!("{what}: {crash:?}");
+            let datadir = tempfile::tempdir().unwrap();
+            let (mut set, _) = open(datadir.path());
+            set.install_anchor(ANCHOR, &base_files(&a)).unwrap();
+            drop(set);
+            let (step, name) = crash.unwrap_or((Step::Written, "no crash"));
+            let mut set = open_to_crash(datadir.path(), (step, name.to_owned()));
+            // After the open, which refuses or cuts it.
+            write_log(datadir.path(), &log);
+            let installed = set.install_anchor(OTHER, &base_files(&b));
+            assert_eq!(installed.is_ok(), crash.is_none(), "{at}");
+            drop(set);
+            if !named {
+                assert_eq!(log_bytes(datadir.path()), log, "{at}");
+            }
+            if !named && what == "corrupt" {
+                let err = FileSet::open(datadir.path()).unwrap_err();
+                assert!(matches!(err, Error::CorruptImportLog { .. }), "{at}");
+                continue;
+            }
+            let (_, loaded) = open(datadir.path());
+            let root = if named { ROOT_B } else { ROOT_A };
+            assert_eq!(loaded.base.unwrap().root, root, "{at}");
+            assert!(log_bytes(datadir.path()).is_empty(), "{at}");
+        }
+    }
+
+    let datadir = tempfile::tempdir().unwrap();
+    let (mut set, _) = open(datadir.path());
+    let target = datadir.path().join("target");
+    fs::write(&target, b"of the operator").unwrap();
+    let log = durable(datadir.path()).join("import.log");
+    std::os::unix::fs::symlink(&target, &log).unwrap();
+    set.install_anchor(ANCHOR, &base_files(&a)).unwrap();
+    assert!(fs::symlink_metadata(&log).unwrap().is_file());
+    assert!(log_bytes(datadir.path()).is_empty());
+    assert_eq!(fs::read(&target).unwrap(), b"of the operator");
+}
+
+/// The append opens `import.log` each time, and a write replaces a planted temp file.
+#[test]
+fn a_symlink_planted_while_the_set_is_open_is_not_followed() {
+    let datadir = tempfile::tempdir().unwrap();
+    let (a, f) = (files("A"), files("F"));
+    let (mut set, _) = open(datadir.path());
+    set.install_anchor(ANCHOR, &base_files(&a)).unwrap();
+    let dir = durable(datadir.path());
+    let target = datadir.path().join("target");
+    fs::write(&target, b"of the operator").unwrap();
+    for planted in ["import.log", "CURRENT.tmp"] {
+        std::os::unix::fs::symlink(&target, dir.join(planted)).unwrap();
+    }
+    let err = set.record_import(&record(ROOT_F, 1)).unwrap_err();
+    assert!(matches!(err, Error::Io(_)), "{err:?}");
+    set.advance_finality(ROOT_F, &base_files(&f)).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"of the operator");
+    fs::remove_file(dir.join("import.log")).unwrap();
+    drop(set);
+    let (_, loaded) = open(datadir.path());
+    assert_base(&loaded, BaseKind::Finalized, ROOT_F, "F");
+}
+
+/// The permission bits of `path`.
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// A new set is 0700 and 0600. A set that let in others, as an older build left it, opens and is the
+/// same again. The files of the operator keep their mode.
+#[test]
+fn only_the_owner_can_read_the_set() {
+    use std::os::unix::fs::PermissionsExt;
+    let datadir = tempfile::tempdir().unwrap();
+    full_set(datadir.path());
+    let dir = durable(datadir.path());
+    let (dirs, paths) = paths_of_a_full_set();
+    let all_tight = |what: &str| {
+        for (paths, want) in [(&dirs, 0o700), (&paths, 0o600)] {
+            for path in paths {
+                assert_eq!(mode(&dir.join(path)), want, "{what}: {path:?}");
+            }
+        }
+    };
+    all_tight("new");
+
+    let chmod = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    dirs.iter().for_each(|path| chmod(&dir.join(path), 0o755));
+    paths.iter().for_each(|path| chmod(&dir.join(path), 0o644));
+    let notes = dir.join("operator-notes");
+    fs::write(&notes, b"kept").unwrap();
+    chmod(&notes, 0o644);
+    let (_, loaded) = open(datadir.path());
+    assert_base(&loaded, BaseKind::Finalized, ROOT_F, "F");
+    all_tight("opened again");
+    assert_eq!(mode(&notes), 0o644);
+
+    // Less than that is the choice of the operator.
+    chmod(&dir.join("VERSION"), 0o400);
+    drop(open(datadir.path()));
+    assert_eq!(mode(&dir.join("VERSION")), 0o400);
+}
+
+/// The error of a huge CURRENT or VERSION has only its start: the rest is not read.
+#[test]
+fn a_huge_current_or_version_is_not_read_whole() {
+    let datadir = tempfile::tempdir().unwrap();
+    full_set(datadir.path());
+    let dir = durable(datadir.path());
+    for name in ["CURRENT", "VERSION"] {
+        let good = fs::read(dir.join(name)).unwrap();
+        fs::write(dir.join(name), vec![b'1'; 1 << 20]).unwrap();
+        let (Error::BadCurrent { found } | Error::UnknownVersion { found }) =
+            FileSet::open(datadir.path()).unwrap_err()
+        else {
+            panic!("{name}: another error");
+        };
+        assert_eq!(found, "1".repeat(128), "{name}");
+        fs::write(dir.join(name), good).unwrap();
+    }
 }
 
 /// CRC32C (Castagnoli), as RFC 3720 defines it, to build frames by hand.

@@ -814,16 +814,22 @@ async fn node_mode_ends_after_a_half_install() {
     let _verify = node::ClVerify::start(&host.verify, &network);
     let mut child = host.start();
     let channel = connect(&host.socket, &child).await;
-    // The core reads the import log when it starts.
-    let log = node::data_dir(&host).join("durable/import.log");
-    mkdir(&log, 0o700);
+    // A leftover that cannot be deleted: the install deletes these last, after CURRENT names the anchor.
+    let durable = node::data_dir(&host).join("durable");
+    let stuck = durable.join("stuck.tmp");
+    mkdir(&stuck, 0o700);
+    std::fs::write(stuck.join("file"), "").unwrap();
+    let mode = |mode| std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(mode));
+    mode(0o500).unwrap();
     // The stop of the process can end the stream before the answer.
     let failed = node::try_bootstrap(&channel, &network, &network.anchor).await;
     assert!(!matches!(failed, Ok(Ok(_))), "{failed:?}");
     let (code, text) = ended(&mut child).await;
     assert_eq!(code, Some(70), "{text}");
+    let current = std::fs::read_to_string(durable.join("CURRENT")).unwrap();
+    assert!(current.starts_with("anchor-"), "half installed: {current}");
 
-    std::fs::remove_dir(log).unwrap();
+    mode(0o700).unwrap();
     let child = host.start();
     let channel = connect(&host.socket, &child).await;
     let again = node::bootstrap(&channel, &network, &network.anchor).await;

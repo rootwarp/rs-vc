@@ -6,18 +6,25 @@
 //!   fsync'd), renamed onto `<name>/`, the directory fsync'd. After an I/O error the temp dir goes: a
 //!   full disk needs the space.
 //!
+//! All of it goes through the open directory ([`Dir`]), so never through a symlink. A temp file is
+//! always a new one (`O_EXCL`).
+//!
 //! Each step reports to the [`Hooks`]; with the `test-hooks` feature a hook can stop the write
 //! there ([`super::durable::Error::Crashed`]), leaving the disk as it is. An [`AppendFault`]
 //! makes an `import.log` append fail with an I/O error instead, and the process goes on.
 
 use std::{
     ffi::OsStr,
-    fs::{self, File},
+    fs::File,
     io::{self, BufWriter, Write},
-    path::{Path, PathBuf},
 };
 
-use super::durable::{Error, Result};
+use rustix::fs::OFlags;
+
+use super::{
+    dir::Dir,
+    durable::{Error, Result},
+};
 
 const TMP_SUFFIX: &str = ".tmp";
 const TMP_DIR_PREFIX: &str = ".tmp-";
@@ -43,7 +50,8 @@ pub enum Step {
     /// CURRENT names the new base (named here), durably; the old base is not deleted.
     Swapped,
     /// `durable/` (named here) fsync'd for `import.log`: the log's entry in it is durable. Or fsync'd
-    /// again for CURRENT (then named here), which was there before.
+    /// again for CURRENT (then named here), which was there before. Or the directory of the datadir
+    /// (then `datadir` is named here) fsync'd, before the first VERSION.
     DirSynced,
 }
 
@@ -81,23 +89,14 @@ impl Hooks {
 
 /// A directory written only through atomic steps.
 pub(super) struct AtomicDir {
-    path: PathBuf,
+    /// The directory.
+    pub(super) dir: Dir,
     hooks: Hooks,
 }
 
 impl AtomicDir {
-    pub(super) fn new(path: PathBuf, hooks: Hooks) -> Self {
-        Self { path, hooks }
-    }
-
-    /// The directory.
-    pub(super) fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// `name` inside the directory.
-    pub(super) fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
+    pub(super) fn new(dir: Dir, hooks: Hooks) -> Self {
+        Self { dir, hooks }
     }
 
     /// `Err(Crashed)` if the hook asks for a crash at this step.
@@ -107,11 +106,13 @@ impl AtomicDir {
 
     /// Writes the file `name` atomically.
     pub(super) fn write_file(&self, name: &str, bytes: &[u8]) -> Result<()> {
-        let tmp = self.join(&format!("{name}{TMP_SUFFIX}"));
-        self.write_synced(&tmp, name, &|out| out.write_all(bytes))?;
-        fs::rename(&tmp, self.join(name))?;
+        let tmp = format!("{name}{TMP_SUFFIX}");
+        // Of a write that failed.
+        self.dir.remove(&tmp)?;
+        self.write_synced(&self.dir, &tmp, name, &|out| out.write_all(bytes))?;
+        self.dir.rename(&tmp, name)?;
         self.at(Step::Renamed, name)?;
-        sync_dir(&self.path)
+        Ok(self.dir.sync()?)
     }
 
     /// Writes the directory `name` holding `files` atomically. A directory of that name left by
@@ -121,31 +122,32 @@ impl AtomicDir {
         name: &str,
         files: &[(&'static str, Content<'_>)],
     ) -> Result<()> {
-        let tmp = self.join(&format!("{TMP_DIR_PREFIX}{name}"));
-        remove_dir_if_any(&tmp)?;
+        let tmp = format!("{TMP_DIR_PREFIX}{name}");
+        self.dir.remove(&tmp)?;
         let built = self.build_dir(&tmp, files);
         if let Err(Error::Io(_)) = built {
-            let _ = fs::remove_dir_all(&tmp);
+            let _ = self.dir.remove(&tmp);
         }
         built?;
         self.at(Step::Synced, name)?;
-        let target = self.join(name);
-        remove_dir_if_any(&target)?;
-        fs::rename(&tmp, &target)?;
+        self.dir.remove(name)?;
+        self.dir.rename(&tmp, name)?;
         self.at(Step::Renamed, name)?;
-        sync_dir(&self.path)
+        Ok(self.dir.sync()?)
     }
 
-    fn build_dir(&self, dir: &Path, files: &[(&'static str, Content<'_>)]) -> Result<()> {
-        fs::create_dir(dir)?;
+    fn build_dir(&self, name: &str, files: &[(&'static str, Content<'_>)]) -> Result<()> {
+        let dir = self.dir.create_dir(name)?;
         for (file, content) in files {
-            self.write_synced(&dir.join(file), file, *content)?;
+            self.write_synced(&dir, file, file, *content)?;
         }
-        sync_dir(dir)
+        Ok(dir.sync()?)
     }
 
-    fn write_synced(&self, path: &Path, name: &str, content: Content<'_>) -> Result<()> {
-        let mut file = BufWriter::with_capacity(PIECE_BYTES, File::create(path)?);
+    /// Writes the new file `file` in `dir`. The hook gets `name`.
+    fn write_synced(&self, dir: &Dir, file: &str, name: &str, content: Content<'_>) -> Result<()> {
+        let new = dir.open(file, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)?;
+        let mut file = BufWriter::with_capacity(PIECE_BYTES, new);
         content(&mut file)?;
         file.flush()?;
         self.at(Step::Written, name)?;
@@ -158,12 +160,6 @@ impl AtomicDir {
 pub(super) fn is_leftover(name: &OsStr) -> bool {
     name.to_str()
         .is_some_and(|name| name.ends_with(TMP_SUFFIX) || name.starts_with(TMP_DIR_PREFIX))
-}
-
-/// fsyncs a directory, so the entries created, renamed or removed in it are durable.
-pub(super) fn sync_dir(dir: &Path) -> Result<()> {
-    File::open(dir)?.sync_all()?;
-    Ok(())
 }
 
 /// I/O failures a test injects into one `import.log` append
@@ -219,11 +215,4 @@ impl AppendFault {
 #[cfg(feature = "test-hooks")]
 fn injected(call: &str) -> io::Error {
     io::Error::other(format!("injected {call} failure"))
-}
-
-fn remove_dir_if_any(path: &Path) -> Result<()> {
-    match fs::remove_dir_all(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
-    }
 }

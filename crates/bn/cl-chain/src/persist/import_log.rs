@@ -7,13 +7,21 @@
 //! [`FRAME_LEN`] = 50 bytes. A length other than [`RECORD_LEN`], a CRC mismatch or a status byte
 //! no variant has makes a frame bad.
 //!
-//! Loading ([`parse`]): frames are read from the start. The writer fsyncs each frame before it
-//! writes the next, so only the last frame can be torn by a crash. A bad or short frame with at
-//! most one frame's bytes from its start to the end of the file is that last frame: the log is
+//! Loading ([`load`]): frames are read from the start, one at a time. The writer fsyncs each frame
+//! before it writes the next, so only the last frame can be torn by a crash. A bad or short frame with
+//! at most one frame's bytes from its start to the end of the file is that last frame: the log is
 //! cut there and loading continues. A bad frame with more bytes after it is damage to data that
-//! was already durable: the load refuses ([`Error::CorruptImportLog`](super::durable::Error)).
+//! was already durable: the load refuses ([`Error::CorruptImportLog`]).
+//!
+//! The last frame can be whole and bad. A crash can leave it so, if the length of the file reached the
+//! disk and the bytes did not. Damage to an acknowledged record can look the same, and that import is
+//! then lost: the block is imported again. The two cannot be told apart, so the log is cut in both
+//! cases, and a warning gives the offset and the number of bytes.
+
+use std::io::{self, Read};
 
 use super::crc32c::crc32c;
+use super::durable::{Error, Result};
 
 /// Length of an encoded [`ImportRecord`].
 pub(super) const RECORD_LEN: usize = 32 + 8 + 1 + 1;
@@ -119,22 +127,55 @@ pub(super) fn record_at(rest: &[u8]) -> Option<ImportRecord> {
     ImportRecord::decode(body)
 }
 
-/// The records of a log and the length of its good prefix (shorter than `log` if its last
-/// frame is torn or bad: the caller cuts it there). `Err(offset)`: a bad frame at `offset`
-/// with more than one frame's bytes after it.
-pub(super) fn parse(log: &[u8]) -> Result<(Vec<ImportRecord>, usize), u64> {
-    let mut records = Vec::with_capacity(log.len() / FRAME_LEN);
-    let mut at = 0;
-    while at < log.len() {
-        let rest = &log[at..];
-        match record_at(rest) {
-            Some(record) => records.push(record),
-            None if rest.len() <= FRAME_LEN => break,
-            None => return Err(at as u64),
+/// What [`load`] read.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Log {
+    /// The records of the good frames, in their order.
+    pub(super) records: Vec<ImportRecord>,
+    /// The length of the good frames.
+    pub(super) good: u64,
+    /// The bytes after them, which are a torn or bad last frame: the caller cuts them off.
+    pub(super) dropped: usize,
+}
+
+/// Reads a log frame by frame, up to its end or to a bad last frame.
+///
+/// # Errors
+///
+/// [`Error::CorruptImportLog`] for a bad frame with more bytes after it, and an I/O error.
+pub(super) fn load(mut log: impl Read) -> Result<Log> {
+    let (mut records, mut good) = (Vec::new(), 0);
+    let mut frame = [0; FRAME_LEN];
+    loop {
+        let len = fill(&mut log, &mut frame)?;
+        if let Some(record) = record_at(&frame[..len]) {
+            records.push(record);
+            good += FRAME_LEN as u64;
+            continue;
         }
-        at += FRAME_LEN;
+        if len == FRAME_LEN && fill(&mut log, &mut [0])? != 0 {
+            return Err(Error::CorruptImportLog { offset: good });
+        }
+        return Ok(Log {
+            records,
+            good,
+            dropped: len,
+        });
     }
-    Ok((records, at))
+}
+
+/// Reads until `buf` is full or the log ends. The bytes that it read.
+fn fill(log: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut len = 0;
+    while len < buf.len() {
+        match log.read(&mut buf[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(len)
 }
 
 #[cfg(test)]
@@ -205,43 +246,85 @@ mod tests {
         assert_eq!(&f[8..], &rec(1).encode());
     }
 
+    /// What [`load`] gives: the records and the dropped bytes, or the offset of the bad frame.
+    fn loaded(log: &[u8]) -> Result<(Vec<ImportRecord>, usize), u64> {
+        match load(log) {
+            Ok(read) => {
+                assert_eq!(read.good, (read.records.len() * FRAME_LEN) as u64);
+                Ok((read.records, read.dropped))
+            }
+            Err(Error::CorruptImportLog { offset }) => Err(offset),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
     #[test]
-    fn parse_keeps_whole_frames_and_cuts_only_the_last() {
+    fn load_keeps_whole_frames_and_cuts_only_the_last() {
         let whole = log(&[rec(1), rec(2), rec(3)]);
-        assert_eq!(
-            parse(&whole),
-            Ok((vec![rec(1), rec(2), rec(3)], whole.len()))
-        );
-        assert_eq!(parse(&[]), Ok((vec![], 0)));
+        assert_eq!(loaded(&whole), Ok((vec![rec(1), rec(2), rec(3)], 0)));
+        assert_eq!(loaded(&[]), Ok((vec![], 0)));
         // Torn: any prefix of the last frame.
         for cut in 1..FRAME_LEN {
             let torn = &whole[..2 * FRAME_LEN + cut];
-            assert_eq!(
-                parse(torn),
-                Ok((vec![rec(1), rec(2)], 2 * FRAME_LEN)),
-                "{cut}"
-            );
+            assert_eq!(loaded(torn), Ok((vec![rec(1), rec(2)], cut)), "{cut}");
         }
         // A bad last frame, any byte of it.
         for at in 2 * FRAME_LEN..3 * FRAME_LEN {
             let mut bad = whole.clone();
             bad[at] ^= 0x10;
-            assert_eq!(
-                parse(&bad),
-                Ok((vec![rec(1), rec(2)], 2 * FRAME_LEN)),
-                "{at}"
-            );
+            let want = Ok((vec![rec(1), rec(2)], FRAME_LEN));
+            assert_eq!(loaded(&bad), want, "{at}");
         }
         // A bad frame with more than one frame's bytes after its start: refuse.
         for at in 0..2 * FRAME_LEN {
             let mut bad = whole.clone();
             bad[at] ^= 0x10;
             let offset = (at / FRAME_LEN * FRAME_LEN) as u64;
-            assert_eq!(parse(&bad), Err(offset), "{at}");
+            assert_eq!(loaded(&bad), Err(offset), "{at}");
         }
         // A bad frame followed by a torn one: two frames never were in flight at once.
         let mut bad = whole[..2 * FRAME_LEN + 1].to_vec();
         bad[FRAME_LEN + 9] ^= 1;
-        assert_eq!(parse(&bad), Err(FRAME_LEN as u64));
+        assert_eq!(loaded(&bad), Err(FRAME_LEN as u64));
+    }
+
+    /// A log that gives one byte at a time and fails if it is read past `stop`.
+    struct Trickle<'a> {
+        bytes: &'a [u8],
+        at: usize,
+        stop: usize,
+    }
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(self.at < self.stop, "read past byte {}", self.stop);
+            let Some(byte) = self.bytes.get(self.at) else {
+                return Ok(0);
+            };
+            assert!(buf.len() <= FRAME_LEN, "more than one frame at once");
+            buf[0] = *byte;
+            self.at += 1;
+            Ok(1)
+        }
+    }
+
+    /// A short read is no torn frame, and a bad frame ends the read one byte after it.
+    #[test]
+    fn load_reads_one_frame_at_a_time() {
+        let mut bytes = log(&[rec(1), rec(2), rec(3), rec(4)]);
+        let all = Trickle {
+            bytes: &bytes,
+            at: 0,
+            stop: usize::MAX,
+        };
+        assert_eq!(load(all).unwrap().records.len(), 4);
+        bytes[FRAME_LEN + 9] ^= 1;
+        let bad = Trickle {
+            bytes: &bytes,
+            at: 0,
+            stop: 2 * FRAME_LEN + 1,
+        };
+        let offset = FRAME_LEN as u64;
+        assert!(matches!(load(bad), Err(Error::CorruptImportLog { offset: o }) if o == offset));
     }
 }

@@ -15,7 +15,9 @@ mod common;
 
 use std::{
     collections::BTreeSet,
+    fs,
     io::{BufRead, BufReader, Read, Write},
+    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, ExitStatus, Stdio},
     sync::{
@@ -32,7 +34,7 @@ use libmdbx::{
 };
 use store_schema::{
     blocks,
-    env::{self, WriterOptions, DEFAULT_MAX_SIZE},
+    env::{self, WriterOptions, DEFAULT_MAX_SIZE, MIN_MAX_SIZE},
     finalized,
     keys::{
         decode_slot_root_key, slot_root_key, Root, CONTIGUOUS_FROM_KEY, SCHEMA_VERSION_KEY,
@@ -1134,6 +1136,91 @@ fn newer_version_refused() {
         assert!(!names.contains(BLOCK_INDEX));
         assert_eq!(meta_row(&db, SCHEMA_VERSION_KEY), Some(stored.to_be_bytes().to_vec()));
     }
+}
+
+/// The upper bound of the map that the env at `path` has stored.
+fn stored_max_size(path: &Path) -> u64 {
+    let db = raw_reader(path);
+    // SAFETY: the struct is plain integers, and `db` is a live env that the call only reads.
+    unsafe {
+        let mut info: mdbx_sys::MDBX_envinfo = std::mem::zeroed();
+        let size = std::mem::size_of_val(&info);
+        let read = mdbx_sys::mdbx_env_info_ex(db.ptr().0, std::ptr::null(), &mut info, size);
+        assert_eq!(read, 0);
+        info.mi_geo.upper
+    }
+}
+
+/// A refused open keeps the map size of the env, for a newer version and for an unknown table. The open
+/// of the same env without that reason stores the new size.
+#[test]
+fn a_refused_open_keeps_the_map_size() {
+    let _serial = serial();
+    let big = WriterOptions { max_size: 2 * MIN_MAX_SIZE };
+    let small = WriterOptions { max_size: MIN_MAX_SIZE };
+    for unknown_table in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let writer = env::open_writer(dir.path(), small).unwrap();
+            if unknown_table {
+                let txn = writer.raw_env().begin_rw_txn().unwrap();
+                txn.create_table(Some("mystery"), libmdbx::TableFlags::empty()).unwrap();
+                txn.commit().unwrap();
+            } else {
+                let newer = (SCHEMA_VERSION + 1).to_be_bytes();
+                put_meta(writer.raw_env(), SCHEMA_VERSION_KEY, &newer);
+            }
+        }
+        let err = env::open_writer(dir.path(), big).unwrap_err();
+        let refused = match err {
+            Error::UnknownTable { .. } => unknown_table,
+            Error::SchemaVersion { .. } => !unknown_table,
+            _ => false,
+        };
+        assert!(refused, "{err:?}");
+        assert_eq!(stored_max_size(dir.path()), small.max_size as u64, "{err:?}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    drop(env::open_writer(dir.path(), small).unwrap());
+    drop(env::open_writer(dir.path(), big).unwrap());
+    assert_eq!(stored_max_size(dir.path()), big.max_size as u64);
+}
+
+/// A column store from before `column_links`: [`env::open_writer`] refuses it and changes
+/// nothing, also not the map size and the modes, so the next open with the migration of cl-chain-columns
+/// still sees that the table is new.
+#[test]
+fn a_column_store_without_links_is_left_to_its_own_writer() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let small = WriterOptions { max_size: MIN_MAX_SIZE };
+        let writer = env::open_writer(dir.path(), small).unwrap();
+        let txn = writer.raw_env().begin_rw_txn().unwrap();
+        let links = txn.open_table(Some(COLUMN_LINKS)).unwrap();
+        // SAFETY: the table handle is not used after the drop, and no other handle is open.
+        unsafe { txn.drop_table(links).unwrap() };
+        txn.commit().unwrap();
+    }
+    let before = env_rows(dir.path());
+    let data = dir.path().join("mdbx.dat");
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o600)).unwrap();
+    let big = WriterOptions { max_size: 2 * MIN_MAX_SIZE };
+    let err = env::open_writer(dir.path(), big).unwrap_err();
+    assert!(matches!(err, Error::NeedsColumnWriter), "{err:?}");
+    assert_eq!(env_rows(dir.path()), before);
+    assert_eq!(stored_max_size(dir.path()), MIN_MAX_SIZE as u64);
+    assert_eq!(fs::metadata(&data).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let mut created = Vec::new();
+    let migrate = |_: &txn::RwTxn<'_>, new: &[&'static str]| {
+        created = new.to_vec();
+        Ok::<_, Error>(())
+    };
+    drop(env::open_writer_with(dir.path(), opts(), migrate).unwrap());
+    assert_eq!(created, [COLUMN_LINKS]);
+    drop(env::open_writer(dir.path(), opts()).expect("the table is there now"));
 }
 
 /// V1: a named table the schema does not know refuses the writer and the reader, and the

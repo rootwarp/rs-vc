@@ -69,3 +69,16 @@ pub(crate) fn check_known<K: TransactionKind>(txn: &Transaction<'_, K, NoWriteMa
     }
     Ok(())
 }
+
+/// Refuses a column store from before [`COLUMN_LINKS`].
+pub(crate) fn check_links<K: TransactionKind>(txn: &Transaction<'_, K, NoWriteMap>) -> Result<()> {
+    let has = |table| match txn.open_table(Some(table)) {
+        Ok(_) => Ok(true),
+        Err(libmdbx::Error::NotFound) => Ok(false),
+        Err(e) => Err(Error::from(e)),
+    };
+    if has(COLUMNS)? && !has(COLUMN_LINKS)? {
+        return Err(Error::NeedsColumnWriter);
+    }
+    Ok(())
+}

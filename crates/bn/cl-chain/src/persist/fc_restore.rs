@@ -2198,6 +2198,34 @@ mod tests {
         assert!(used.contains("chain_fc_restore_corrupt_states_total 1"));
     }
 
+    /// The last frame of `import.log` is whole and its CRC is bad: the cut is in the log, with its place.
+    #[test]
+    fn a_cut_import_record_is_in_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = FileSet::open(dir.path()).unwrap().0;
+        for slot in [1, 2] {
+            let record = ImportRecord {
+                root: [7; 32],
+                slot,
+                payload_status: PayloadStatus::Full,
+                el_status: ElStatus::Valid,
+            };
+            files.record_import(&record).unwrap();
+        }
+        drop(files);
+        let path = dir.path().join("durable/import.log");
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let log = Errors::default();
+        let open = || FileSet::open(dir.path()).unwrap().1;
+        let loaded = tracing::subscriber::with_default(log.clone(), open);
+        assert_eq!(loaded.imports.len(), 1);
+        let logged = log.0.lock().unwrap().join("\n");
+        assert!(logged.contains("offset=50 bytes=50"), "{logged}");
+    }
+
     /// The fields of each error and warning logged on the thread it is the default of.
     #[derive(Clone, Default)]
     struct Errors(Arc<Mutex<Vec<String>>>);

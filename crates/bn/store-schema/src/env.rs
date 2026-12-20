@@ -21,7 +21,7 @@ use libmdbx::{
 
 use crate::{
     blocks,
-    tables::{self, BLOCK_INDEX, MAX_TABLES, TABLES},
+    tables::{self, BLOCK_INDEX, COLUMNS, COLUMN_LINKS, MAX_TABLES, TABLES},
     txn::{self, RwTxn},
     version, Error, Result,
 };
@@ -196,8 +196,20 @@ pub fn test_unwritten(path: &Path) -> Result<()> {
 }
 
 /// [`open_writer_with`] with no upgrade of its own.
+///
+/// It refuses a column store from before `column_links` ([`Error::NeedsColumnWriter`]): only
+/// cl-chain-columns can migrate that store, in the open that creates the table. An open here would
+/// create the table empty, and then no later open would migrate. The refusal is one of the read-only
+/// checks, so it keeps the rows, the map size and the modes of the env.
 pub fn open_writer(path: &Path, opts: WriterOptions) -> Result<WriterEnv> {
-    open_writer_with(path, opts, |_, _| Ok(()))
+    let upgrade = |_: &RwTxn<'_>, created: &[&'static str]| {
+        // Only for an env that did not open read-only.
+        if created.contains(&COLUMN_LINKS) && !created.contains(&COLUMNS) {
+            return Err(Error::NeedsColumnWriter);
+        }
+        Ok(())
+    };
+    open_checked(path, opts, tables::check_links, upgrade)
 }
 
 /// Opens (creating if needed) the env at `path` as its one writer.
@@ -217,7 +229,12 @@ pub fn open_writer(path: &Path, opts: WriterOptions) -> Result<WriterEnv> {
 /// version row and cl-chain-columns' [`CONTIGUOUS_FROM_KEY`](crate::keys::CONTIGUOUS_FROM_KEY).
 /// An unstamped store with rows and no block still opens, and `upgrade` may rewrite or delete
 /// its rows. An error anywhere aborts the transaction, so a refused or failed open writes
-/// nothing.
+/// no row.
+///
+/// MDBX stores a new map size when it opens the env, before that transaction. So the version and
+/// the table names of an env that is there are checked read-only first, and an open that they
+/// refuse keeps the map size too. An env that does not open or read that way (it needs recovery after
+/// a crash) is checked only in the transaction.
 ///
 /// `upgrade` is where a crate that owns some tables migrates their data in the same transaction
 /// that creates the tables (cl-chain-columns' links migration). Before the first stamp it
@@ -244,7 +261,22 @@ where
     E: From<Error>,
     F: FnOnce(&RwTxn<'_>, &[&'static str]) -> Result<(), E>,
 {
+    open_checked(path, opts, |_| Ok(()), upgrade)
+}
+
+/// [`open_writer_with`], with `check` as one more of its read-only checks.
+fn open_checked<E, F>(
+    path: &Path,
+    opts: WriterOptions,
+    check: impl FnOnce(&Transaction<'_, RO, NoWriteMap>) -> Result<()>,
+    upgrade: F,
+) -> Result<WriterEnv, E>
+where
+    E: From<Error>,
+    F: FnOnce(&RwTxn<'_>, &[&'static str]) -> Result<(), E>,
+{
     let guard = WriterGuard { _env: lock_writer(path)? };
+    preflight(path, check)?;
     let env = open_rw(path, opts)?;
     lay_out(path)?;
     let txn = RwTxn::new(env.begin_rw_txn().map_err(Error::from)?);
@@ -271,6 +303,30 @@ where
     }
     txn::commit_open(txn, &before)?;
     Ok(WriterEnv { env, _guard: guard })
+}
+
+/// The checks of [`open_writer_with`] that can refuse an env, and then `check`, on a read-only open
+/// that is closed again. `Ok` if there is no env yet, or if it does not open or read: the open read-write has
+/// the reason.
+fn preflight(
+    path: &Path,
+    check: impl FnOnce(&Transaction<'_, RO, NoWriteMap>) -> Result<()>,
+) -> Result<()> {
+    if !path.join("mdbx.dat").exists() {
+        return Ok(());
+    }
+    // MDBX can create a missing `mdbx.lck` here too, so it gets the writer's mode.
+    let options = DatabaseOptions { permissions: Some(DATA_MODE as _), ..options(Mode::ReadOnly) };
+    let Ok(env) = Env::open_with_options(path, options) else {
+        return Ok(());
+    };
+    // An env that needs recovery, or whose reader table is full, can fail only here.
+    let Ok(txn) = env.begin_ro_txn() else {
+        return Ok(());
+    };
+    version::check_writer(&txn)?;
+    tables::check_known(&txn)?;
+    check(&txn)
 }
 
 /// Opens an existing env with `MDBX_RDONLY` (no write txn at all) and the writer's options,

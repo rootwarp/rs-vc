@@ -51,7 +51,9 @@ fn newer_or_unknown(found: u64) -> Error {
 
 /// The writer's check: whether the env needs the upgrade to [`SCHEMA_VERSION`] (absent, 1 or
 /// 2); an error for any other version.
-pub(crate) fn check_writer(txn: &Transaction<'_, RW, NoWriteMap>) -> Result<bool> {
+pub(crate) fn check_writer<K: TransactionKind>(
+    txn: &Transaction<'_, K, NoWriteMap>,
+) -> Result<bool> {
     match stored(txn)? {
         Some(SCHEMA_VERSION) => Ok(false),
         None => Ok(true),

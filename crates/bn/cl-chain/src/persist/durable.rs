@@ -16,6 +16,7 @@
 //!     envelope.ssz       optional: its Gloas payload envelope, SSZ
 //!     anchor             the operator anchor checkpoint: root (32) ‖ epoch (u64 BE). In finalized-*
 //!                        then the root (32) of the base before it
+//!     old-log            empty, only in a new anchor-*: import.log is still of the chain before it
 //!   import.log           one frame per imported block, plus a later payload-verdict frame (see import_log)
 //! ```
 //!
@@ -42,7 +43,8 @@
 //!   [`FileSet::install_anchor`] of another anchor removes it. Do not remove it by hand.
 //! - `import.log` loses the frames of the other branches before the write of a base. After it, it loses
 //!   the frames at or below the slot of the base, but not those of the base. A crash between the two
-//!   leaves a longer log, which the next advance cuts.
+//!   leaves a longer log, which the next advance cuts. A new anchor takes all frames out, because they
+//!   are of the old chain.
 //!
 //! # Writes
 //!
@@ -57,6 +59,14 @@
 //!   stay for the ancestry check (#192). A new anchor is a new trust root: installing it deletes
 //!   the previous anchor dir and every `finalized-*` dir. A crash at any step leaves CURRENT
 //!   naming one complete base: the old one until CURRENT is renamed, the new one from then on.
+//! - A new anchor does not start with the imports of the old chain. If there is a log, the new dir has
+//!   the mark `old-log`. The mark says nothing until CURRENT names the dir, so the old base keeps its
+//!   whole log until then. After it, `import.log` is replaced with an empty one and the mark goes, both
+//!   before the first append. An open that finds the mark in the current base does the same. So a crash
+//!   leaves the old base with its log, or the new base with an empty one. The old frames are not read, so
+//!   a corrupt log is no obstacle. The mark comes and goes with its dir: it cannot be of another base.
+//! - The anchor that the current base carries is not installed again ([`Error::AnchorIsInstalled`],
+//!   [`Error::BaseIsCurrent`]). To write its dir a second time, the only good one must go first.
 //! - [`FileSet::record_import`]: one frame appended and fsync'd. Until `durable/` has been
 //!   fsync'd with `import.log` in it since the open, the append fsyncs `durable/` too, so the
 //!   log's entry is durable before the import is acknowledged. A failed append is cut back
@@ -64,35 +74,59 @@
 //!   frame. If that cut fails too, the set takes no more writes ([`Error::Poisoned`]) until it
 //!   is reopened, and the reopen cuts the torn tail.
 //!
+//! # Modes and symlinks
+//!
+//! `durable/` and each base dir are 0700, and each file is 0600. An older build wrote them with the
+//! umask. If one of them lets in the group or others, the open takes those bits away and logs a warning.
+//! If cl-chain does not own it, or the change fails, the open logs a warning and goes on.
+//!
+//! Neither `durable/` nor a file or a directory of the set in it can be a symlink: the open fails, and
+//! the target is not read or changed. A symlink that comes after the open is not followed either. The path
+//! of the datadir can lead through symlinks.
+//!
+//! # A corrupt log
+//!
+//! A bad frame with more after it is [`Error::CorruptImportLog`], and [`FileSet::open`] fails before it
+//! gives a set. So in node mode the start ends, and no `BootstrapStream` can come to
+//! [`FileSet::install_anchor`]. Node mode installs an anchor only where there is none, too. The operator
+//! starts with a new data directory from a checkpoint. `install_anchor` itself takes a log that became
+//! corrupt after the open.
+//!
 //! # Open
 //!
-//! [`FileSet::open`] checks VERSION: missing on a missing or empty `durable/` (crash leftovers
-//! aside) it is created; missing otherwise is [`Error::MissingVersion`]; newer is
-//! [`Error::NewerVersion`]; anything but `1\n` is [`Error::UnknownVersion`]. It then resolves
-//! CURRENT: the text must parse as a base name whose re-formatted bytes are equal to it (so no
-//! `..`, `/`, NUL, uppercase, wrong length or extra bytes), naming a real directory (not a
-//! symlink) in `durable/`; else [`Error::BadCurrent`] or [`Error::BaseNotDir`], with nothing
-//! deleted. The base is read next ([`Error::BadBase`], nothing deleted). Only then are a crash's
-//! leftovers removed: `*.tmp`, `.tmp-*` and base dirs the base does not keep (any other anchor
-//! dir, any stale `finalized-*` dir); nothing else is touched. Last, `import.log` is loaded, a
-//! torn tail cut, and if it exists `durable/` is fsync'd before any append: a crash between the
+//! [`FileSet::open`] opens `durable/` and holds it open. It checks VERSION: missing on a missing or
+//! empty `durable/` (crash leftovers aside) it is created, after an fsync of the datadir and of the
+//! directory that holds the datadir, which can be new too (if that last one fails, a warning); missing
+//! otherwise is [`Error::MissingVersion`]; newer is [`Error::NewerVersion`]; anything but `1\n` is
+//! [`Error::UnknownVersion`]. It then resolves CURRENT: the text must parse as a base name whose
+//! re-formatted bytes are equal to it (so no `..`, `/`, NUL, uppercase, wrong length or extra bytes),
+//! naming a real directory (not a symlink) in `durable/`; else [`Error::BadCurrent`] or
+//! [`Error::BaseNotDir`], with nothing deleted. The base is read next ([`Error::BadBase`], nothing
+//! deleted), and then the modes are checked, which finds each symlink. CURRENT is fsync'd again, and an
+//! install that stopped after CURRENT is completed (`old-log`). Only then are a crash's leftovers
+//! removed: `*.tmp`, `.tmp-*` and base dirs the base does not keep (any other anchor dir, any stale
+//! `finalized-*` dir); nothing else is touched. Last, `import.log` is loaded, a torn or bad last frame
+//! cut with a warning, and if it exists `durable/` is fsync'd before any append: a crash between the
 //! log's creation and the fsync of its entry is repaired here.
 
 use std::{
     fmt,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use super::atomic::{is_leftover, sync_dir, AtomicDir, Content, Hooks};
+use rustix::fs::{FileType, Mode, OFlags};
+
+use super::atomic::{is_leftover, AtomicDir, Content, Hooks};
 #[cfg(feature = "test-hooks")]
 pub use super::atomic::{AppendFault, Step};
 #[cfg(not(feature = "test-hooks"))]
 use super::atomic::{AppendFault, Step};
 use super::base::BaseName;
 pub use super::base::{Base, BaseFiles, BaseKind, Checkpoint};
+use super::dir::{optional, Dir, DIR_MODE, FILE_MODE};
 use super::import_log;
 pub use super::import_log::{ElStatus, ImportRecord, PayloadStatus};
 
@@ -100,6 +134,8 @@ pub use super::import_log::{ElStatus, ImportRecord, PayloadStatus};
 pub const FORMAT_VERSION: u64 = 1;
 
 const DIR: &str = "durable";
+/// The name of the datadir in [`Step::DirSynced`].
+const DATADIR: &str = "datadir";
 const VERSION: &str = "VERSION";
 const CURRENT: &str = "CURRENT";
 const IMPORT_LOG: &str = "import.log";
@@ -107,8 +143,15 @@ const BLOCK: &str = "block.ssz";
 const STATE: &str = "state.ssz";
 const ENVELOPE: &str = "envelope.ssz";
 const ANCHOR: &str = "anchor";
+/// In the dir of a new anchor: `import.log` is of the chain before it.
+const OLD_LOG: &str = "old-log";
 /// The checkpoint in an `anchor` file.
 const ANCHOR_LEN: usize = 32 + 8;
+/// The most that is read of VERSION, CURRENT or `anchor`: more than a good one has. The longest is a
+/// CURRENT of 75 bytes.
+const SMALL_FILE_BYTES: u64 = 128;
+/// What [`Dir`] gives for a symlink, and for a file in the place of a directory.
+const NOT_FOLLOWED: io::ErrorKind = io::ErrorKind::InvalidData;
 
 /// Errors of the durable file set.
 #[derive(Debug, thiserror::Error)]
@@ -163,15 +206,28 @@ pub enum Error {
         /// The base name.
         name: String,
     },
+    /// [`FileSet::install_anchor`] of the anchor that the current finalized base carries. Nothing was
+    /// written.
+    #[error("{name} is already the anchor of the current base")]
+    AnchorIsInstalled {
+        /// The name of the anchor's dir.
+        name: String,
+    },
     /// A bad `import.log` frame with more data after it: not a torn tail.
-    #[error("import.log has a bad record at byte {offset} with more after it")]
+    #[error(
+        "import.log has a bad record at byte {offset} with more after it: start with a new data \
+         directory from a checkpoint"
+    )]
     CorruptImportLog {
         /// Where the bad frame starts.
         offset: u64,
     },
-    /// An `import.log` append failed and rolling it back failed too, so the log may end in a
-    /// torn frame: the set takes no more writes until it is reopened, which cuts that tail.
-    #[error("an import.log append could not be rolled back; reopen the durable file set")]
+    /// An earlier write failed and left an `import.log` that takes no append. Either an append failed,
+    /// and so did the cut that takes its frame back off: the log can end in a torn frame. Or an install
+    /// failed after CURRENT named the new anchor: the log can be of the old chain. The call that failed
+    /// gave its own error. Each later write of this [`FileSet`] is refused with this error and changes
+    /// nothing. Open the set again: the open repairs the log.
+    #[error("an earlier write left import.log in disorder; reopen the durable file set")]
     Poisoned,
     /// A crash injected by [`FileSet::open_crashing`]: the operation stopped there and left the
     /// disk as it was.
@@ -214,7 +270,7 @@ pub struct FileSet {
     /// What the next [`Self::record_import`] injects (`test-hooks`); nothing without the
     /// feature.
     fault: AppendFault,
-    /// A failed append could not be rolled back: no more writes until a reopen.
+    /// [`Error::Poisoned`]: no more writes until a reopen.
     poisoned: bool,
     /// `durable/` was fsync'd with `import.log` in it since the open.
     log_synced: bool,
@@ -223,7 +279,7 @@ pub struct FileSet {
 impl fmt::Debug for FileSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FileSet")
-            .field("dir", &self.dir.path())
+            .field("dir", &self.durable().path())
             .finish_non_exhaustive()
     }
 }
@@ -231,6 +287,11 @@ impl fmt::Debug for FileSet {
 impl FileSet {
     /// Opens `<datadir>/durable/` (see the module docs): VERSION, CURRENT, cleanup, the base
     /// and the import log.
+    ///
+    /// Precondition: the datadir has no other `FileSet` that writes, in this process or in another. The
+    /// temp names are fixed, and an open deletes each temp file that it finds, so two writers destroy
+    /// the files of each other. No lock file enforces it. Node mode opens the store env of the datadir
+    /// first, and the writer guard of that env keeps a second cl-chain out.
     pub fn open(datadir: &Path) -> Result<(Self, Loaded)> {
         Self::open_with(datadir, Hooks::default())
     }
@@ -246,29 +307,50 @@ impl FileSet {
     }
 
     fn open_with(datadir: &Path, hooks: Hooks) -> Result<(Self, Loaded)> {
+        fs::create_dir_all(datadir)?;
+        let parent = Dir::open_path(datadir)?;
+        let durable = match optional(parent.dir(DIR))? {
+            Some(durable) => durable,
+            None => parent.create_dir(DIR)?,
+        };
         let mut set = Self {
-            dir: Arc::new(AtomicDir::new(datadir.join(DIR), hooks)),
+            dir: Arc::new(AtomicDir::new(durable, hooks)),
             fault: AppendFault::default(),
             poisoned: false,
             log_synced: false,
         };
-        set.check_version(datadir)?;
+        set.check_version(&parent)?;
         let base = set.current()?.map(|name| set.read_base(name)).transpose()?;
         let keep: Vec<BaseName> = base
             .iter()
             .flat_map(|base| kept(BaseName::of(base), base.anchor))
             .collect();
-        clean(&set.dir, &keep)?;
-        if base.is_some() {
+        tighten_all(set.durable(), &keep)?;
+        if let Some(base) = &base {
             sync_current(&set.dir)?;
+            if base.kind == BaseKind::Anchor {
+                set.drop_old_log(BaseName::of(base))?;
+            }
         }
+        clean(&set.dir, &keep)?;
         let imports = set.load_log()?;
         Ok((set, Loaded { base, imports }))
     }
 
+    /// `durable/`.
+    fn durable(&self) -> &Dir {
+        &self.dir.dir
+    }
+
     /// Makes `anchor` the restart base: writes `anchor-<root>/` with `files`, swaps CURRENT to
     /// it, then deletes the previous base. A new anchor is a new trust root, so the previous
-    /// anchor dir and every `finalized-*` dir go.
+    /// anchor dir and every `finalized-*` dir go, and so does each record of `import.log`.
+    ///
+    /// An error before CURRENT names the anchor leaves the old base and its log, and this set goes on. If
+    /// one comes after it and the old log is not gone, the set is [`Error::Poisoned`].
+    ///
+    /// The anchor that the current base carries is refused: [`Error::BaseIsCurrent`] if it is that
+    /// base, else [`Error::AnchorIsInstalled`].
     pub fn install_anchor(&mut self, anchor: Checkpoint, files: &BaseFiles<'_>) -> Result<()> {
         self.writable()?;
         let old = self.current()?;
@@ -276,15 +358,58 @@ impl FileSet {
             kind: BaseKind::Anchor,
             root: anchor.root,
         };
+        if let Some(base) = old.filter(|base| base.kind == BaseKind::Finalized) {
+            if self.read_anchor(base)?.0.root == anchor.root {
+                return Err(Error::AnchorIsInstalled {
+                    name: new.to_string(),
+                });
+            }
+        }
         let (block, state) = (bytes(files.block), bytes(files.state));
-        swap_base(
+        let contents: [Content<'_>; 2] = [&block, &state];
+        let old_log = self.has_log()?;
+        write_base(
             &self.dir,
             old,
             new,
             anchor,
-            [&block, &state],
+            contents,
             files.envelope,
-        )
+            old_log,
+        )?;
+        let swapped = make_current(&self.dir, new).and_then(|()| self.drop_old_log(new));
+        if swapped.is_err() && old_log {
+            // Not if CURRENT is still the old one: the log is its own.
+            self.poisoned = self.current().map_or(true, |base| base == Some(new));
+        }
+        swapped?;
+        clean(&self.dir, &kept(new, anchor))
+    }
+
+    /// Whether `import.log` has any bytes. A directory in its place is an error: no log can replace it.
+    fn has_log(&self) -> Result<bool> {
+        let Some(stat) = self.durable().stat(IMPORT_LOG)? else {
+            return Ok(false);
+        };
+        let kind = FileType::from_raw_mode(stat.st_mode);
+        if kind.is_dir() {
+            let kind = io::ErrorKind::IsADirectory;
+            return Err(io::Error::new(kind, "import.log is a directory").into());
+        }
+        Ok(!kind.is_file() || stat.st_size != 0)
+    }
+
+    /// Replaces `import.log` with an empty one, without a read of it, if the dir of `new` has the mark
+    /// [`OLD_LOG`], and then removes the mark. CURRENT must name `new` durably. An append before the mark
+    /// is gone would be lost at the next open.
+    fn drop_old_log(&mut self, new: BaseName) -> Result<()> {
+        let dir = self.durable().dir(new.to_string())?;
+        if dir.stat(OLD_LOG)?.is_none() {
+            return Ok(());
+        }
+        self.replace_log(&[])?;
+        dir.remove(OLD_LOG)?;
+        Ok(dir.sync()?)
     }
 
     /// Makes the finalized block `root` the restart base: writes `finalized-<root>/` with
@@ -316,11 +441,10 @@ impl FileSet {
     /// the old log frame by frame.
     pub(crate) fn compact_log(&mut self, keep: impl Fn(&ImportRecord) -> bool) -> Result<()> {
         self.writable()?;
-        let mut log = match File::open(self.dir.join(IMPORT_LOG)) {
-            Ok(file) => BufReader::new(file),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
+        let Some(log) = optional(self.durable().open(IMPORT_LOG, OFlags::RDONLY))? else {
+            return Ok(());
         };
+        let mut log = BufReader::new(log);
         let (mut kept, mut offset) = (Vec::new(), 0);
         let mut frame = [0; import_log::FRAME_LEN];
         loop {
@@ -339,9 +463,13 @@ impl FileSet {
         if kept.len() as u64 == offset {
             return Ok(());
         }
+        self.replace_log(&kept)
+    }
+
+    fn replace_log(&mut self, frames: &[u8]) -> Result<()> {
         // If the last fsync fails, the next append does it.
         self.log_synced = false;
-        self.dir.write_file(IMPORT_LOG, &kept)?;
+        self.dir.write_file(IMPORT_LOG, frames)?;
         self.log_synced = true;
         Ok(())
     }
@@ -354,13 +482,14 @@ impl FileSet {
     ///
     /// On an I/O error the import is not acknowledged and the frame is cut back off: the file
     /// is truncated to its length before the append and fsync'd, so a partial frame never sits
-    /// before a later good one. If that fails too, the set is poisoned: this and every later
-    /// write is [`Error::Poisoned`] until [`Self::open`], whose load cuts the torn tail.
+    /// before a later good one. If that fails too, the set is poisoned: this call gives the I/O
+    /// error, and every later write is [`Error::Poisoned`] until [`Self::open`], whose load cuts the
+    /// torn tail.
     pub fn record_import(&mut self, record: &ImportRecord) -> Result<()> {
         self.writable()?;
         let fault = std::mem::take(&mut self.fault);
-        let path = self.dir.join(IMPORT_LOG);
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND;
+        let mut file = self.durable().open(IMPORT_LOG, flags)?;
         let len = file.metadata()?.len();
         let appended = self.append(&mut file, record, fault);
         // Only an I/O error: an injected crash is the process dying, and nothing runs after it.
@@ -392,7 +521,7 @@ impl FileSet {
 
     /// fsyncs `durable/`, so `import.log`'s entry in it is durable.
     fn sync_log_entry(&mut self) -> Result<()> {
-        sync_dir(self.dir.path())?;
+        self.durable().sync()?;
         self.log_synced = true;
         self.dir.at(Step::DirSynced, DIR)
     }
@@ -403,7 +532,7 @@ impl FileSet {
             .map_or(true, |base| base.is_some_and(|base| base.root == root))
     }
 
-    /// [`Error::Poisoned`] once a failed append could not be rolled back.
+    /// [`Error::Poisoned`] after a write that left the log in disorder.
     fn writable(&self) -> Result<()> {
         if self.poisoned {
             return Err(Error::Poisoned);
@@ -411,28 +540,22 @@ impl FileSet {
         Ok(())
     }
 
-    fn check_version(&self, datadir: &Path) -> Result<()> {
-        match fs::read(self.dir.join(VERSION)) {
-            Ok(bytes) => return parse_version(&bytes),
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-            Err(_) => {}
+    /// Checks VERSION, or writes it in a new `durable/`, which is in `datadir`.
+    fn check_version(&self, datadir: &Dir) -> Result<()> {
+        let durable = self.durable();
+        if let Some(bytes) = read_small(durable, VERSION)? {
+            return parse_version(&bytes);
         }
-        match fs::read_dir(self.dir.path()) {
-            Ok(entries) => {
-                for entry in entries {
-                    if !is_leftover(&entry?.file_name()) {
-                        return Err(Error::MissingVersion {
-                            dir: self.dir.path().to_path_buf(),
-                        });
-                    }
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir_all(self.dir.path())?;
-                sync_dir(datadir)?;
-            }
-            Err(e) => return Err(e.into()),
+        if durable.names()?.iter().any(|name| !is_leftover(name)) {
+            return Err(Error::MissingVersion {
+                dir: durable.path().to_path_buf(),
+            });
         }
+        // Also if `durable/` was there: a crash can have come before these. Once there is a VERSION,
+        // both entries are durable.
+        datadir.sync()?;
+        sync_parent(datadir.path());
+        self.dir.at(Step::DirSynced, DATADIR)?;
         self.dir
             .write_file(VERSION, format!("{FORMAT_VERSION}\n").as_bytes())
     }
@@ -462,7 +585,10 @@ impl FileSet {
             kind: BaseKind::Anchor,
             root,
         };
-        read_optional(&self.dir.join(&name.to_string()).join(STATE))
+        match optional(self.durable().dir(name.to_string()))? {
+            Some(dir) => read_optional(&dir, STATE),
+            None => Ok(None),
+        }
     }
 
     /// `import.log` in append order. A torn tail is cut, as on open.
@@ -472,10 +598,8 @@ impl FileSet {
 
     /// The base CURRENT names, `None` without a CURRENT.
     fn current(&self) -> Result<Option<BaseName>> {
-        let bytes = match fs::read(self.dir.join(CURRENT)) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let Some(bytes) = read_small(self.durable(), CURRENT)? else {
+            return Ok(None);
         };
         let name = bytes
             .strip_suffix(b"\n")
@@ -484,36 +608,26 @@ impl FileSet {
             .ok_or_else(|| Error::BadCurrent {
                 found: bytes.escape_ascii().to_string(),
             })?;
-        let path = self.dir.join(&name.to_string());
-        if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
-            return Err(Error::BaseNotDir {
-                name: name.to_string(),
-            });
+        match self.durable().dir(name.to_string()) {
+            Ok(_) => Ok(Some(name)),
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | NOT_FOLLOWED) => {
+                Err(Error::BaseNotDir {
+                    name: name.to_string(),
+                })
+            }
+            Err(e) => Err(e.into()),
         }
-        Ok(Some(name))
     }
 
     /// The operator anchor that `name` carries, and the base before `name`.
     fn read_anchor(&self, name: BaseName) -> Result<(Checkpoint, [u8; 32])> {
-        let bytes = read_optional(&self.dir.join(&name.to_string()).join(ANCHOR))?;
-        let parsed = bytes.as_deref().and_then(|bytes| match name.kind {
-            BaseKind::Anchor => {
-                let anchor = Checkpoint::decode(bytes)?;
-                (anchor.root == name.root).then_some((anchor, name.root))
-            }
-            BaseKind::Finalized => {
-                let (anchor, before) = bytes.split_at_checked(ANCHOR_LEN)?;
-                let before: [u8; 32] = before.try_into().ok()?;
-                (before != name.root).then_some((Checkpoint::decode(anchor)?, before))
-            }
-        });
-        parsed.ok_or_else(|| bad_base(name, ANCHOR))
+        read_anchor_in(&self.durable().dir(name.to_string())?, name)
     }
 
     fn read_base(&self, name: BaseName) -> Result<Base> {
-        let dir = self.dir.join(&name.to_string());
-        let required = |file| read_optional(&dir.join(file))?.ok_or_else(|| bad_base(name, file));
-        let (anchor, before) = self.read_anchor(name)?;
+        let dir = self.durable().dir(name.to_string())?;
+        let required = |file| read_optional(&dir, file)?.ok_or_else(|| bad_base(name, file));
+        let (anchor, before) = read_anchor_in(&dir, name)?;
         Ok(Base {
             kind: name.kind,
             root: name.root,
@@ -521,27 +635,26 @@ impl FileSet {
             before,
             block: required(BLOCK)?,
             state: required(STATE)?,
-            envelope: read_optional(&dir.join(ENVELOPE))?,
+            envelope: read_optional(&dir, ENVELOPE)?,
         })
     }
 
     fn load_log(&mut self) -> Result<Vec<ImportRecord>> {
-        let path = self.dir.join(IMPORT_LOG);
-        let mut file = match OpenOptions::new().read(true).write(true).open(path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
+        let Some(file) = optional(self.durable().open(IMPORT_LOG, OFlags::RDWR))? else {
+            return Ok(Vec::new());
         };
-        let mut log = Vec::new();
-        file.read_to_end(&mut log)?;
-        let (records, good) =
-            import_log::parse(&log).map_err(|offset| Error::CorruptImportLog { offset })?;
-        if good < log.len() {
-            file.set_len(good as u64)?;
+        let log = import_log::load(BufReader::new(&file))?;
+        if log.dropped > 0 {
+            tracing::warn!(
+                offset = log.good,
+                bytes = log.dropped,
+                "import.log: the last frame is torn or bad and is cut off"
+            );
+            file.set_len(log.good)?;
             file.sync_all()?;
         }
         self.sync_log_entry()?;
-        Ok(records)
+        Ok(log.records)
     }
 }
 
@@ -562,18 +675,40 @@ impl BaseWrite {
         state: Content<'_>,
         envelope: Option<&[u8]>,
     ) -> Result<()> {
-        let (old, new) = (Some(self.old), self.new);
-        swap_base(&self.dir, old, new, self.anchor, [block, state], envelope)
+        let (old, new, anchor) = (Some(self.old), self.new, self.anchor);
+        let contents = [block, state];
+        write_base(&self.dir, old, new, anchor, contents, envelope, false)?;
+        make_current(&self.dir, new)?;
+        clean(&self.dir, &kept(new, anchor))
     }
 }
 
-fn swap_base(
+/// [`FileSet::read_anchor`] in `dir`, which is the open dir of `name`.
+fn read_anchor_in(dir: &Dir, name: BaseName) -> Result<(Checkpoint, [u8; 32])> {
+    let bytes = read_small(dir, ANCHOR)?;
+    let parsed = bytes.as_deref().and_then(|bytes| match name.kind {
+        BaseKind::Anchor => {
+            let anchor = Checkpoint::decode(bytes)?;
+            (anchor.root == name.root).then_some((anchor, name.root))
+        }
+        BaseKind::Finalized => {
+            let (anchor, before) = bytes.split_at_checked(ANCHOR_LEN)?;
+            let before: [u8; 32] = before.try_into().ok()?;
+            (before != name.root).then_some((Checkpoint::decode(anchor)?, before))
+        }
+    });
+    parsed.ok_or_else(|| bad_base(name, ANCHOR))
+}
+
+/// Writes the dir of `new`, which CURRENT does not name yet, with the mark [`OLD_LOG`] if `old_log`.
+fn write_base(
     dir: &AtomicDir,
     old: Option<BaseName>,
     new: BaseName,
     anchor: Checkpoint,
     [block, state]: [Content<'_>; 2],
     envelope: Option<&[u8]>,
+    old_log: bool,
 ) -> Result<()> {
     let name = new.to_string();
     if old == Some(new) {
@@ -585,16 +720,23 @@ fn swap_base(
         encoded.extend_from_slice(&old.root);
     }
     let encoded = bytes(&encoded);
-    let envelope = envelope.map(bytes);
+    let (envelope, mark) = (envelope.map(bytes), bytes(&[]));
     let mut contents: Vec<(&'static str, Content<'_>)> = vec![(BLOCK, block), (STATE, state)];
     if let Some(envelope) = &envelope {
         contents.push((ENVELOPE, envelope));
     }
     contents.push((ANCHOR, &encoded));
-    dir.write_dir(&name, &contents)?;
+    if old_log {
+        contents.push((OLD_LOG, &mark));
+    }
+    dir.write_dir(&name, &contents)
+}
+
+/// Swaps CURRENT to `new`, which is on disk.
+fn make_current(dir: &AtomicDir, new: BaseName) -> Result<()> {
+    let name = new.to_string();
     dir.write_file(CURRENT, format!("{name}\n").as_bytes())?;
-    dir.at(Step::Swapped, &name)?;
-    clean(dir, &kept(new, anchor))
+    dir.at(Step::Swapped, &name)
 }
 
 /// The [`Content`] of a file that is in memory.
@@ -605,7 +747,7 @@ fn bytes(bytes: &[u8]) -> impl Fn(&mut dyn Write) -> io::Result<()> + '_ {
 /// fsyncs `durable/` again. The fsync after the rename of CURRENT can have failed, and the caller
 /// is about to commit to MDBX what needs that CURRENT.
 fn sync_current(dir: &AtomicDir) -> Result<()> {
-    sync_dir(dir.path())?;
+    dir.dir.sync()?;
     dir.at(Step::DirSynced, CURRENT)
 }
 
@@ -613,25 +755,18 @@ fn sync_current(dir: &AtomicDir) -> Result<()> {
 /// bases a base change replaced.
 fn clean(dir: &AtomicDir, keep: &[BaseName]) -> Result<()> {
     let mut removed = false;
-    for entry in fs::read_dir(dir.path())? {
-        let entry = entry?;
-        let name = entry.file_name();
+    for name in dir.dir.names()? {
         let stale = name
             .to_str()
             .and_then(BaseName::parse)
             .is_some_and(|base| !keep.contains(&base));
-        if !stale && !is_leftover(&name) {
-            continue;
+        if stale || is_leftover(&name) {
+            dir.dir.remove(&name)?;
+            removed = true;
         }
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())?;
-        } else {
-            fs::remove_file(entry.path())?;
-        }
-        removed = true;
     }
     if removed {
-        sync_dir(dir.path())?;
+        dir.dir.sync()?;
     }
     Ok(())
 }
@@ -667,10 +802,159 @@ fn bad_base(name: BaseName, file: &'static str) -> Error {
     }
 }
 
-fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+/// fsyncs the directory that holds `datadir`. It can belong to another user who does not let cl-chain
+/// open it, so a failure is only a warning.
+fn sync_parent(datadir: &Path) {
+    let parent = match datadir.parent() {
+        None => return,
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+    };
+    if let Err(error) = Dir::open_path(parent).and_then(|dir| dir.sync()) {
+        tracing::warn!(
+            %error,
+            path = %parent.display(),
+            "no fsync of the directory of the datadir: a power loss can lose a new datadir"
+        );
+    }
+}
+
+/// Takes the bits that let in the group or others off `durable/`, the base dirs in `keep` and the files
+/// of the set. If it cannot, that is a warning and the open goes on. Only a symlink fails the open.
+fn tighten_all(durable: &Dir, keep: &[BaseName]) -> Result<()> {
+    tighten_dir(durable, &[VERSION, CURRENT, IMPORT_LOG])?;
+    for base in keep {
+        let name = base.to_string();
+        if let Some(dir) = opened(durable.dir(&name), &durable.path().join(&name))? {
+            tighten_dir(&dir, &[BLOCK, STATE, ENVELOPE, ANCHOR])?;
+        }
+    }
+    Ok(())
+}
+
+fn tighten_dir(dir: &Dir, files: &[&str]) -> Result<()> {
+    tighten(dir.file(), dir.path(), DIR_MODE);
+    for name in files {
+        let path = dir.path().join(name);
+        if let Some(file) = opened(dir.open(name, OFlags::RDONLY), &path)? {
+            tighten(&file, &path, FILE_MODE);
+        }
+    }
+    Ok(())
+}
+
+/// What was opened at `path` to check its mode. `None` if it is not there, or with a warning if it does
+/// not open.
+fn opened<T>(opened: io::Result<T>, path: &Path) -> Result<Option<T>> {
+    match optional(opened) {
+        Err(e) if e.kind() == NOT_FOLLOWED => Err(e.into()),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "the mode is not checked");
+            Ok(None)
+        }
+        Ok(opened) => Ok(opened),
+    }
+}
+
+/// Takes the bits of the group and others that are not in `most` off `file`, which is at `path`.
+fn tighten(file: &File, path: &Path, most: Mode) {
+    let path = path.display();
+    let tightened = || -> io::Result<()> {
+        let stat = rustix::fs::fstat(file)?;
+        let mode = Mode::from_raw_mode(stat.st_mode);
+        let open = mode & (Mode::RWXG | Mode::RWXO) & !most;
+        if open.is_empty() {
+            return Ok(());
+        }
+        let shown = format!("{:04o}", mode.as_raw_mode());
+        if stat.st_uid != rustix::process::geteuid().as_raw() {
+            let why = format!("mode {shown}, and its owner is UID {}", stat.st_uid);
+            return Err(io::Error::other(why));
+        }
+        rustix::fs::fchmod(file, mode & !open)?;
+        tracing::warn!(%path, mode = %shown, "the mode let in other users: tightened");
+        Ok(())
+    };
+    if let Err(error) = tightened() {
+        tracing::warn!(%path, %error, "other users can have access: the mode stays");
+    }
+}
+
+/// The file `name` in `dir`, whose good content is shorter than [`SMALL_FILE_BYTES`]. A longer one comes
+/// cut there, which no parser takes. `None` if it is not there.
+fn read_small(dir: &Dir, name: &str) -> Result<Option<Vec<u8>>> {
+    let Some(file) = optional(dir.open(name, OFlags::RDONLY))? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(SMALL_FILE_BYTES).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// The whole file `name` in `dir`, `None` if it is not there.
+fn read_optional(dir: &Dir, name: &str) -> Result<Option<Vec<u8>>> {
+    let Some(mut file) = optional(dir.open(name, OFlags::RDONLY))? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+    use super::*;
+
+    /// A base dir that becomes a symlink while the set is open: no read and no write follows it, and a
+    /// new anchor removes the link only. The target keeps its files and their modes.
+    #[test]
+    fn a_base_dir_that_becomes_a_symlink_is_not_followed() {
+        let anchor = |root| Checkpoint { root, epoch: 1 };
+        let (a, b, f) = ([0xa; 32], [0xb; 32], [0xf; 32]);
+        let files = BaseFiles {
+            block: b"block",
+            state: b"state",
+            envelope: None,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let (mut set, _) = FileSet::open(temp.path()).unwrap();
+        set.install_anchor(anchor(a), &files).unwrap();
+        set.advance_finality(f, &files).unwrap();
+        assert_eq!(set.anchor_state(a).unwrap().unwrap(), b"state");
+
+        let names = [(BaseKind::Anchor, a), (BaseKind::Finalized, f)]
+            .map(|(kind, root)| BaseName { kind, root }.to_string());
+        let wide = fs::Permissions::from_mode(0o644);
+        for name in &names {
+            let (dir, target) = (temp.path().join(DIR).join(name), temp.path().join(name));
+            fs::rename(&dir, &target).unwrap();
+            fs::set_permissions(target.join(STATE), wide.clone()).unwrap();
+            symlink(&target, &dir).unwrap();
+        }
+        let err = set.anchor_state(a).unwrap_err();
+        assert!(
+            matches!(&err, Error::Io(e) if e.kind() == NOT_FOLLOWED),
+            "{err:?}"
+        );
+        let not_dir = |e| matches!(e, Error::BaseNotDir { .. });
+        assert!(not_dir(set.current_base().unwrap_err()));
+        assert!(not_dir(set.base_root().unwrap_err()));
+        assert!(not_dir(set.current_anchor().unwrap_err()));
+        assert!(not_dir(set.advance_finality(b, &files).unwrap_err()));
+        assert!(not_dir(set.install_anchor(anchor(b), &files).unwrap_err()));
+
+        // The current base is a directory again, so the anchor installs.
+        let current = temp.path().join(DIR).join(&names[1]);
+        fs::remove_file(&current).unwrap();
+        fs::rename(temp.path().join(&names[1]), &current).unwrap();
+        set.install_anchor(anchor(b), &files).unwrap();
+        let link = temp.path().join(DIR).join(&names[0]);
+        assert!(fs::symlink_metadata(link).is_err(), "the link is gone");
+        let state = temp.path().join(&names[0]).join(STATE);
+        assert_eq!(fs::read(&state).unwrap(), b"state");
+        let mode = fs::metadata(&state).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
     }
 }

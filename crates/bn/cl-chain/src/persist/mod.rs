@@ -22,6 +22,7 @@ pub mod budget;
 pub mod confirmed_root;
 mod crc32c;
 pub(crate) mod deposit_verdicts;
+mod dir;
 pub mod durable;
 pub mod envelopes;
 pub mod fc_restore;
