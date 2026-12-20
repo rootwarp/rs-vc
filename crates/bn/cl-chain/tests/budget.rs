@@ -40,7 +40,7 @@ fn config_text(budget: &str) -> String {
         text.push_str(&format!("\"{method}\" = [\"{p2p}\"]\n"));
     }
     text.push_str(
-        "\n[chain]\nmode = \"node\"\nnode_id = \"0x\
+        "\n[chain]\nnode_id = \"0x\
          0000000000000000000000000000000000000000000000000000000000000007\"\n\
          verify_socket = \"/run/ethswarm/cl-verify/cl-verify.sock\"\nverify_uid = 993\n\n\
          [chain.engine]\nuid = 994\n\n",

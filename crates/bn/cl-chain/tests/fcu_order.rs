@@ -928,7 +928,7 @@ fn config(extra: &str) -> String {
         text.push_str(&format!("\"{method}\" = [\"{p2p}\"]\n"));
     }
     text.push_str(
-        "\n[chain]\nmode = \"node\"\n\
+        "\n[chain]\n\
          node_id = \"0x0000000000000000000000000000000000000000000000000000000000000007\"\n\
          verify_socket = \"/run/ethswarm/cl-verify/cl-verify.sock\"\nverify_uid = 993\n\n\
          [chain.engine]\nuid = 994\n",

@@ -585,14 +585,26 @@ fn vc_lifecycle(svc: Service, config: &Config) -> String {
 
 /// Type=notify: ready when the service sends READY=1 (its socket is bound with its final owner
 /// and mode). RestartSec=5s stays under the default start limit, so a crash loop keeps retrying.
-fn lifecycle() -> String {
+fn lifecycle(svc: Service) -> String {
+    let prevent = if matches!(svc, Chain) {
+        CHAIN_PREVENT
+    } else {
+        ""
+    };
     format!(
         "Type=notify\nNotifyAccess=main\nTimeoutStartSec={START_TIMEOUT_SECS}s\n\
-         TimeoutStopSec={STOP_TIMEOUT_SECS}s\nRestart=on-failure\nRestartSec=5s\n"
+         TimeoutStopSec={STOP_TIMEOUT_SECS}s\nRestart=on-failure\nRestartSec=5s\n{prevent}"
     )
 }
 
-/// The group of the store env's directory. Only cl-chain, which writes the env, and cl-store are in it.
+/// The exit codes of cl-chain (`cl_chain::service`) that only an operator can fix. Not 1: a store
+/// that is still locked gives it too, and that goes away by itself.
+const CHAIN_PREVENT: &str = "\
+# A refused config (2) or argument (64): only an operator can fix it.
+RestartPreventExitStatus=2 64
+";
+
+/// The group of the directories of the two envs. Only cl-chain, which writes them, and cl-store are in it.
 /// The other callers of cl-chain are in its socket's group, which also owns the files. They cannot
 /// pass the directory (0750), so they can neither read the env nor hold a lock on it: a lock would
 /// stop the writer's next open.
@@ -600,19 +612,24 @@ pub const STORE_GROUP: &str = "ethswarm-chain-store";
 
 /// cl-chain cannot give its directory to another group itself (`~@privileged`). `mkdir` makes it
 /// closed, as cl-chain's user. `chgrp -h` runs as root and follows no symlink in place of it.
+/// The column env is one directory deeper. So `columns` opens to the group only after the `chgrp`,
+/// also one that an earlier start made.
 const STORE_PROVISION: &str = "\
-# The store's own group: only cl-chain and cl-store pass its directory.
+# The store's own group: only cl-chain and cl-store pass its directories.
 ExecStartPre=/usr/bin/mkdir -p -m 0700 /var/lib/ethswarm-chain/store
 ExecStartPre=+/usr/bin/chgrp -h ethswarm-chain-store /var/lib/ethswarm-chain/store
+ExecStartPre=/usr/bin/mkdir -p -m 0700 /var/lib/ethswarm-chain/columns
+ExecStartPre=+/usr/bin/chgrp -h ethswarm-chain-store /var/lib/ethswarm-chain/columns
+ExecStartPre=/usr/bin/chmod 0710 /var/lib/ethswarm-chain/columns
 ";
 
-/// cl-store's way into the store env of cl-chain. `ProtectSystem=strict` makes the directory
+/// cl-store's way into the two envs of cl-chain. `ProtectSystem=strict` makes the directories
 /// read-only, and MDBX then reads without its lock file. The modes of the files still let cl-store
-/// write `mdbx.lck` only. No `-` before the path: cl-store does not start without the directory,
+/// write `mdbx.lck` only. No `-` before the path: cl-store does not start without the directories,
 /// which the unit of cl-chain makes before ([`STORE_PROVISION`]).
 const STORE_PATHS: &str = "\
 # MDBX readers write mdbx.lck. The file modes keep mdbx.dat read-only.
-ReadWritePaths=/var/lib/ethswarm-chain/store
+ReadWritePaths=/var/lib/ethswarm-chain/store /var/lib/ethswarm-chain/columns
 ";
 
 /// The ops/probe hardening block (Vera, M4). UMask=0077: ipc sets the socket (0660), its
@@ -681,7 +698,7 @@ fn service_unit(svc: Service, config: &Config) -> Unit {
     let lifecycle = if svc.is_vc() {
         vc_lifecycle(svc, config)
     } else {
-        lifecycle()
+        lifecycle(svc)
     };
     let _ = write!(t, "PartOf={TARGET}\n\n[Service]\n{lifecycle}");
     if matches!(svc, Chain) {

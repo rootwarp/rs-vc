@@ -1,7 +1,7 @@
 //! The `cl-chain.toml` of the deployed probe, as the repository gives it to operators and to the
 //! units run: the block in `ops/probe/README.md` and the one that `testing/kurtosis/run-units.sh`
-//! writes. Neither has a `mode` key or the `BlocksByRoot` grant, and both must keep their meaning:
-//! probe mode, with the defaults that the unit's state directory fits.
+//! writes. Both name probe mode and have no `BlocksByRoot` grant. They get the defaults that the unit's
+//! state directory fits. The same config without its `mode`, as an installed one can be, is refused.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -76,8 +76,11 @@ fn kurtosis() -> String {
 
 /// Loads `text`, and checks what the two configs have in common.
 fn load(text: &str) -> ChainSettings {
-    assert!(!text.lines().any(|l| l.starts_with("mode")), "{text}");
-    let config = Config::from_toml(CHAIN_SERVICE, text, Path::new("cl-chain.toml")).unwrap();
+    let parse = |text: &str| Config::from_toml(CHAIN_SERVICE, text, Path::new("cl-chain.toml"));
+    let line = text.lines().find(|l| l.starts_with("mode")).unwrap();
+    let refused = settings(&parse(&text.replace(line, "")).unwrap()).unwrap_err();
+    assert!(refused.to_string().contains("[chain] mode"), "{refused}");
+    let config = parse(text).unwrap();
     for method in CHAIN_METHODS {
         assert_eq!(
             config.acl.allows(method, 991),

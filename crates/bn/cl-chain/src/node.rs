@@ -7,17 +7,18 @@
 //! | `.` | [`DATA_DIR_MODE`] at its creation. An existing one keeps its mode | 0700 |
 //! | [`STORE_DIR`] | the MDBX env of blocks, states and the stamp ([`store_schema::env`]). cl-store reads it | 0750, a setgid bit kept |
 //! | `durable` | the restart base and the import log ([`crate::persist::durable`]) | by the umask |
-//! | [`COLUMNS_DIR`] | the MDBX env of the data columns ([`cl_chain_columns`]) | 0700 |
+//! | [`COLUMNS_DIR`] | the MDBX env of the data columns ([`cl_chain_columns`]), in `env`. cl-store reads it | 0700 at its creation. An existing one keeps its mode |
 //!
-//! cl-store opens [`STORE_DIR`] read-only, as another user. It needs three things:
+//! cl-store opens the two envs read-only, as another user. It needs three things:
 //!
 //! - It must reach the directory. Its user is in the group of cl-chain's socket, which is also the
 //!   group of `data_dir`. cl-chain's unit makes that 0710, so the group can pass and not list it. The
 //!   other callers are in that group too, so the unit also gives [`STORE_DIR`] a group that only
-//!   cl-store shares. A start on an open `data_dir` is refused if the store is in the socket's group.
+//!   cl-store shares. It gives [`COLUMNS_DIR`] the same group, and the mode 0710. A start on an open
+//!   `data_dir` is refused if the socket's group can pass one of them.
 //! - It must read the env. The files are in the group of cl-chain, or in the directory's if that is
 //!   setgid, and [`open_writer`] sets their modes.
-//! - It must write the reader table, `mdbx.lck`. So the directory must not be on a read-only mount
+//! - It must write the reader tables, `mdbx.lck`. So the directories must not be on a read-only mount
 //!   for cl-store: MDBX then reads without the lock, and the writer can reuse a page that is read.
 //!
 //! # The start
@@ -153,7 +154,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use store_schema::blocks;
-use store_schema::env::{open_writer, WriterEnv, WriterOptions};
+use store_schema::env::{open_writer, WriterEnv, WriterOptions, DIR_MODE};
 use svc_runtime::notify::Notifier;
 use svc_runtime::{Config, Hooks};
 use tokio::runtime::Handle;
@@ -579,26 +580,33 @@ fn open_chain<E: Preset, S: FnOnce(ChainCore<E>) -> std::io::Result<()> + Send +
     open_own_dir("data directory", data_dir, DATA_DIR_MODE, owner.uid)?;
     let store = data_dir.join(STORE_DIR);
     let failed = |what: &str, e: &dyn Display| format!("{what} of {}: {e}", data_dir.display());
-    let out_of_reach = || {
+    // `mode` is the one that the directory gets, if it does not keep its own.
+    let out_of_reach = |what: &str, dir: &Path, mode: Option<u32>| {
         let meta = |path: &Path| std::fs::metadata(path).map_err(|e| failed("the modes", &e));
-        if callers_reach_store(meta(data_dir)?.mode(), meta(&store)?.gid(), owner.gid) {
-            let why = "its group is the one of the socket, so each caller can open and lock it: \
-                       close data_dir (0700), or give the store a group of its own";
-            return Err(failed("the store", &why));
+        let (outer, dir) = (meta(data_dir)?.mode(), meta(dir)?);
+        if callers_reach(outer, mode.unwrap_or(dir.mode()), dir.gid(), owner.gid) {
+            let why = "its group is the one of the socket, or it is open to all. So each caller \
+                       can lock it: close data_dir (0700), or give it a group of its own";
+            return Err(failed(what, &why));
         }
         Ok(())
     };
+    let store_out_of_reach = || out_of_reach("the store", &store, Some(DIR_MODE));
     // Also before the open, which fails without this reason while a caller holds a lock.
     if store.exists() {
-        out_of_reach()?;
+        store_out_of_reach()?;
+    }
+    let columns_dir = data_dir.join(COLUMNS_DIR);
+    if columns_dir.exists() {
+        out_of_reach("the column store", &columns_dir, None)?;
     }
     let env =
         open_writer(&store, options).map_err(|e| format!("the store {}: {e}", store.display()))?;
-    out_of_reach()?;
+    store_out_of_reach()?;
     let (files, loaded) = FileSet::open(data_dir).map_err(|e| failed("the file set", &e))?;
     let room = floor.tick().map_err(|e| failed("the free space", &e))?;
     let env = Arc::new(env);
-    let columns = columns(&data_dir.join(COLUMNS_DIR));
+    let columns = columns(&columns_dir);
     let columns = Arc::new(columns.map_err(|e| failed("the column store", &e))?);
     let parts = parts(Arc::clone(&env));
     let start = start(Arc::clone(&env), Arc::clone(&columns));
@@ -625,10 +633,11 @@ fn open_chain<E: Preset, S: FnOnce(ChainCore<E>) -> std::io::Result<()> + Send +
     })
 }
 
-/// The callers of the socket, whose group is `callers`, can open the env: `data_dir` of mode `data_dir`
-/// lets them pass, and the store directory is in their group.
-fn callers_reach_store(data_dir: u32, store: u32, callers: u32) -> bool {
-    data_dir & 0o011 != 0 && store == callers
+/// The callers of the socket, whose group is `callers`, can pass to an env: `data_dir` of mode `data_dir`
+/// lets them pass, and so does the directory of the env, which has the mode `dir` and the group `group`.
+fn callers_reach(data_dir: u32, dir: u32, group: u32, callers: u32) -> bool {
+    let passes = dir & 0o001 != 0 || (dir & 0o010 != 0 && group == callers);
+    data_dir & 0o011 != 0 && passes
 }
 
 /// Asks systemd to wait [`STEP_TIMEOUT`] more for READY, from now.
@@ -779,20 +788,53 @@ mod tests {
         assert!(core_closed(ended, LIMIT).await.is_ok());
     }
 
-    /// A caller of the socket reaches the store through an open `data_dir` only in its own group.
+    /// A caller of the socket reaches an env through an open `data_dir` only in its own group, or if the
+    /// directory of the env is open to all.
     #[test]
-    fn only_a_store_in_another_group_is_behind_an_open_directory() {
+    fn only_an_env_in_another_group_is_behind_an_open_directory() {
         const CALLERS: u32 = 7;
-        for (mode, store, reached) in [
-            (0o700, CALLERS, false),
-            (0o740, CALLERS, false),
-            (0o710, CALLERS, true),
-            (0o701, CALLERS, true),
-            (0o755, CALLERS, true),
-            (0o710, CALLERS + 1, false),
+        for (mode, dir, group, reached) in [
+            (0o700, DIR_MODE, CALLERS, false),
+            (0o740, DIR_MODE, CALLERS, false),
+            (0o710, DIR_MODE, CALLERS, true),
+            (0o701, DIR_MODE, CALLERS, true),
+            (0o755, DIR_MODE, CALLERS, true),
+            (0o710, DIR_MODE, CALLERS + 1, false),
+            // The column directory: as it is made, as the unit opens it, and open to all.
+            (0o710, 0o700, CALLERS, false),
+            (0o710, 0o710, CALLERS, true),
+            (0o710, 0o710, CALLERS + 1, false),
+            (0o710, 0o711, CALLERS + 1, true),
+            (0o700, 0o711, CALLERS, false),
         ] {
-            let got = callers_reach_store(mode, store, CALLERS);
-            assert_eq!(got, reached, "{mode:o} {store}");
+            let got = callers_reach(mode, dir, group, CALLERS);
+            assert_eq!(got, reached, "{mode:o} {dir:o} {group}");
+        }
+    }
+
+    /// The unit of cl-store can write the lock files of both envs, and the configs of the docs name them.
+    #[test]
+    fn the_unit_and_the_docs_of_cl_store_name_both_envs() {
+        use crate::service::DEFAULT_DATA_DIR;
+        let read = |path: &str| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        };
+        let unit = read("../cl-node/tests/golden/ethswarm-store.service");
+        let store = format!("{DEFAULT_DATA_DIR}/{STORE_DIR}");
+        let columns = format!("{DEFAULT_DATA_DIR}/{COLUMNS_DIR}");
+        let paths = format!("\nReadWritePaths={store} {columns}\n");
+        assert!(unit.contains(&paths), "{unit}");
+        for doc in [
+            "README.md",
+            "../cl-store/src/settings.rs",
+            "../cl-store/src/service.rs",
+        ] {
+            let text = read(doc);
+            let env = format!("columns_dir = \"{columns}/{}\"", columns::ENV_DIR);
+            for line in [format!("store_dir = \"{store}\""), env] {
+                assert!(text.contains(&line), "{doc}: {line}");
+            }
         }
     }
 

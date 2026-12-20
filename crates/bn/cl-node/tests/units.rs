@@ -109,12 +109,18 @@ const CREDENTIALS: [(&str, &str); 3] = [
 /// ARCH: the services that keep state on disk.
 const STATEFUL: [&str; 5] = ["chain", "verify", "p2p", "discv5", "sync"];
 
-/// What cl-chain's unit does before the service: the directory of the store is closed to all but its
-/// group, and only cl-chain and cl-store are in that group.
-const STORE_PROVISION: [&str; 2] = [
+/// What cl-chain's unit does before the service: the directories of the store and of the columns are
+/// closed to all but their group, and only cl-chain and cl-store are in that group.
+const STORE_PROVISION: [&str; 5] = [
     "/usr/bin/mkdir -p -m 0700 /var/lib/ethswarm-chain/store",
     "+/usr/bin/chgrp -h ethswarm-chain-store /var/lib/ethswarm-chain/store",
+    "/usr/bin/mkdir -p -m 0700 /var/lib/ethswarm-chain/columns",
+    "+/usr/bin/chgrp -h ethswarm-chain-store /var/lib/ethswarm-chain/columns",
+    "/usr/bin/chmod 0710 /var/lib/ethswarm-chain/columns",
 ];
+
+/// What cl-store can write: the lock files of the two envs of cl-chain are there.
+const STORE_PATHS: &str = "/var/lib/ethswarm-chain/store /var/lib/ethswarm-chain/columns";
 
 const TARGET: &str = "ethswarm.target";
 
@@ -512,6 +518,16 @@ fn lifecycle_findings(name: &str, text: &str) -> Vec<String> {
             Err(e) => out.push(format!("{name}: {e}")),
         }
     }
+    // Only cl-chain says which of its exit codes a restart cannot fix.
+    let want: &[&str] = if name == unit_name("chain") {
+        &["2 64"]
+    } else {
+        &[]
+    };
+    let got = values(text, "Service", "RestartPreventExitStatus");
+    if got != want {
+        out.push(format!("{name}: RestartPreventExitStatus={got:?}"));
+    }
     out
 }
 
@@ -533,7 +549,7 @@ fn directory_findings(units: &Units) -> Vec<String> {
             // MDBX readers write `mdbx.lck`. On a read-only mount they would run without it.
             (
                 "ReadWritePaths",
-                (svc == "store").then(|| "/var/lib/ethswarm-chain/store".into()),
+                (svc == "store").then(|| STORE_PATHS.into()),
             ),
         ];
         let before = values(text, "Service", "ExecStartPre");
@@ -1081,7 +1097,15 @@ fn notify_timeouts_restart() {
         assert_caught("Type=simple", lifecycle_findings(&name, &simple));
         let always = with(text, "Service", "Restart=always");
         assert_caught("a second Restart=", lifecycle_findings(&name, &always));
+        let failed = with(text, "Service", "RestartPreventExitStatus=1");
+        assert_caught("no restart after 1", lifecycle_findings(&name, &failed));
     }
+    let chain = without(
+        service_unit(&units, "chain"),
+        "RestartPreventExitStatus=2 64",
+    );
+    let found = lifecycle_findings(&unit_name("chain"), &chain);
+    assert_caught("a refused config restarts", found);
 }
 
 #[test]
@@ -1109,7 +1133,7 @@ fn runtime_and_state_directories() {
             &format!("{profile}: cl-store cannot reach the store"),
             directory_findings(&closed),
         );
-        // Without one of the two, the callers of cl-chain's socket pass the directory of the store.
+        // Without one of them, cl-store does not pass a directory, or the callers of cl-chain's socket pass the directory of the store.
         for line in STORE_PROVISION {
             let open = mutate(&units, "chain", |t| {
                 without(t, &format!("ExecStartPre={line}"))
@@ -1117,7 +1141,7 @@ fn runtime_and_state_directories() {
             assert_caught(&format!("{profile}: no {line}"), directory_findings(&open));
         }
         let no_lock = mutate(&units, "store", |t| {
-            without(t, "ReadWritePaths=/var/lib/ethswarm-chain/store")
+            without(t, &format!("ReadWritePaths={STORE_PATHS}"))
         });
         assert_caught(
             &format!("{profile}: cl-store cannot lock the store"),

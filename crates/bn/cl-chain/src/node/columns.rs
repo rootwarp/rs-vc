@@ -2,8 +2,9 @@
 //!
 //! # The store
 //!
-//! [`COLUMNS_DIR`] is 0700 and has the env in `env`, because the open of an env gives its directory 0750. Its
-//! group can be the one of the socket, whose users must not open the env.
+//! [`COLUMNS_DIR`] is 0700 at its creation and has the env in `env`, because the open of an env gives its
+//! directory 0750. Its group can be the one of the socket, whose users must not open the env. The unit of
+//! cl-node gives [`COLUMNS_DIR`] the group of cl-store, and then 0710 ([`crate::node`]).
 //!
 //! The env is of one node ID, because the custody columns follow it. A start with another node ID is
 //! refused. The env takes no write before its first stamp, and the stamp needs a block. So the custody
@@ -74,11 +75,11 @@ use store_schema::{blocks, stamp};
 use tokio::sync::watch;
 use tonic::transport::Channel;
 
-/// The directory of the column env under `data_dir`. No other service reads it.
+/// The directory of the column env under `data_dir`. The env is cl-store's `columns_dir`.
 pub const COLUMNS_DIR: &str = "columns";
 
 /// The column env under [`COLUMNS_DIR`].
-const ENV_DIR: &str = "env";
+pub(super) const ENV_DIR: &str = "env";
 
 pub(super) type Failure = Box<dyn std::error::Error + Send + Sync>;
 

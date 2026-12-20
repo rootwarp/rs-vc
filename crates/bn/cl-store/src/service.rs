@@ -25,7 +25,7 @@
 //!
 //! [store]                                 # crate::settings
 //! store_dir = "/var/lib/ethswarm-chain/store"
-//! columns_dir = "/var/lib/ethswarm-chain/columns"   # optional
+//! columns_dir = "/var/lib/ethswarm-chain/columns/env"   # optional
 //! chain_uid = 990                         # UID of ethswarm-chain
 //! ```
 //!

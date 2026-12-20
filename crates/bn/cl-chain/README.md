@@ -4,12 +4,86 @@ The `ethswarm.chain.v1` service: the single writer of the store env. The crate d
 (`src/lib.rs`) describe what it serves today; this file records values that need a review
 outside the code.
 
-## From probe mode to node mode
+## Mode
 
-1. Stop the service.
-2. Set `mode = "node"` in `[chain]`, and replace the keys of probe mode and the method ACL with those of
-   node mode (`src/service.rs` has the config).
-3. Start the service, and install an anchor.
+`mode` in `[chain]` is `"node"`, the beacon node, or `"probe"`, which `ops/probe` runs.
+
+**What changed:** the default was `"probe"`, and is `"node"` now (#1503). For a config without the key:
+
+| The config has | Before | Now |
+|---|---|---|
+| `reference_api_url` or `columns_dir` | probe mode | refused with exit 2, and the error names `mode`. Add `mode = "probe"` to keep the probe |
+| neither | refused: probe mode needs `reference_api_url` | node mode. The log says at each start that the config has no `mode` |
+
+So no probe becomes a beacon node by an update.
+
+### A config of node mode
+
+Give the real IDs of the host. `src/service.rs` has the rules and the optional keys.
+
+```toml
+# /etc/ethswarm/cl-chain.toml
+network = "mainnet"                     # or: network_dir = "/etc/ethswarm/network"
+metrics_port = 9102
+
+[socket]
+group = 990                             # GID of ethswarm-chain
+
+[callers]                               # the UID of each service
+cl-p2p = 991
+cl-store = 995
+cl-sync = 996
+cl-api = 997
+
+[methods]                               # exactly these
+"/ethswarm.chain.v1.ReqRespService/GetStatus" = ["cl-p2p"]
+"/ethswarm.chain.v1.ReqRespService/BlocksByRange" = ["cl-p2p"]
+"/ethswarm.chain.v1.ReqRespService/BlocksByRoot" = ["cl-p2p"]
+"/ethswarm.chain.v1.ReqRespService/PayloadEnvelopesByRange" = ["cl-p2p"]
+"/ethswarm.chain.v1.ReqRespService/PayloadEnvelopesByRoot" = ["cl-p2p"]
+"/ethswarm.chain.v1.ReqRespService/DataColumnsByRange" = ["cl-p2p"]
+"/ethswarm.chain.v1.ReqRespService/DataColumnsByRoot" = ["cl-p2p"]
+"/ethswarm.chain.v1.GossipService/WatchSubscriptions" = ["cl-p2p"]
+"/ethswarm.chain.v1.GossipService/Validate" = ["cl-p2p"]
+"/ethswarm.chain.v1.EventsService/Subscribe" = ["cl-store", "cl-api"]
+"/ethswarm.chain.v1.ImportService/BootstrapStream" = ["cl-sync"]
+"/ethswarm.chain.v1.ImportService/ImportBatch" = ["cl-sync"]
+"/ethswarm.chain.v1.ImportService/GetChainStatus" = ["cl-api"]
+"/ethswarm.chain.v1.QueryService/GetStateSummary" = ["cl-api"]
+
+[chain]
+mode = "node"
+node_id = "0x<64 hex digits>"           # our discv5 node ID: cl-discv5 logs it
+verify_socket = "/run/ethswarm/cl-verify/cl-verify.sock"
+verify_uid = 993                        # UID of ethswarm-verify
+data_dir = "/var/lib/ethswarm-chain"    # this default
+
+[chain.engine]
+uid = 994                               # UID of ethswarm-engine
+```
+
+cl-store reads the two envs in `data_dir`:
+
+```toml
+# /etc/ethswarm/cl-store.toml
+[store]
+store_dir = "/var/lib/ethswarm-chain/store"
+columns_dir = "/var/lib/ethswarm-chain/columns/env"
+chain_uid = 990                         # UID of ethswarm-chain
+```
+
+### From probe mode to node mode
+
+1. Stop the services of the probe.
+2. Make the group of the store: `groupadd --system ethswarm-chain-store`.
+3. Install the units of `cl-node units` (`crates/bn/cl-node/README.md`) in place of the units of
+   `ops/probe`, also the drop-ins. The unit of the probe does not give cl-chain the groups of cl-engine
+   and cl-p2p, and it does the anchor check at each start.
+4. Write the config above, and the configs of the other services.
+5. Delete the old column env of the probe. These are the files `mdbx.dat`, `mdbx.lck`, `writer.guard` and
+   `writer.guard-lck` directly in `/var/lib/ethswarm-chain/columns`. Node mode does not read them. Do not
+   delete `node-id` or `env` there. `/etc/ethswarm/anchor-check.env` can also go.
+6. Start `ethswarm.target`, and install an anchor.
 
 Node mode does not take over the MetaData `seq_number` of the probe, also if the data directory is the
 same. It starts at 0, as with a new data directory, and is 1 after the anchor. A peer that holds a higher

@@ -121,7 +121,7 @@ cl-p2p = 991                            # the UID of ethswarm-p2p
 "/ethswarm.chain.v1.GossipService/Validate" = ["cl-p2p"]
 
 [chain]
-# mode = "probe"                              # the default; this build refuses "node" (exit 2)
+mode = "probe"                                # needed, also in a config from before: the default is "node" now
 reference_api_url = "http://127.0.0.1:5052"   # localhost, loopback or a private address
 node_id = "0x<64 hex digits>"                 # the probe's discv5 node ID (public)
 verify_socket = "/run/ethswarm/cl-verify/cl-verify.sock"

@@ -48,7 +48,8 @@ sorted. Nothing is in group `ethswarm-api`: its caller is the operator, who adds
 hand.
 
 Every unit also has: `Type=notify`, `NotifyAccess=main`, `TimeoutStartSec=90s`,
-`TimeoutStopSec=30s`, `Restart=on-failure`, `RestartSec=5s`, `RuntimeDirectory=ethswarm/cl-<svc>`
+`TimeoutStopSec=30s`, `Restart=on-failure`, `RestartSec=5s` (cl-chain also has
+`RestartPreventExitStatus=2 64`), `RuntimeDirectory=ethswarm/cl-<svc>`
 with `RuntimeDirectoryMode=0750`, `StateDirectoryMode=0700` where it has state (0710 for cl-chain),
 `PartOf=` and
 `[Install] WantedBy=ethswarm.target`, and the ops/probe hardening block: `UMask=0077`,
@@ -79,6 +80,9 @@ one `Wants=` per service, in start order, and `WantedBy=multi-user.target`.
 - **Timeouts.** 90 s to start covers cl-chain's 30 s wait for cl-verify and opening its store;
   30 s to stop covers svc-runtime's 10 s drain and cl-verify's pubkey snapshot flush.
   `RestartSec=5s` stays under systemd's default start limit, so a crash loop keeps retrying.
+- **cl-chain stops for good on exit 2 and 64**, a refused config and an argument. Exit 1 is not in
+  the list. Most of its causes need an operator, but some go away by themselves: a store that is
+  still locked, a socket that is still held, or a directory of cl-verify that has no owner yet.
 - **UMask=0077.** ipc sets the socket (0660), its directory (0750) and its lock (0600) modes
   explicitly, store-schema's writer (cl-chain) sets the store env's (directory 0750, a setgid
   bit kept; `mdbx.dat` 0640; `mdbx.lck` 0660) on every open and never changes a group, and
@@ -86,20 +90,25 @@ one `Wants=` per service, in start order, and `WantedBy=multi-user.target`.
   directory is in a group of its own, see below.
 - **StateDirectory** only where ARCH lists state (chain, verify, p2p, discv5, sync), 0700,
   named `ethswarm-<svc>` as in ops/probe (cl-chain's default data and columns dirs are under it).
-- **cl-store reads cl-chain's store.** `/var/lib/ethswarm-chain` is 0710, so its group can pass to
+- **cl-store reads cl-chain's two envs.** `/var/lib/ethswarm-chain` is 0710, so its group can pass to
   `store/` and cannot list the directory. `store/` is 0750 in the group `ethswarm-chain-store`, which
   only cl-chain and cl-store are in. The files in it stay in `ethswarm-chain`, and cl-store is in that
   group for the socket. cl-p2p, cl-sync and cl-api are in it too, but they cannot pass `store/`. So
   they cannot open the env, and they cannot hold a lock that stops cl-chain's next start.
-  cl-chain cannot set the group itself (`~@privileged`). Two `ExecStartPre=` lines of its unit do it:
-  `mkdir` as `ethswarm-chain`, and `chgrp -h` as root, which does not follow a symlink. Make the group
+  The column env is `columns/env`. `columns/` is 0710 in the group `ethswarm-chain-store`, and the env
+  in it is 0750 in `ethswarm-chain`. So the same two services reach it, with
+  `columns_dir = "/var/lib/ethswarm-chain/columns/env"` in `cl-store.toml`.
+  cl-chain cannot set the group itself (`~@privileged`). The `ExecStartPre=` lines of its unit do it:
+  `mkdir` as `ethswarm-chain`, and `chgrp -h` as root, which does not follow a symlink. A `chmod` then
+  opens `columns/` to its group. Make the group
   once: `groupadd --system ethswarm-chain-store`. Without it neither unit starts.
-  cl-store also has `ReadWritePaths=/var/lib/ethswarm-chain/store`: an MDBX reader writes `mdbx.lck`
+  cl-store also has `ReadWritePaths=` for the two directories: an MDBX reader writes `mdbx.lck`
   (0660), and on a read-only mount it would read without the lock. The unit of cl-chain makes the
-  directory first; until it is there, cl-store does not start and systemd tries again.
+  directories first; until they are there, cl-store does not start and systemd tries again.
   A `data_dir` in another place needs a drop-in for both units: cl-chain makes it 0700, and it
-  refuses one that the group can pass while `store/` is in the socket's group. `launch` as root does
-  not run the two lines: make the directory by hand first, with that owner and group.
+  refuses one that the group can pass while `store/` is in the socket's group, or an open `columns/` is.
+  `launch` as root does not run these lines: make the directories by hand first, with that owner, group
+  and mode.
 - **Trust cl-store like cl-chain.** Each live MDBX reader can write all of `mdbx.lck`, not only its
   own slot. A hostile cl-store can hold the writer's lock, so that a commit or the next start of
   cl-chain hangs or fails. It can stop the reuse of pages until the map is full. It can crash

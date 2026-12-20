@@ -161,7 +161,7 @@ impl Host {
         let verify = root.join("verify/cl-verify.sock");
         let data = root.join("state/data");
         text += &format!(
-            "\n[chain]\nmode = \"node\"\nnode_id = \"0x{}\"\nverify_socket = \"{}\"\n\
+            "\n[chain]\nnode_id = \"0x{}\"\nverify_socket = \"{}\"\n\
              verify_uid = {uid}\np2p_socket = \"{}\"\ndata_dir = \"{}\"\n{SHARED_UID}\
              {VERIFY_WAIT}\n[chain.engine]\nuid = {uid}\n",
             hex::encode(node_id.to_be_bytes::<32>()),

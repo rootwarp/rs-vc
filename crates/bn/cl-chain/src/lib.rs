@@ -73,7 +73,7 @@
 //!
 //! [`probe::service`] puts probe mode together as one service, and [`service`] is the `cl-chain`
 //! process that `ops/probe/ethswarm-chain.service` runs: `/etc/ethswarm/cl-chain.toml` with its
-//! `[chain] mode` (probe unless given), the socket and the method ACL through `svc-runtime`, and the SIGTERM drain.
+//! `[chain] mode` (node unless given), the socket and the method ACL through `svc-runtime`, and the SIGTERM drain.
 
 pub mod canon;
 pub mod compiled_config;

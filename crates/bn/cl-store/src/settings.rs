@@ -4,7 +4,7 @@
 //! ```toml
 //! [store]
 //! store_dir = "/var/lib/ethswarm-chain/store"            # the store env cl-chain writes
-//! columns_dir = "/var/lib/ethswarm-chain/columns"        # optional: the column env it writes
+//! columns_dir = "/var/lib/ethswarm-chain/columns/env"    # optional: the column env it writes
 //! chain_socket = "/run/ethswarm/cl-chain/cl-chain.sock"  # optional, this default
 //! chain_uid = 990                                        # the UID cl-chain runs as
 //! ```
@@ -14,7 +14,8 @@
 //! They must not be one env (under two names, through a symlink or a hard link either), because
 //! MDBX refuses a second open of one env in one process. Each path is absolute and below `/`,
 //! with no `..`. `store_dir`
-//! has no default: it is `store` under cl-chain's `data_dir`. Without `columns_dir`,
+//! has no default: it is `store` under cl-chain's `data_dir`, and `columns_dir` is `columns/env`
+//! there. Without `columns_dir`,
 //! `GetDataColumnsByRange` answers `UNIMPLEMENTED`, and cl-p2p gets every column from cl-chain.
 //!
 //! `chain_uid` and the `[callers]` are never 0, and no two of them are the same, because cl-store

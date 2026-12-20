@@ -20,7 +20,7 @@ SupplementaryGroups=ethswarm-chain ethswarm-chain-store
 RuntimeDirectory=ethswarm/cl-store
 RuntimeDirectoryMode=0750
 # MDBX readers write mdbx.lck. The file modes keep mdbx.dat read-only.
-ReadWritePaths=/var/lib/ethswarm-chain/store
+ReadWritePaths=/var/lib/ethswarm-chain/store /var/lib/ethswarm-chain/columns
 MemoryMax=512M
 RestrictAddressFamilies=AF_UNIX AF_INET
 # IP only for /metrics on 127.0.0.1 (crates/bn/cl-node/README.md).

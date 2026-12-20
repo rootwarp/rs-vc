@@ -487,6 +487,7 @@ cl-p2p = $uid_p2p
 "/ethswarm.chain.v1.GossipService/Validate" = ["cl-p2p"]
 
 [chain]
+mode = "probe"
 reference_api_url = "http://${ips[0]}:$api_port"
 node_id = "$node_id"
 verify_socket = "/run/ethswarm/cl-verify/cl-verify.sock"

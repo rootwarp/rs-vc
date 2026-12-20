@@ -11,9 +11,14 @@ TimeoutStartSec=90s
 TimeoutStopSec=30s
 Restart=on-failure
 RestartSec=5s
-# The store's own group: only cl-chain and cl-store pass its directory.
+# A refused config (2) or argument (64): only an operator can fix it.
+RestartPreventExitStatus=2 64
+# The store's own group: only cl-chain and cl-store pass its directories.
 ExecStartPre=/usr/bin/mkdir -p -m 0700 /var/lib/ethswarm-chain/store
 ExecStartPre=+/usr/bin/chgrp -h ethswarm-chain-store /var/lib/ethswarm-chain/store
+ExecStartPre=/usr/bin/mkdir -p -m 0700 /var/lib/ethswarm-chain/columns
+ExecStartPre=+/usr/bin/chgrp -h ethswarm-chain-store /var/lib/ethswarm-chain/columns
+ExecStartPre=/usr/bin/chmod 0710 /var/lib/ethswarm-chain/columns
 ExecStart=/usr/local/bin/cl-chain
 User=ethswarm-chain
 Group=ethswarm-chain

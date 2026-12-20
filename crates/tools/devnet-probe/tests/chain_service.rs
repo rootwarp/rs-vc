@@ -72,7 +72,8 @@ fn config_text(root: &Path, reference: &str) -> String {
         text.push_str(&format!("\"{m}\" = [\"cl-p2p\"]\n"));
     }
     text.push_str(&format!(
-        "\n[chain]\nreference_api_url = \"http://{reference}\"\nnode_id = \"0x{}07\"\n\
+        "\n[chain]\nmode = \"probe\"\nreference_api_url = \"http://{reference}\"\n\
+         node_id = \"0x{}07\"\n\
          verify_socket = \"/run/ethswarm/cl-verify/cl-verify.sock\"\nverify_uid = {}\n\
          columns_dir = \"{}\"\nallow_shared_uid_without_caller_separation = true\n",
         "00".repeat(31),

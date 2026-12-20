@@ -114,10 +114,10 @@ fn probe_host(reference: &str, methods: &[&str]) -> Host {
         for method in methods {
             text += &format!("\"{method}\" = [\"cl-p2p\"]\n");
         }
-        text += &format!("\n[chain]\nreference_api_url = \"http://{reference}\"\n");
-        let only_node = ["mode", "p2p_socket"];
+        text +=
+            &format!("\n[chain]\nmode = \"probe\"\nreference_api_url = \"http://{reference}\"\n");
         for line in chain.lines() {
-            if !only_node.iter().any(|key| line.starts_with(key)) {
+            if !line.starts_with("p2p_socket") {
                 text += &line.replace("data_dir", "columns_dir");
                 text += "\n";
             }
@@ -509,6 +509,7 @@ async fn node_mode_installs_an_anchor_and_restarts_on_it() {
     let (code, log) = stop(child).await;
     assert_eq!(code, Some(0), "{log}");
     assert_json_lines(&log);
+    assert!(log.contains("[chain] has no mode"), "{log}");
     assert!(!host.socket.exists(), "{log}");
 }
 

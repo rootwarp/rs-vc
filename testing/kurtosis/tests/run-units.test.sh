@@ -364,6 +364,7 @@ check "cl-chain.toml gives the six methods to cl-p2p" test "$(grep -c '= \["cl-p
 check "cl-chain.toml names BlocksByRange" grep -qF '"/ethswarm.chain.v1.ReqRespService/BlocksByRange" = ["cl-p2p"]' "$d/cl-chain.toml"
 check "cl-chain.toml names Validate" grep -qF '"/ethswarm.chain.v1.GossipService/Validate" = ["cl-p2p"]' "$d/cl-chain.toml"
 check "cl-chain.toml: the IDs the install made" bash -c "grep -qx 'group = 986' '$d/cl-chain.toml' && grep -qx 'cl-p2p = 988' '$d/cl-chain.toml' && grep -qx 'verify_uid = 989' '$d/cl-chain.toml'"
+check "cl-chain.toml: probe mode" grep -qx 'mode = "probe"' "$d/cl-chain.toml"
 check "cl-chain.toml: a node ID and the first CL as the reference" bash -c "grep -qE '^node_id = \"0x[0-9a-f]{64}\"$' '$d/cl-chain.toml' && grep -qx 'reference_api_url = \"http://172.16.0.11:4000\"' '$d/cl-chain.toml'"
 check "cl-p2p.toml: each CL as a static peer, at its enclave address" grep -qF "static_peers = [\"/ip4/172.16.0.11/tcp/9000/p2p/$P1\", \"/ip4/172.16.0.12/tcp/9000/p2p/$P2\"]" "$d/cl-p2p.toml"
 check "cl-discv5.toml: the first CL's record, our address" bash -c "grep -qx 'bootnodes = \[\"enr:-cl1-abcdefgh\"\]' '$d/cl-discv5.toml' && grep -qx 'enr_ip = \"172.16.0.50\"' '$d/cl-discv5.toml'"
