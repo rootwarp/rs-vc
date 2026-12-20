@@ -477,6 +477,36 @@ pub fn open_closed_dir(dir: &Path, uid: u32) -> Result<OwnedFd, BindError> {
     Ok(fd)
 }
 
+/// [`open_closed_dir`], but makes each directory on the path that is missing, with `dir_mode` whatever
+/// the umask. A directory is made only in one that has passed the checks, through its descriptor, so
+/// nothing is made behind a symlink or where another user could change it. The returned descriptor is the
+/// one that was checked, open for reading, so it can be locked.
+///
+/// # Errors
+///
+/// As [`open_closed_dir`], and [`BindError::Io`] if a directory cannot be made.
+pub fn make_closed_dir(dir: &Path, uid: u32, dir_mode: u32) -> Result<OwnedFd, BindError> {
+    let found = walk_closed_with(dir, uid, |parent, name, path| {
+        match open_ancestor(parent, name, path) {
+            Err(BindError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
+            opened => return opened,
+        }
+        match rustix::fs::mkdirat(parent, name, Mode::RWXU) {
+            Ok(()) => {}
+            // Another process made it in between: it is checked as one that was there.
+            Err(Errno::EXIST) => return open_ancestor(parent, name, path),
+            Err(e) => return Err(io_err("mkdir", path)(e)),
+        }
+        let made = open_dir(parent, name, path)?;
+        rustix::fs::fchmod(&made, mode(dir_mode)).map_err(io_err("chmod", path))?;
+        Ok(made)
+    })?;
+    // The walk opens with `O_PATH` on Linux, and such a descriptor cannot be locked.
+    let fd = open_dir(&found, Path::new("."), dir)?;
+    check_closed(&fd, dir, uid, dir)?;
+    Ok(fd)
+}
+
 /// Fails unless the directory `fd` (named `walked`) is one only root and `me` can change:
 /// owned by one of them, and not writable by group or others unless sticky. Otherwise someone
 /// else could rename what it holds away and put their own in its place. `path` is what the
@@ -504,6 +534,18 @@ fn check_closed(fd: &OwnedFd, walked: &Path, me: u32, path: &Path) -> Result<(),
 /// owned by root or `me` and not writable by group or others unless sticky ([`check_closed`]).
 /// A symlink anywhere in the path is refused, not resolved; so are a relative path and `..`.
 fn walk_closed(root: &Path, me: u32) -> Result<OwnedFd, BindError> {
+    walk_closed_with(root, me, |parent, name, path| {
+        open_ancestor(parent, name, path)
+    })
+}
+
+/// [`walk_closed`], opening each name below `/` with `open` (its checked parent, the name and the path
+/// so far).
+fn walk_closed_with(
+    root: &Path,
+    me: u32,
+    open: impl Fn(&OwnedFd, &Path, &Path) -> Result<OwnedFd, BindError>,
+) -> Result<OwnedFd, BindError> {
     use std::path::Component;
     let insecure = |reason: String| BindError::Insecure {
         path: root.to_owned(),
@@ -525,7 +567,7 @@ fn walk_closed(root: &Path, me: u32) -> Result<OwnedFd, BindError> {
         // The directory just walked holds `name`: it must be one nobody else can change.
         check_closed(&fd, &walked, me, root)?;
         walked.push(name);
-        fd = open_ancestor(&fd, Path::new(name), &walked)?;
+        fd = open(&fd, Path::new(name), &walked)?;
     }
     Ok(fd)
 }
@@ -1786,6 +1828,61 @@ mod tests {
         assert!(err.to_string().contains("symlink"), "{err}");
         let err = open_closed_dir(Path::new("relative"), me).unwrap_err();
         assert!(err.to_string().contains("absolute"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_closed_dir_is_made_only_in_checked_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempdir();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let me = peercred::effective_uid();
+        let dir = root.join("a/b");
+        let fd = make_closed_dir(&dir, me, 0o755).unwrap();
+        for made in ["a", "a/b"] {
+            let mode = std::fs::metadata(root.join(made)).unwrap().permissions();
+            assert_eq!(mode.mode() & 0o7777, 0o755, "{made}");
+        }
+        assert_eq!(
+            fstat(&fd, &dir).unwrap().ino,
+            std::fs::metadata(&dir).unwrap().ino()
+        );
+        // Open for reading: it can be locked, and it is the same directory at the next call.
+        flock_exclusive(&fd, &dir).unwrap();
+        let again = make_closed_dir(&dir, me, 0o700).unwrap();
+        assert!(flock_exclusive(&again, &dir).is_err(), "not the same one");
+        assert_eq!(mode_bits(fstat(&again, &dir).unwrap().mode), 0o755, "kept");
+
+        // Neither behind a symlink nor in a directory of everybody is anything made.
+        let target = root.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, root.join("link")).unwrap();
+        let err = make_closed_dir(&root.join("link/new"), me, 0o755).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = make_closed_dir(&target.join("new"), me, 0o755).unwrap_err();
+        assert!(err.to_string().contains("not writable by others"), "{err}");
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        let err = make_closed_dir(&target, me, 0o755).unwrap_err();
+        assert!(err.to_string().contains("not writable by others"), "{err}");
+    }
+
+    #[test]
+    fn a_closed_dir_that_several_make_at_once_is_one_for_all() {
+        let tmp = tempdir();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let me = peercred::effective_uid();
+        for round in 0..50 {
+            let dir = root.join(format!("{round}/a/b"));
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        start.wait();
+                        make_closed_dir(&dir, me, 0o755).unwrap();
+                    });
+                }
+            });
+        }
     }
 
     #[test]

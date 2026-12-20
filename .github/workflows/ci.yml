@@ -1227,6 +1227,25 @@ jobs:
       - name: cl-store's read-only tests as ethswarm-store against an env ethswarm-chain wrote (sudo -u)
         run: bash scripts/tests/store-two-users.test.sh && bash scripts/store-two-users.sh ethswarm-chain ethswarm-store
 
+      # After the cl-node step above: its launch must not find all unit users.
+      # The unit users cannot read the checkout, so the services go to /opt.
+      - name: Create the other unit users, and build the eight services
+        run: |
+          groupadd --system ethswarm-chain-store
+          for user in verify engine discv5 p2p sync; do
+            useradd --no-create-home --user-group --shell /usr/sbin/nologin "ethswarm-$user"
+          done
+          cargo build --locked -p cl-verify -p cl-engine -p cl-chain -p cl-store -p cl-discv5 -p cl-p2p -p cl-sync -p cl-api
+          install -d -m 0755 /opt/ethswarm /opt/ethswarm/bin
+          for service in verify engine chain store discv5 p2p sync api; do
+            install -m 0755 "target/debug/cl-$service" /opt/ethswarm/bin/
+          done
+
+      - name: cl-node launch starts and stops the eight real services, each as its unit user
+        env:
+          ETHSWARM_BN_BIN_DIR: /opt/ethswarm/bin
+        run: cargo test -p cl-node --test all_eight --locked
+
   fuzz-build:
     # Decoder fuzz targets (fuzz/, its own workspace and Cargo.lock) build as the
     # gates run them, on the nightly pinned in fuzz/rust-toolchain.toml. cargo-fuzz

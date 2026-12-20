@@ -114,6 +114,17 @@ cl-chain = 990
 url = "http://127.0.0.1:8551"
 ```
 
+`/etc/ethswarm/cl-api.toml` must let `cl-node launch` call `GetHealth`, which it does once all eight
+services are ready. It runs as root:
+
+```toml
+[callers]
+supervisor = 0
+
+[methods]
+"/ethswarm.api.v1.ApiService/GetHealth" = ["supervisor"]
+```
+
 Both slashing databases must exist. If the keys signed before, import their history. Only if they
 never did, let each program create its database on its first start, then undo the change:
 

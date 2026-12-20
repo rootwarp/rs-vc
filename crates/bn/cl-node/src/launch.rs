@@ -6,6 +6,9 @@
 //!   the one before sent `READY=1` to its own `NOTIFY_SOCKET` (a datagram socket in a 0700
 //!   directory of its own) within the ready timeout. Only a datagram whose `SCM_CREDENTIALS` name
 //!   the child's own pid counts, which is the units' `NotifyAccess=main`.
+//! - **The check of the node.** After `READY=1` of cl-api, the last of the eight, cl-node calls its
+//!   `GetHealth` until cl-api reports cl-chain and its events as connected. An error that cannot pass,
+//!   or no such answer within the ready timeout, fails the launch. rvc and rvc-signer start after it.
 //! - **Config.** Each child gets the arguments of its unit ([`Config::args`]). The files that the
 //!   services read must be in the config directory. Before anything starts, each one goes through
 //!   the loader of its service, as the user of that service. If a service would refuse its file, the
@@ -13,19 +16,26 @@
 //! - **Environment.** Cleared: a child sees `PATH` (systemd's default), `NOTIFY_SOCKET`,
 //!   `RUNTIME_DIRECTORY` (`<runtime-dir>/cl-<svc>`, 0750) and, only for a credential owner
 //!   ([`Service::credentials`]), `CREDENTIALS_DIRECTORY`: a 0700 directory holding copies (0400)
-//!   of its own credentials only, removed when cl-node exits. Its working directory is `/`, its
+//!   of its own credentials only, removed when cl-node exits. A source that is not a regular file, that
+//!   others can read, or that the group can write refuses the launch. Its working directory is `/`, its
 //!   umask 0077 (the units' `UMask=`): what a child shares sets its modes itself, as the store
 //!   env's writer does (store-schema's env layout: 0750, 0640, 0660). Nothing makes cl-chain's store
 //!   directory here as its unit does: as root, the operator makes it once (README, "cl-store reads").
 //! - **Users.** As root, each child drops to its unit's user, group and supplementary groups (looked
 //!   up by name) before exec; a missing name, or one that is root, refuses the launch before
 //!   anything starts. Never as root: a failed drop fails the spawn. As any other user, the
-//!   children run as that user.
+//!   children run as that user, and the start logs a warning: nothing separates them then.
 //! - **Stopping.** Each child leads its own process group. Once one exits (before or after
 //!   READY=1), misses its deadline, or cl-node gets SIGTERM or SIGINT, the running ones are
 //!   stopped in reverse start order: SIGTERM to the group, SIGKILL after the grace. Whatever a
 //!   child that exited leaves in its group is SIGKILLed before the child is reaped (its pid still
-//!   pins the group id), so nothing outlives cl-node. Exit 0 after a signal, 1 otherwise.
+//!   pins the group id). So no process of these groups outlives a cl-node that stops by itself. If
+//!   cl-node is SIGKILLed, the kernel kills its children, but not what they started: only a cgroup or a
+//!   PID namespace, such as the container, ends that. Exit 0 after a signal, 1 otherwise.
+//! - **Orphans.** A process whose parent ended comes to cl-node (PID 1 of a container, and a child
+//!   subreaper anywhere else), which reaps it once it ends.
+//! - **The runtime directory.** cl-node holds a lock on it, so a second launch there is refused. As
+//!   root, only root may be able to change it or a directory above it.
 //!
 //! With rvc and rvc-signer ([`Config::vc_services`]) these come last, with what their units ask
 //! for: no `NOTIFY_SOCKET`, ready when their health check passes, and for rvc a longer grace,
@@ -42,7 +52,7 @@
 use std::collections::BTreeSet;
 use std::ffi::{c_char, c_int, CString};
 use std::fs;
-use std::io::{self, IoSliceMut, Write as _};
+use std::io::{self, IoSliceMut, Read as _, Write as _};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixDatagram;
@@ -52,8 +62,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use network_config::network_dir::NetworkDir;
-use rustix::fs::{AtFlags, Mode, OFlags};
+use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
 use rustix::process::{kill_process_group, waitid, Gid, Pid, Signal, Uid, WaitId, WaitIdOptions};
 use svc_runtime::owned::read_root_owned;
@@ -62,6 +73,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::time::{sleep_until, Instant};
 
 use crate::cli::Launch;
+use crate::get_health::connected;
 use crate::ready::ready;
 use crate::units::{
     is_service_id, Config, Dirs, Health, Service, CONFIG_DIR, DOPPELGANGER_EXIT, NETWORK_DIR,
@@ -285,14 +297,18 @@ fn io_err<E: std::fmt::Display>(what: impl std::fmt::Display) -> impl FnOnce(E) 
 }
 
 /// Opens the directory `name` in `dir`; a symlink there is refused (ELOOP), never followed.
-fn open_dir(dir: impl AsFd, name: &str) -> rustix::io::Result<OwnedFd> {
+fn open_dir(dir: impl AsFd, name: impl rustix::path::Arg) -> rustix::io::Result<OwnedFd> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     rustix::fs::openat(dir, name, flags, Mode::empty())
 }
 
 /// Makes the directory `name` in `dir` with `mode` exactly (not through the umask), still
 /// cl-node's: [`give`] hands it over.
-fn make_dir(dir: impl AsFd, name: &str, mode: u32) -> rustix::io::Result<OwnedFd> {
+fn make_dir(
+    dir: impl AsFd,
+    name: impl rustix::path::Arg + Copy,
+    mode: u32,
+) -> rustix::io::Result<OwnedFd> {
     rustix::fs::mkdirat(&dir, name, Mode::RWXU)?;
     let made = open_dir(&dir, name)?;
     rustix::fs::fchmod(&made, Mode::from_raw_mode(mode))?;
@@ -310,75 +326,138 @@ fn give(fd: impl AsFd, name: Option<&str>, owner: Option<&Identity>) -> rustix::
     }
 }
 
-/// Reads the credentials, makes the runtime directories and each child's private directory.
+/// One credential of one service, read.
+struct Secret {
+    svc: Service,
+    name: &'static str,
+    bytes: Vec<u8>,
+}
+
+/// The largest credential: systemd's limit for one, too.
+const MAX_CREDENTIAL_BYTES: u64 = 1 << 20;
+
+/// Reads the credential `name` in `dir`, the open `credentials_dir`: a regular file, not through a symlink,
+/// that others cannot read and the group cannot write, and that is root's if cl-node is root.
+fn read_credential(dir: &OwnedFd, credentials_dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let path = credentials_dir.join(name);
+    let refused = |why: String| format!("credential {}: {why}", path.display());
+    // NONBLOCK: a FIFO must not block the start.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match rustix::fs::openat(dir, name, flags, Mode::empty()) {
+        Ok(fd) => fs::File::from(fd),
+        Err(Errno::LOOP) => return Err(refused("a symlink, not a regular file".to_owned())),
+        Err(e) => return Err(refused(e.to_string())),
+    };
+    let meta = file.metadata().map_err(|e| refused(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(refused("not a regular file".to_owned()));
+    }
+    if rustix::process::geteuid().is_root() && meta.uid() != 0 {
+        return Err(refused(format!("owned by uid {}, not by root", meta.uid())));
+    }
+    let mode = meta.mode() & 0o7777;
+    if mode & 0o027 != 0 {
+        return Err(refused(format!(
+            "mode {mode:04o} gives access to others, or lets the group write it: use 0600"
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CREDENTIAL_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| refused(e.to_string()))?;
+    if bytes.len() as u64 > MAX_CREDENTIAL_BYTES {
+        return Err(refused(format!("over {MAX_CREDENTIAL_BYTES} bytes")));
+    }
+    Ok(bytes)
+}
+
+/// Every credential of `launch`, before anything is made. Only root and cl-node's user may be able to
+/// change their directory or one above it, and no symlink may be on its path.
+fn read_credentials(launch: &Launch) -> Result<Vec<Secret>, String> {
+    let path = &launch.credentials_dir;
+    let euid = rustix::process::geteuid().as_raw();
+    let dir = ipc::uds::open_closed_dir(path, euid).map_err(io_err("the credentials directory"))?;
+    let mut secrets = Vec::new();
+    for svc in launch.config.services() {
+        for &name in launch.config.credentials(svc) {
+            let bytes = read_credential(&dir, path, name)?;
+            secrets.push(Secret { svc, name, bytes });
+        }
+    }
+    Ok(secrets)
+}
+
+/// Opens the runtime directory `dir` and locks it for as long as the descriptor is open: another launch
+/// there would take the private directory away. If it is missing, it and each missing one above it are
+/// made with 0755: the services must reach it. Only root and cl-node's user may be able to change it or
+/// a directory above it, and no symlink may be on its path. The services ask for the same.
+fn open_runtime_dir(dir: &Path) -> Result<OwnedFd, String> {
+    let euid = rustix::process::geteuid().as_raw();
+    let fd =
+        ipc::uds::make_closed_dir(dir, euid, 0o755).map_err(io_err("the runtime directory"))?;
+    match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(fd),
+        Err(Errno::WOULDBLOCK) => Err(format!(
+            "{}: another cl-node launch uses this runtime directory",
+            dir.display()
+        )),
+        Err(e) => Err(format!("{}: lock: {e}", dir.display())),
+    }
+}
+
+/// A datagram socket at `path`, 0600 from its start: Linux gives the file the mode of the socket.
+fn bind_notify(path: &Path) -> rustix::io::Result<UnixDatagram> {
+    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+    let socket = rustix::net::socket_with(AddressFamily::UNIX, SocketType::DGRAM, flags, None)?;
+    rustix::fs::fchmod(&socket, Mode::from_raw_mode(0o600))?;
+    rustix::net::bind(&socket, &SocketAddrUnix::new(path)?)?;
+    rustix::net::sockopt::set_socket_passcred(&socket, true)?;
+    Ok(socket.into())
+}
+
+/// Makes the services' runtime directories in `runtime_fd` (that of `launch`) and each child's private
+/// directory, with its part of `secrets`.
 /// A private directory is cl-node's while it is filled and goes to its service only once
 /// complete, innermost first, through held descriptors: no process of the service can swap in a
 /// link for cl-node (root) to chmod or chown through.
 fn prepare(
     launch: &Launch,
+    runtime_fd: &OwnedFd,
     private: &Path,
+    secrets: &[Secret],
     ids: Option<Vec<Identity>>,
 ) -> Result<Vec<Prepared>, String> {
-    // Every credential first: a missing one refuses the launch before anything is made.
-    let mut secrets = Vec::new();
-    for svc in launch.config.services() {
-        for name in launch.config.credentials(svc) {
-            let path = launch.credentials_dir.join(name);
-            let bytes =
-                fs::read(&path).map_err(io_err(format!("credential {}", path.display())))?;
-            secrets.push((svc, *name, bytes));
-        }
-    }
     let runtime_dir = &launch.runtime_dir;
-    let made = !runtime_dir.exists();
-    if made {
-        fs::create_dir_all(runtime_dir).map_err(io_err(runtime_dir.display()))?;
-    }
-    // The operator's directory, followed as any path it gives; 0755 if cl-node made it.
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let runtime_fd = rustix::fs::open(runtime_dir, flags, Mode::empty())
-        .map_err(io_err(runtime_dir.display()))?;
-    if made {
-        rustix::fs::fchmod(&runtime_fd, Mode::from_raw_mode(0o755))
-            .map_err(io_err(runtime_dir.display()))?;
-    }
     // A directory a killed launch left behind holds only what this one replaces.
     if private.exists() {
         fs::remove_dir_all(private).map_err(io_err(private.display()))?;
     }
-    let private_fd = make_dir(&runtime_fd, PRIVATE, 0o711).map_err(io_err(private.display()))?;
+    let private_fd = make_dir(runtime_fd, PRIVATE, 0o711).map_err(io_err(private.display()))?;
     let mut out = Vec::new();
     for (i, svc) in launch.config.services().into_iter().enumerate() {
         let identity = ids.as_ref().map(|ids| ids[i].clone());
         let owner = identity.as_ref();
         // Made and handed over if missing, else kept as it is, but never a symlink.
         let runtime = runtime_dir.join(svc.binary());
-        match make_dir(&runtime_fd, &svc.binary(), 0o750) {
+        match make_dir(runtime_fd, &svc.binary(), 0o750) {
             Ok(dir) => give(&dir, None, owner),
-            Err(Errno::EXIST) => open_dir(&runtime_fd, &svc.binary()).map(drop),
+            Err(Errno::EXIST) => open_dir(runtime_fd, svc.binary()).map(drop),
             Err(e) => Err(e),
         }
         .map_err(io_err(runtime.display()))?;
         let own_path = private.join(svc.short());
         let own = make_dir(&private_fd, svc.short(), 0o700).map_err(io_err(own_path.display()))?;
         let notify_path = own_path.join("notify");
-        let notify = UnixDatagram::bind(&notify_path).map_err(io_err(notify_path.display()))?;
-        // `own` is still cl-node's alone (0700): nothing else can have put a link at `notify`.
-        rustix::fs::chmodat(&own, "notify", Mode::from_raw_mode(0o600), AtFlags::empty())
-            .and_then(|()| give(&own, Some("notify"), owner))
-            .map_err(io_err(notify_path.display()))?;
-        rustix::net::sockopt::set_socket_passcred(&notify, true)
-            .map_err(|e| format!("SO_PASSCRED: {e}"))?;
-        notify
-            .set_nonblocking(true)
-            .map_err(io_err("notify socket"))?;
+        let notify = bind_notify(&notify_path).map_err(io_err(notify_path.display()))?;
+        give(&own, Some("notify"), owner).map_err(io_err(notify_path.display()))?;
         let mut credentials = None;
-        let mut mine = secrets.iter().filter(|(s, _, _)| *s == svc).peekable();
+        let mut mine = secrets.iter().filter(|s| s.svc == svc).peekable();
         if mine.peek().is_some() {
             let path = own_path.join("credentials");
             let dir = make_dir(&own, "credentials", 0o700).map_err(io_err(path.display()))?;
             let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW;
-            for (_, name, bytes) in mine {
+            for Secret { name, bytes, .. } in mine {
                 let copy = path.join(name);
                 let file = rustix::fs::openat(&dir, *name, flags | OFlags::CLOEXEC, Mode::RUSR)
                     .map_err(io_err(copy.display()))?;
@@ -456,7 +535,8 @@ fn spawn(p: &Prepared, launch: &Launch) -> io::Result<Child> {
             rustix::process::set_parent_process_death_signal(Some(Signal::KILL))?;
             match rustix::process::getppid() {
                 Some(ppid) if ppid == parent => Ok(()),
-                _ => Err(io::Error::other("cl-node exited")),
+                // cl-node exited. An error with an errno: no allocation is safe here.
+                _ => Err(io::Error::from_raw_os_error(libc::ESRCH)),
             }
         });
     }
@@ -489,6 +569,21 @@ fn default_signals() {
     unblock_signals();
 }
 
+/// The pid of an ended child that nobody has reaped, which stays unreaped.
+fn ended_child() -> Option<Pid> {
+    // SAFETY: waitid fills a zeroed siginfo_t on this stack. With WEXITED and no error, si_pid is the
+    // pid of a child, or still 0 if none has ended.
+    let pid = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        if libc::waitid(libc::P_ALL, 0, &mut info, flags) != 0 {
+            return None;
+        }
+        info.si_pid()
+    };
+    Pid::from_raw(pid)
+}
+
 /// Reads every queued datagram; `Ok(true)` once one from `pid` has the line `READY=1`.
 /// `WouldBlock` when the queue is empty without one.
 fn ready_from(socket: &tokio::net::UnixDatagram, pid: Pid) -> io::Result<bool> {
@@ -517,11 +612,13 @@ struct Running {
     status: Option<ExitStatus>,
 }
 
-/// What makes a child ready.
+/// What a wait is for.
 enum Gate<'a> {
     /// READY=1 on the socket from this pid.
     Notify(&'a tokio::net::UnixDatagram, Pid),
     Health(&'a Health),
+    /// `GetHealth` of the cl-api on this socket, whose server runs as this UID.
+    Node(&'a Path, u32),
 }
 
 /// Why the launch failed, and cl-node's exit status for it.
@@ -568,7 +665,20 @@ impl Supervisor {
                 first.get_or_insert(format!("{} exited ({status})", r.svc.binary()));
             }
         }
+        self.reap_orphans();
         first
+    }
+
+    /// Reaps the ended processes that came to cl-node when their parent ended. A child of cl-node that
+    /// ended just now stays for the next [`Self::reap`], which its SIGCHLD starts.
+    fn reap_orphans(&self) {
+        while let Some(pid) = ended_child() {
+            let running = |r: &Running| r.status.is_none() && Pid::from_child(&r.child) == pid;
+            let end = WaitIdOptions::EXITED | WaitIdOptions::NOHANG;
+            if self.running.iter().any(running) || waitid(WaitId::Pid(pid), end).is_err() {
+                return;
+            }
+        }
     }
 
     /// Waits for a signal, a child's exit, `gate`, or `deadline`.
@@ -577,11 +687,24 @@ impl Supervisor {
         gate: Option<Gate<'_>>,
         deadline: Option<Instant>,
     ) -> Result<Event, String> {
-        let (notify, health) = match gate {
-            Some(Gate::Notify(socket, pid)) => (Some((socket, pid)), None),
-            Some(Gate::Health(health)) => (None, Some(health)),
-            None => (None, None),
+        // One future for the whole wait: a SIGCHLD in between does not start it again.
+        let passed = async {
+            match gate {
+                Some(Gate::Notify(socket, pid)) => loop {
+                    socket.readable().await.map_err(io_err("notify socket"))?;
+                    match socket.try_io(Interest::READABLE, || ready_from(socket, pid)) {
+                        Ok(_) => return Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(format!("notify socket: {e}")),
+                    }
+                },
+                Some(Gate::Health(health)) => ready(health).await,
+                Some(Gate::Node(socket, uid)) => return connected(socket, uid).await.map(drop),
+                None => std::future::pending().await,
+            }
+            Ok(())
         };
+        tokio::pin!(passed);
         let far = Instant::now() + Duration::from_secs(1 << 30);
         loop {
             if let Some(exited) = self.reap() {
@@ -591,18 +714,7 @@ impl Supervisor {
                 _ = self.term.recv() => return Ok(Event::Signal),
                 _ = self.int.recv() => return Ok(Event::Signal),
                 _ = self.chld.recv() => {}
-                r = async { notify.unwrap().0.readable().await }, if notify.is_some() => {
-                    r.map_err(io_err("notify socket"))?;
-                    let (socket, pid) = notify.unwrap();
-                    match socket.try_io(Interest::READABLE, || ready_from(socket, pid)) {
-                        Ok(_) => return Ok(Event::Ready),
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(e) => return Err(format!("notify socket: {e}")),
-                    }
-                }
-                () = async { ready(health.unwrap()).await }, if health.is_some() => {
-                    return Ok(Event::Ready);
-                }
+                r = &mut passed => return r.map(|()| Event::Ready),
                 _ = sleep_until(deadline.unwrap_or(far)) => return Ok(Event::Timeout),
             }
         }
@@ -689,14 +801,31 @@ async fn supervise(prepared: Vec<Prepared>, launch: &Launch) -> Result<(), Failu
                 "sent no READY=1".to_owned(),
             ),
         };
-        match sup.next(Some(gate), Some(Instant::now() + limit)).await {
-            Ok(Event::Ready) => eprintln!("cl-node: {name} is ready"),
-            Ok(Event::Signal) => stopped = true,
-            Ok(Event::Exited(e)) => outcome = Err(e),
-            Ok(Event::Timeout) => {
-                outcome = Err(format!("{name} {missed} within {limit:?}"));
+        let socket = p.runtime.join(format!("{name}.sock"));
+        let mut waits = vec![(gate, limit, missed, format!("{name} is ready"))];
+        if p.svc == Service::Api {
+            let uid = rustix::process::geteuid().as_raw();
+            let uid = p.identity.as_ref().map_or(uid, |id| id.uid);
+            waits.push((
+                Gate::Node(&socket, uid),
+                launch.ready_timeout,
+                "reported no connection to cl-chain and its events".to_owned(),
+                format!("{name} is connected to cl-chain"),
+            ));
+        }
+        for (gate, limit, missed, passed) in waits {
+            match sup.next(Some(gate), Some(Instant::now() + limit)).await {
+                Ok(Event::Ready) => eprintln!("cl-node: {passed}"),
+                Ok(Event::Signal) => stopped = true,
+                Ok(Event::Exited(e)) => outcome = Err(e),
+                Ok(Event::Timeout) => {
+                    outcome = Err(format!("{name} {missed} within {limit:?}"));
+                }
+                Err(e) => outcome = Err(e),
             }
-            Err(e) => outcome = Err(e),
+            if stopped || outcome.is_err() {
+                break;
+            }
         }
         if stopped || outcome.is_err() {
             break;
@@ -741,6 +870,11 @@ pub fn run(launch: &Launch) -> Result<(), Failure> {
         ids.extend(resolve(&launch.config.vc_services(), user_id, group)?);
         Some(ids)
     } else {
+        eprintln!(
+            "cl-node: WARNING: not started as root, so every service runs as uid {}: each can read the \
+             secrets and the state of the others, and their UID checks separate nothing",
+            euid.as_raw()
+        );
         None
     };
     // The one that cl-chain gets below, and not a second lookup.
@@ -763,8 +897,14 @@ pub fn run(launch: &Launch) -> Result<(), Failure> {
         launch.config.described(),
         launch.config.network()
     );
+    rustix::process::set_child_subreaper(Some(rustix::process::getpid()))
+        .map_err(io_err("PR_SET_CHILD_SUBREAPER"))?;
+    let secrets = read_credentials(launch)?;
+    // Locked until cl-node exits, and before `private`, whose end deletes the directory.
+    let runtime_fd = open_runtime_dir(&launch.runtime_dir)?;
     let private = PrivateDir(launch.runtime_dir.join(PRIVATE));
-    let prepared = prepare(launch, &private.0, ids)?;
+    let prepared = prepare(launch, &runtime_fd, &private.0, &secrets, ids)?;
+    drop(secrets);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -856,17 +996,20 @@ mod tests {
     }
 
     /// A launch to stage in a temp dir a service's user can traverse, a victim file there (what
-    /// cl-node must never chmod or chown for a service) and `decoy/jwt`, a symlink to it. The
-    /// jwt is 32 MiB, so writing cl-engine's copy holds open the window between creating the
-    /// copy and handing it over.
+    /// cl-node must never chmod or chown for a service) and `decoy/jwt`, a symlink to it.
     fn staging() -> (tempfile::TempDir, Launch, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
         let creds = root.join("creds");
         fs::create_dir(&creds).unwrap();
-        fs::write(creds.join("jwt"), vec![b'j'; 32 << 20]).unwrap();
+        // Whatever the umask is: a directory that the group can write is refused.
+        fs::set_permissions(&creds, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(creds.join("jwt"), "test-jwt").unwrap();
         fs::write(creds.join("nodekey"), "test-nodekey").unwrap();
+        for name in ["jwt", "nodekey"] {
+            fs::set_permissions(creds.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let victim = root.join("victim");
         fs::write(&victim, "victim").unwrap();
         fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
@@ -884,6 +1027,26 @@ mod tests {
         (dir, launch, victim)
     }
 
+    /// What `run` does before the first start.
+    fn stage(
+        launch: &Launch,
+        private: &PrivateDir,
+        ids: Option<Vec<Identity>>,
+    ) -> Result<Vec<Prepared>, String> {
+        stage_secrets(launch, private, ids, read_credentials(launch)?)
+    }
+
+    /// [`stage`], with `secrets`.
+    fn stage_secrets(
+        launch: &Launch,
+        private: &PrivateDir,
+        ids: Option<Vec<Identity>>,
+        secrets: Vec<Secret>,
+    ) -> Result<Vec<Prepared>, String> {
+        let runtime_fd = open_runtime_dir(&launch.runtime_dir)?;
+        prepare(launch, &runtime_fd, &private.0, &secrets, ids)
+    }
+
     /// `0644 uid:gid`.
     fn owned(mode: u32, uid: u32, gid: u32) -> String {
         format!("{mode:04o} {uid}:{gid}")
@@ -899,13 +1062,13 @@ mod tests {
     /// runs) swaps cl-engine's credentials directory for a symlink to `decoy` (next to
     /// `victim`) once the copy is in it, as any process of cl-engine's user could in a
     /// directory it owns. (A rename over the copy itself would wait for root's write, which
-    /// holds the copy's inode lock.) Whether the swap landed.
+    /// holds the copy's inode lock.) `None` if the swap did not land, else whether it landed while `prepare` ran.
     fn stage_under_attack(
         launch: &Launch,
         ids: Option<Vec<Identity>>,
         victim: &Path,
         attacker: Option<(u32, u32)>,
-    ) -> bool {
+    ) -> Option<bool> {
         let stop = Arc::new(AtomicBool::new(false));
         let own = launch.runtime_dir.join(PRIVATE).join("engine");
         let (stopped, decoy) = (stop.clone(), victim.with_file_name("decoy"));
@@ -919,17 +1082,25 @@ mod tests {
                 rustix::thread::set_thread_res_uid(uid, uid, uid).unwrap();
             }
             let (creds, moved) = (own.join("credentials"), own.join("moved"));
-            while !stopped.load(Ordering::Relaxed) {
+            // The last try starts after `prepare` is done: the directory is then the attacker's.
+            let mut last = false;
+            while !last {
+                last = stopped.load(Ordering::Relaxed);
                 if fs::symlink_metadata(creds.join("jwt")).is_ok_and(|m| m.is_file())
                     && fs::rename(&creds, &moved).is_ok()
                 {
-                    return symlink(&decoy, &creds).is_ok();
+                    return symlink(&decoy, &creds).is_ok().then_some(!last);
                 }
             }
-            false
+            None
         });
         let private = PrivateDir(launch.runtime_dir.join(PRIVATE));
-        let staged = prepare(launch, &private.0, ids).map(|p| p.len());
+        // 32 MiB: writing the copy holds open the window between its creation and the hand-over.
+        let mut secrets = read_credentials(launch).unwrap();
+        for secret in secrets.iter_mut().filter(|s| s.name == "jwt") {
+            secret.bytes.resize(32 << 20, b'j');
+        }
+        let staged = stage_secrets(launch, &private, ids, secrets).map(|p| p.len());
         stop.store(true, Ordering::Relaxed);
         let swapped = racer.join().unwrap();
         assert_eq!(staged, Ok(8));
@@ -950,7 +1121,7 @@ mod tests {
                 "attempt {attempt}: the victim changed"
             );
             assert_eq!(fs::read_to_string(&victim).unwrap(), "victim");
-            if swapped {
+            if swapped == Some(true) {
                 return;
             }
         }
@@ -1017,7 +1188,7 @@ mod tests {
         let ids = throwaway_ids();
         let (_dir, launch, _) = staging();
         let private = PrivateDir(launch.runtime_dir.join(PRIVATE));
-        let prepared = prepare(&launch, &private.0, Some(ids.clone())).unwrap();
+        let prepared = stage(&launch, &private, Some(ids.clone())).unwrap();
         assert_eq!(stat(&launch.runtime_dir), owned(0o755, 0, 0));
         assert_eq!(stat(&private.0), owned(0o711, 0, 0));
         for (p, id) in prepared.iter().zip(&ids) {
@@ -1058,7 +1229,11 @@ mod tests {
             let (_dir, launch, victim) = staging();
             let before = stat(&victim);
             assert_eq!(before, owned(0o644, 0, 0));
-            stage_under_attack(&launch, Some(ids.clone()), &victim, Some(engine));
+            let swapped = stage_under_attack(&launch, Some(ids.clone()), &victim, Some(engine));
+            assert!(
+                swapped.is_some(),
+                "attempt {attempt}: the swap did not occur, so this tested nothing"
+            );
             assert_eq!(
                 stat(&victim),
                 before,
@@ -1077,13 +1252,129 @@ mod tests {
         fs::create_dir(&elsewhere).unwrap();
         fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o755)).unwrap();
         fs::create_dir(&launch.runtime_dir).unwrap();
+        fs::set_permissions(&launch.runtime_dir, fs::Permissions::from_mode(0o755)).unwrap();
         symlink(&elsewhere, launch.runtime_dir.join("cl-chain")).unwrap();
         let before = stat(&elsewhere);
         let private = PrivateDir(launch.runtime_dir.join(PRIVATE));
-        let err = prepare(&launch, &private.0, None)
-            .map(|p| p.len())
-            .unwrap_err();
+        let err = stage(&launch, &private, None).map(|p| p.len()).unwrap_err();
         assert!(err.contains("cl-chain"), "{err}");
         assert_eq!(stat(&elsewhere), before);
+    }
+
+    #[test]
+    fn staging_makes_the_notify_sockets_for_their_owner_only() {
+        let (_dir, launch, _) = staging();
+        let private = PrivateDir(launch.runtime_dir.join(PRIVATE));
+        for p in stage(&launch, &private, None).unwrap() {
+            let mode = fs::symlink_metadata(&p.notify_path).unwrap().mode();
+            assert_eq!(mode & 0o7777, 0o600, "{:?}", p.svc);
+        }
+    }
+
+    #[test]
+    fn a_credential_source_that_others_can_use_is_refused() {
+        let (dir, launch, _) = staging();
+        let jwt = launch.credentials_dir.join("jwt");
+        let refused = || read_credentials(&launch).map(|s| s.len()).unwrap_err();
+        for mode in [0o604, 0o644, 0o620, 0o601] {
+            fs::set_permissions(&jwt, fs::Permissions::from_mode(mode)).unwrap();
+            let err = refused();
+            assert!(err.contains(&format!("jwt: mode {mode:04o}")), "{err}");
+        }
+        for mode in [0o400, 0o440, 0o640] {
+            fs::set_permissions(&jwt, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(read_credentials(&launch).is_ok(), "{mode:04o}");
+        }
+        fs::rename(&jwt, dir.path().join("elsewhere")).unwrap();
+        symlink(dir.path().join("elsewhere"), &jwt).unwrap();
+        assert!(refused().contains("jwt: a symlink"), "{}", refused());
+        fs::remove_file(&jwt).unwrap();
+        fs::create_dir(&jwt).unwrap();
+        fs::set_permissions(&jwt, fs::Permissions::from_mode(0o700)).unwrap();
+        let err = refused();
+        assert!(err.contains("jwt: not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn a_credential_source_has_a_size_limit_and_a_closed_directory() {
+        let (dir, mut launch, _) = staging();
+        let creds = launch.credentials_dir.clone();
+        let jwt = fs::OpenOptions::new()
+            .write(true)
+            .open(creds.join("jwt"))
+            .unwrap();
+        jwt.set_len(MAX_CREDENTIAL_BYTES).unwrap();
+        assert!(read_credentials(&launch).is_ok());
+        jwt.set_len(MAX_CREDENTIAL_BYTES + 1).unwrap();
+        let err = read_credentials(&launch).map(|s| s.len()).unwrap_err();
+        assert!(err.contains("jwt: over 1048576 bytes"), "{err}");
+        jwt.set_len(8).unwrap();
+
+        fs::set_permissions(&creds, fs::Permissions::from_mode(0o775)).unwrap();
+        let err = read_credentials(&launch).map(|s| s.len()).unwrap_err();
+        assert!(err.contains("the credentials directory"), "{err}");
+        fs::set_permissions(&creds, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(read_credentials(&launch).is_ok());
+        launch.credentials_dir = dir.path().join("link");
+        symlink(&creds, &launch.credentials_dir).unwrap();
+        let err = read_credentials(&launch).map(|s| s.len()).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+    }
+
+    #[test]
+    fn root_refuses_a_credential_source_of_another_user() {
+        if !as_root("root_refuses_a_credential_source_of_another_user") {
+            return;
+        }
+        let (_dir, launch, _) = staging();
+        assert!(read_credentials(&launch).is_ok());
+        let own = |path: &Path, uid| std::os::unix::fs::chown(path, Some(uid), None).unwrap();
+        let jwt = launch.credentials_dir.join("jwt");
+        own(&jwt, 61_001);
+        let err = read_credentials(&launch).map(|s| s.len()).unwrap_err();
+        assert!(err.contains("jwt: owned by uid 61001"), "{err}");
+        own(&jwt, 0);
+        own(&launch.credentials_dir, 61_001);
+        let err = read_credentials(&launch).map(|s| s.len()).unwrap_err();
+        assert!(err.contains("the credentials directory"), "{err}");
+    }
+
+    #[test]
+    fn a_runtime_directory_is_made_open_and_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a/b/run");
+        let held = open_runtime_dir(&path).unwrap();
+        for made in ["a", "a/b", "a/b/run"] {
+            let mode = fs::metadata(dir.path().join(made)).unwrap().mode();
+            assert_eq!(mode & 0o7777, 0o755, "{made}");
+        }
+        let err = open_runtime_dir(&path).unwrap_err();
+        assert!(err.contains("another cl-node launch"), "{err}");
+        drop(held);
+        open_runtime_dir(&path).unwrap();
+
+        // Root too would make nothing behind a symlink.
+        symlink(dir.path().join("a"), dir.path().join("link")).unwrap();
+        let err = open_runtime_dir(&dir.path().join("link/new")).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!dir.path().join("a/new").exists());
+    }
+
+    #[test]
+    fn root_refuses_a_runtime_directory_that_a_service_can_change() {
+        if !as_root("root_refuses_a_runtime_directory_that_a_service_can_change") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("run");
+        drop(open_runtime_dir(&path).unwrap());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(open_runtime_dir(&path).is_err(), "group-writable");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::chown(&path, Some(61_000), Some(61_000)).unwrap();
+        assert!(open_runtime_dir(&path).is_err(), "a service's own");
+        assert!(open_runtime_dir(&path.join("new")).is_err(), "in it");
+        assert!(!path.join("new").exists(), "made in a service's directory");
     }
 }

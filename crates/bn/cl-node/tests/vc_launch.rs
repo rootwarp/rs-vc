@@ -7,6 +7,7 @@ mod support;
 
 use std::fs;
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt as _;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -56,6 +57,8 @@ impl Node {
         let (bin, creds) = (root.join("bin"), root.join("creds"));
         fs::create_dir(&bin).unwrap();
         fs::create_dir(&creds).unwrap();
+        // Whatever the umask is: a directory that the group can write is refused.
+        fs::set_permissions(&creds, fs::Permissions::from_mode(0o700)).unwrap();
         let config = support::ConfigDir::new();
         let fake = env!("CARGO_BIN_EXE_cl-node-fake-service");
         let names = SERVICES.iter().map(|s| format!("cl-{s}"));
@@ -69,6 +72,7 @@ impl Node {
         fs::write(bin.join("fake.conf"), conf).unwrap();
         for name in CREDENTIALS {
             fs::write(creds.join(name), format!("secret of {name}")).unwrap();
+            fs::set_permissions(creds.join(name), fs::Permissions::from_mode(0o600)).unwrap();
         }
         let ports = free_ports();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cl-node"));

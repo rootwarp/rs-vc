@@ -58,6 +58,8 @@ impl Harness {
         let creds = root.join("creds");
         fs::create_dir(&bin).unwrap();
         fs::create_dir(&creds).unwrap();
+        // Whatever the umask is: a directory that the group can write is refused.
+        fs::set_permissions(&creds, fs::Permissions::from_mode(0o700)).unwrap();
         let fake = env!("CARGO_BIN_EXE_cl-node-fake-service");
         for svc in SERVICES {
             std::os::unix::fs::symlink(fake, bin.join(format!("cl-{svc}"))).unwrap();
@@ -559,6 +561,117 @@ fn a_config_file_that_its_service_refuses_refuses_the_start() {
             assert!(stderr.contains(&path), "{name}: {case}: {stderr}");
         }
     }
+}
+
+/// cl-node is ready only once `GetHealth` of cl-api reports cl-chain and its events as connected.
+#[test]
+fn get_health_is_the_last_gate() {
+    if !non_root("get_health_is_the_last_gate") {
+        return;
+    }
+    let h = Harness::new(&[("api", "health-late")]);
+    let mut child = h.spawn(10, 5);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !h.stderr().contains(" are ready\n") {
+        assert!(Instant::now() < deadline, "{}", h.stderr());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(h.stderr().contains("cl-api is connected to cl-chain\n"));
+    signal(&child, rustix::process::Signal::TERM);
+    assert!(wait(&mut child).success(), "{}", h.stderr());
+}
+
+/// A `GetHealth` that cannot pass, or that never reports a connection, stops the eight in reverse order.
+#[test]
+fn a_failed_get_health_stops_in_reverse_order() {
+    if !non_root("a_failed_get_health_stops_in_reverse_order") {
+        return;
+    }
+    for (mode, ready_timeout, why) in [
+        // Fast: no wait for the ready timeout, which is far above the time that the test has.
+        ("no-health", 600, "GetHealth of cl-api failed: "),
+        (
+            "health-refused",
+            600,
+            "GetHealth of cl-api failed: PermissionDenied",
+        ),
+        (
+            "health-never",
+            2,
+            "cl-api reported no connection to cl-chain and its events within 2s",
+        ),
+    ] {
+        let h = Harness::new(&[("api", mode)]);
+        let mut child = h.spawn(ready_timeout, 5);
+        assert_eq!(wait(&mut child).code(), Some(1), "{mode}");
+        assert!(h.stderr().contains(why), "{mode}: {}", h.stderr());
+        assert!(!h.stderr().contains(" are ready"), "{mode}");
+        let mut want = started(&SERVICES);
+        want.extend(terms(&reversed(&SERVICES)));
+        assert_eq!(h.events(), want, "{mode}");
+    }
+}
+
+/// Each SIGCHLD wakes cl-node, and must not start the `GetHealth` that runs again: there is one about
+/// each 100 ms here, and an answer takes 2 s.
+#[test]
+fn get_health_outlives_each_sigchld() {
+    if !non_root("get_health_outlives_each_sigchld") {
+        return;
+    }
+    let h = Harness::new(&[("chain", "orphans"), ("api", "health-slow")]);
+    let mut child = h.spawn(15, 5);
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while !h.stderr().contains(" are ready\n") {
+        assert!(child.try_wait().unwrap().is_none(), "{}", h.stderr());
+        assert!(Instant::now() < deadline, "{}", h.stderr());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    signal(&child, rustix::process::Signal::TERM);
+    assert!(wait(&mut child).success(), "{}", h.stderr());
+}
+
+/// An ended process whose parent is gone stays a zombie unless cl-node, which it comes to, reaps it.
+#[test]
+fn orphans_are_reaped() {
+    if !non_root("orphans_are_reaped") {
+        return;
+    }
+    let h = Harness::new(&[("chain", "orphan")]);
+    let mut child = h.spawn(10, 5);
+    h.wait_for_line("ready api");
+    let pid = h.pids("orphan")[0];
+    let orphan = PathBuf::from(format!("/proc/{pid}"));
+    let status = fs::read_to_string(orphan.join("status")).unwrap();
+    let parent = status.lines().find_map(|l| l.strip_prefix("PPid:"));
+    assert_eq!(parent.unwrap().trim(), child.id().to_string());
+    let pid = rustix::process::Pid::from_raw(pid).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while orphan.exists() {
+        assert!(Instant::now() < deadline, "{orphan:?} was not reaped");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    signal(&child, rustix::process::Signal::TERM);
+    assert!(wait(&mut child).success(), "{}", h.stderr());
+}
+
+/// A second launch on one runtime directory is refused and leaves the first one's files.
+#[test]
+fn a_second_launch_on_the_runtime_dir_is_refused() {
+    if !non_root("a_second_launch_on_the_runtime_dir_is_refused") {
+        return;
+    }
+    let h = Harness::new(&[]);
+    let mut first = h.spawn(10, 5);
+    h.wait_for_line("ready api");
+    let mut second = h.spawn(10, 5);
+    assert_eq!(wait(&mut second).code(), Some(1));
+    let stderr = h.stderr();
+    assert!(stderr.contains("another cl-node launch"), "{stderr}");
+    assert!(h.runtime.join(".cl-node/engine/credentials/jwt").exists());
+    signal(&first, rustix::process::Signal::TERM);
+    assert!(wait(&mut first).success(), "{}", h.stderr());
 }
 
 #[test]

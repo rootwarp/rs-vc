@@ -13,7 +13,13 @@
 //! 3); `die-after-ready` (exit 4 once the log has `ready api`); `ignore-sigterm` (logs SIGTERM,
 //! keeps running); `grandchild` (ready, then a child that sleeps in its process group);
 //! `grandchild-die` (that child, then exit 3 before READY=1); `grandchild-ready` (a child of its
-//! own sends READY=1, the service itself never does).
+//! own sends READY=1, the service itself never does); `orphan` (ready, after a child that left a
+//! process of its own and ended); `orphans` (ready, and then such a child again and again, whose
+//! processes end after 200 ms).
+//!
+//! Run as `cl-api`, it also answers `GetHealth` on its socket, with cl-chain connected. Its modes are
+//! `health-late` (not connected for 300 ms), `health-never`, `health-slow` (takes 2 s for an
+//! answer), `health-refused` (PERMISSION_DENIED) and `no-health` (no socket).
 //!
 //! Run as `rvc` or `rvc-signer`, it stands in for that program: it also listens on its
 //! `--metrics-port`, `--metrics-address` and `--listen-address`, and is ready by answering HTTP 200
@@ -94,17 +100,87 @@ fn mode_of(path: &Path) -> String {
     )
 }
 
-/// A grandchild in this process's group that outlives it unless cl-node kills the group: never
-/// waited for, on purpose (`no_orphans_left`).
+/// cl-api's `GetHealth`.
+#[cfg(target_os = "linux")]
+struct GetHealth {
+    mode: String,
+    started: std::time::Instant,
+}
+
+#[cfg(target_os = "linux")]
+#[tonic::async_trait]
+impl ethswarm_proto::api::api_service_server::ApiService for GetHealth {
+    async fn get_health(
+        &self,
+        _: tonic::Request<ethswarm_proto::api::GetHealthRequest>,
+    ) -> Result<tonic::Response<ethswarm_proto::api::GetHealthResponse>, tonic::Status> {
+        if self.mode == "health-slow" {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let connected = match self.mode.as_str() {
+            "health-refused" => return Err(tonic::Status::permission_denied("not a caller")),
+            "health-never" => false,
+            "health-late" => self.started.elapsed() > Duration::from_millis(300),
+            _ => true,
+        };
+        Ok(tonic::Response::new(
+            ethswarm_proto::api::GetHealthResponse {
+                chain_connected: true,
+                events_connected: connected,
+                ..Default::default()
+            },
+        ))
+    }
+}
+
+/// Serves `health` on `cl-api.sock` in `dir`; returns once it listens.
+#[cfg(target_os = "linux")]
+fn serve_get_health(dir: &Path, health: GetHealth) {
+    use ethswarm_proto::api::api_service_server::ApiServiceServer;
+    let socket = dir.join("cl-api.sock");
+    let (bound, listens) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::UnixListener::bind(socket).unwrap();
+            bound.send(()).unwrap();
+            let routes = tonic::service::Routes::new(ApiServiceServer::new(health));
+            ipc::stub::serve_uds(listener, routes, std::future::pending())
+                .await
+                .unwrap();
+        });
+    });
+    listens.recv().unwrap();
+}
+
+/// Starts this binary as `role` in this process's group, and never waits for it, on purpose. As
+/// `sleeper` it outlives this process unless cl-node kills the group (`no_orphans_left`).
 #[cfg(target_os = "linux")]
 #[allow(clippy::zombie_processes)]
-fn sleeper() -> u32 {
+fn start(role: &str) -> u32 {
     let exe = std::env::current_exe().unwrap();
     let child = std::process::Command::new(exe)
-        .arg("sleeper")
+        .arg(role)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
     child.id()
+}
+
+/// [`start`] by a child that has ended when this returns: the process, whose pid it returns, is then an
+/// orphan.
+#[cfg(target_os = "linux")]
+fn leave(role: &str) -> String {
+    let exe = std::env::current_exe().unwrap();
+    let parent = std::process::Command::new(exe)
+        .args(["parent", role])
+        .output()
+        .unwrap();
+    String::from_utf8(parent.stdout).unwrap().trim().to_owned()
 }
 
 #[cfg(target_os = "linux")]
@@ -121,6 +197,14 @@ fn main() {
                 libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
             }
             std::thread::sleep(Duration::from_secs(600));
+            exit(0);
+        }
+        Some("brief") => {
+            std::thread::sleep(Duration::from_millis(200));
+            exit(0);
+        }
+        Some("parent") => {
+            println!("{}", start(&std::env::args().nth(2).unwrap()));
             exit(0);
         }
         Some("notify") => {
@@ -203,6 +287,13 @@ fn main() {
     if let Some(dir) = std::env::var_os("RUNTIME_DIRECTORY") {
         let dir = PathBuf::from(dir);
         log(format!("runtime {svc} {} {}", dir.display(), mode_of(&dir)));
+        if svc == "api" && mode != "no-health" {
+            let health = GetHealth {
+                mode: mode.clone(),
+                started: std::time::Instant::now(),
+            };
+            serve_get_health(&dir, health);
+        }
     }
     static READY: AtomicBool = AtomicBool::new(false);
     static ANSWERED: AtomicBool = AtomicBool::new(false);
@@ -236,10 +327,13 @@ fn main() {
             .send_to(b"READY=1", socket)
             .expect("send READY=1");
     };
+    if mode == "orphan" {
+        log(format!("orphan {svc} {}", leave("sleeper")));
+    }
     match mode.as_str() {
         "die-before-ready" => exit(3),
         "grandchild-die" => {
-            log(format!("grandchild {svc} {}", sleeper()));
+            log(format!("grandchild {svc} {}", start("sleeper")));
             exit(3);
         }
         "never-ready" => {}
@@ -260,8 +354,14 @@ fn main() {
         }
         _ => ready(),
     }
+    if mode == "orphans" {
+        std::thread::spawn(|| loop {
+            leave("brief");
+            std::thread::sleep(Duration::from_millis(100));
+        });
+    }
     if mode == "grandchild" {
-        log(format!("grandchild {svc} {}", sleeper()));
+        log(format!("grandchild {svc} {}", start("sleeper")));
     }
     let _listening = grpc;
     let timeout = libc::timespec {

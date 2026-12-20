@@ -1290,12 +1290,15 @@ name = "cl-node"
 version = "0.9.0"
 dependencies = [
  "cl-node",
+ "ethswarm-proto",
+ "ipc",
  "libc",
  "network-config",
  "rustix",
  "svc-runtime",
  "tempfile",
  "tokio",
+ "tonic",
 ]
 
 [[package]]

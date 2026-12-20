@@ -150,8 +150,8 @@ one `Wants=` per service, in start order, and `WantedBy=multi-user.target`.
 - **A long restart.** cl-chain replays its imports before READY=1, and asks systemd for more time
   while that goes forward (`EXTEND_TIMEOUT_USEC`). `launch` does not read that: raise
   `--ready-timeout`.
-- **READY=1 only.** Readiness is `sd_notify` READY=1 from the main process. The Hello check
-  (cl-node may only call cl-api's `GetHealth`, V-9) is #281.
+- **READY=1 only.** For systemd, readiness is `sd_notify` READY=1 from the main process. `launch` also
+  calls cl-api's `GetHealth`, the only service call that cl-node may make (V-9), see below.
 - **After= only, PartOf= the target.** Each service is `After=` the services that it calls and that
   come before it in the start order of `launch`: cl-chain after cl-verify and cl-engine, cl-store
   after cl-chain, cl-p2p after cl-chain, cl-store and cl-discv5, cl-sync after cl-chain, cl-store and
@@ -182,6 +182,22 @@ For a container without systemd. Each child gets what its unit asks of systemd:
   its own) and must send `READY=1` within `--ready-timeout` before the next starts. Only a
   datagram whose `SCM_CREDENTIALS` name the child's own pid counts (the units'
   `NotifyAccess=main`).
+- **The check of the node.** After READY=1 of cl-api, cl-node calls `GetHealth` on
+  `<runtime-dir>/cl-api/cl-api.sock`, and continues only when cl-api reports `chain_connected` and
+  `events_connected`. Both are true on a node that has no anchor yet. An error that cannot
+  pass (cl-api refuses the call or does not have it, or its socket is gone or is another user's) stops the
+  launch at once. Any other error, and a call without an answer within 5 s, is tried again. No such answer
+  within `--ready-timeout` stops the launch too. `db_readable` does not count, because a node without an anchor has no
+  head to read. So `cl-api.toml` must let cl-node call it: cl-node runs as UID 0, or as the user of the
+  container.
+
+  ```toml
+  [callers]
+  supervisor = 0
+
+  [methods]
+  "/ethswarm.api.v1.ApiService/GetHealth" = ["supervisor"]
+  ```
 - **Config.** Each child gets the arguments of its unit. For cl-verify, `--runtime-dir` gives the
   socket, and `--peer-uid` is the UID that cl-chain runs as here. Before anything starts, `launch` reads
   each config file (the seven `cl-<svc>.toml`, and the three files of cl-verify) with the loader of its
@@ -196,21 +212,32 @@ For a container without systemd. Each child gets what its unit asks of systemd:
   `RUNTIME_DIRECTORY` (`<runtime-dir>/cl-<svc>`, 0750) and, for cl-engine, cl-p2p and cl-discv5
   only, `CREDENTIALS_DIRECTORY`: a 0700 directory with copies (0400, owned by the child) of its
   own credentials from `--credentials-dir`. A missing credential refuses the launch before
-  anything starts. Working directory `/`, umask 0077, and signals as systemd leaves a service:
+  anything starts. So does one that is a symlink or no regular file, that others can access, that its
+  group can write (use 0600, or 0440 with a group), that is over 1 MiB, or, as root, that is not root's. And
+  so does a `--credentials-dir` that a user other than root and the user of cl-node can change, or that has a
+  symlink on its path. Working directory `/`, umask 0077, and signals as systemd leaves a service:
   none blocked, SIGPIPE ignored, every other disposition the default (cl-node also unblocks its
   own mask, so a SIGTERM always reaches it, whatever started it).
 - **Users.** As root, each child drops to its unit's user, group and supplementary groups
   (looked up by name through NSS) before exec. A missing name, or one that resolves to root,
   refuses the launch before anything is created; a failed drop fails the spawn. No child ever
-  runs as root. As any other user, the children run as that user (development and tests).
+  runs as root. As any other user, the children run as that user (the container image, development and
+  tests), and the start logs a warning: each service can then read the secrets and the state of the
+  others, and their UID checks separate nothing.
 - **Stopping.** Each child leads its own process group. When one exits (before or after
   READY=1) or misses its deadline, or cl-node gets SIGTERM or SIGINT, the running children are
   stopped in reverse start order: SIGTERM to the group, SIGKILL after `--stop-grace`. What an
-  exited child left in its group is SIGKILLed before the child is reaped, and every child has
-  SIGKILL as its parent-death signal, so nothing outlives cl-node. Exit 0 after a signal, 1
-  otherwise.
+  exited child left in its group is SIGKILLed before the child is reaped. Every child has
+  SIGKILL as its parent-death signal, so no child outlives cl-node. A process that a child started
+  does outlive a cl-node that is SIGKILLed: only a PID namespace (a container with cl-node as PID 1) or
+  a cgroup ends it. Exit 0 after a signal, 1 otherwise.
+- **Orphans.** cl-node is a child subreaper, so a process whose parent ended comes to it, and it reaps
+  that process once it ends.
 - **No state.** The sockets and credential copies live in `<runtime-dir>/.cl-node` and go with
-  cl-node (one launcher per runtime directory; a directory a killed launcher left is replaced).
+  cl-node. cl-node locks the runtime directory, so a second launch there is refused, and a directory
+  that a killed launcher left is replaced. A missing runtime directory is made with 0755, and so is each
+  missing one above it. The launch is refused if a user other than root and the user of cl-node can change
+  the runtime directory or one above it, or if a symlink is on its path. The services refuse the same.
   The services' runtime directories stay, as their owners left them (a symlink there refuses the
   launch). Each child's directory there stays root's until it holds its socket and copies, and
   is handed over last, through descriptors: nothing of the service's can make root chmod or
@@ -229,7 +256,9 @@ command adds the other arguments. `--network` is required, so the image has no d
   of `cl-chain.toml`, in `[store]` of `cl-store.toml` and in `[sync]` of `cl-sync.toml`.
 - **Mounts.** `/etc/ethswarm/cl-<svc>.toml`, owned by root and readable by uid 10002 (a service
   refuses a file it can change); the three files of cl-verify below `/etc/ethswarm` ("Config files and
-  arguments"); `/etc/ethswarm/credentials/{jwt,nodekey}`, readable by uid 10002.
+  arguments"); `/etc/ethswarm/credentials/{jwt,nodekey}`, readable by uid 10002 and not by others: 0400
+  with that owner, or 0440 with the group 10002. Give the files themselves: a mount that has symlinks
+  is refused.
 - **State.** One volume for each `StateDirectory=` of the units (`/var/lib/ethswarm-chain` and so
   on), 0700, also for cl-chain: there each service is in one group, so cl-chain refuses 0710.
   `/run/ethswarm` is the runtime directory and needs no volume.
@@ -238,6 +267,14 @@ command adds the other arguments. `--network` is required, so the image has no d
   status. Override `HEALTHCHECK` if `http_listen` has another port.
 - **Stopping.** `docker stop` sends SIGKILL after 10 s by default. cl-node gives each service
   `--stop-grace` (30 s), so use a longer `docker stop --time`.
+
+### Tests
+
+`tests/launch.rs` uses a stand-in for each service. `tests/all_eight.rs` (`starts_all_eight`) starts the
+eight real services as root, each as the user of its unit, checks `GetHealth`, and stops them with
+SIGTERM. It needs no network and no anchor, and it answers cl-engine as an execution client. It writes
+`/etc/ethswarm` and `/var/lib/ethswarm-*`, so it runs only with `ETHSWARM_BN_BIN_DIR` set, in CI's
+root-tests job.
 
 ## The validator client: `--with-rvc`, `--with-rvc-signer`
 
@@ -272,7 +309,5 @@ the command lines, the exit status and the port table against the real programs.
 
 ## Deferred
 
-- #281 (blocked on the service mains): `starts_all_eight` against the real binaries, with the
-  Hello/`GetHealth` readiness check and a clean SIGTERM stop.
 - #84: the Kurtosis run logs (reaching head through `cl-node launch`).
 - The peak of cl-sync in a real checkpoint fetch under its unit (above).

@@ -38,9 +38,16 @@ libc = { workspace = true }
 # start is the one of the services. Libraries, not service crates.
 network-config = { workspace = true }
 svc-runtime = { workspace = true }
+# launch: `GetHealth` of cl-api, the one service call of cl-node, over the socket with the check of
+# the server's UID. They are the contract and its transport, not a service crate.
+ethswarm-proto = { workspace = true }
+ipc = { workspace = true }
+tonic = { workspace = true }
 
 [dev-dependencies]
 # test-fake-service: tests/launch.rs runs cl-node-fake-service.
 cl-node = { path = ".", features = ["test-fake-service"] }
 svc-runtime = { workspace = true, features = ["testkit"] }
 tempfile = { workspace = true }
+# The paused clock of the `GetHealth` tests. `test-util` is not part of the workspace `full`.
+tokio = { workspace = true, features = ["test-util"] }

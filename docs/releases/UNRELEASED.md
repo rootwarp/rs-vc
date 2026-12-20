@@ -1025,6 +1025,12 @@ The release builds, scans and publishes a fourth image, `ethswarm-bn`, for `linu
 
 `cl-node units` and `cl-node launch` give cl-verify its arguments, and cl-verify reads `trusted_setup_4096.json`, `network/config.yaml` and `network/genesis.ssz` below `/etc/ethswarm` (#1629). `cl-node launch` starts nothing if one of these files or a `cl-<svc>.toml` is missing, or if its service would refuse it (a symlink, or a file that another user than root can change). `cl-node units` needs the user `ethswarm-chain` on the host, or `--chain-uid`.
 
+`cl-node launch` calls `GetHealth` of cl-api after the eight services are ready, and stops them if cl-api does not report cl-chain and its events as connected (#1629). `cl-api.toml` must give the method to the user of cl-node: `supervisor = 0` in `[callers]`, or the UID of the container. `cl-node launch` also refuses these, which it accepted before (#1630):
+
+- a credential file that is a symlink, that others can access, that its group can write, that is over 1 MiB, or, as root, that is not root's;
+- a runtime directory or a credentials directory that a user other than root and the user of `cl-node` can change, or with a symlink on its path;
+- a runtime directory that another `cl-node launch` uses.
+
 The base image, the packages, the user and the entrypoint of `rvc`, `rvc-signer` and `rvc-keygen` do not change.
 
 ## Metrics: validator client `/metrics` serves OpenMetrics 1.0.0
