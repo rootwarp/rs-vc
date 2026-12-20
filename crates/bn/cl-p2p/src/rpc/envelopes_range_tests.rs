@@ -1,7 +1,7 @@
 use super::*;
 use crate::rpc::blocks::{Blocks, Lookup, RootItems};
 use crate::rpc::codec::{Answer, Deadlines, InboundCodec, RpcCodec, RpcRequest};
-use crate::rpc::inbound::SharedStatus;
+use crate::rpc::inbound::{SharedStatus, StatusLookup, StatusSource};
 use crate::rpc::responder::{testing, Queued};
 use consensus_types::caps::NetworkCaps;
 use consensus_types::Minimal;
@@ -236,6 +236,53 @@ async fn envelopes_byrange_window() {
     let floored = responder(&source, 38, 0);
     assert_eq!(serve(&floored, 37, 4).await, UNAVAILABLE);
     assert_eq!(serve(&floored, 38, 1).await, (vec![38], None));
+}
+
+/// A Status source whose last stored Status is older than a later read.
+struct StoredThenRead {
+    stored: StatusV2,
+    read: StatusV2,
+}
+
+impl StatusSource for StoredThenRead {
+    fn status(&self) -> Option<StatusV2> {
+        Some(self.stored.clone())
+    }
+
+    fn fresh(&self) -> Option<StatusLookup> {
+        let read = self.read.clone();
+        Some(Box::pin(async move { Some(read) }))
+    }
+}
+
+/// #1956: the stored Status can keep `earliest_available_slot = head_slot + 1` after the
+/// column follower has the head. An envelope range that starts at a slot that the node has
+/// must use a Status that is not older than that head.
+#[tokio::test(start_paused = true)]
+async fn envelopes_byrange_uses_a_status_that_is_not_older_than_the_head() {
+    let source = Arc::new(Source::new());
+    let stored = StatusV2 {
+        head_slot: 48,
+        earliest_available_slot: 49,
+        ..wire::status()
+    };
+    let read = StatusV2 {
+        head_slot: 48,
+        earliest_available_slot: 0,
+        ..wire::status()
+    };
+    let responder: Arc<dyn Responder<E>> = Arc::new(EnvelopeRangeResponder::new(
+        Arc::clone(&source) as Arc<dyn BlockSource>,
+        Arc::new(StoredThenRead { stored, read }),
+        Arc::new(|| Some(0)),
+        &RpcLimits::default(),
+        None,
+    ));
+    assert_eq!(
+        serve(&responder, 38, 2).await,
+        (vec![38, 39], None),
+        "the node has these slots"
+    );
 }
 
 /// The envelopes of the FULL blocks come from cl-store below the finalized slot and from

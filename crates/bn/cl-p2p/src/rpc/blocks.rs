@@ -12,11 +12,13 @@
 //! is `1: InvalidRequest`, never clamped, and `count` 0 is never served. Then, on the answer's
 //! own task:
 //!
-//! 1. **The floor**: a `start_slot` below our Status's `earliest_available_slot` (the cached
-//!    Status peers pick us by) is `3: ResourceUnavailable` before any IPC call (L1538–1541);
+//! 1. **The floor**: a `start_slot` below our Status's `earliest_available_slot` (a Status
+//!    that is not older than the last head) is
+//!    `3: ResourceUnavailable` before any IPC call (L1538–1541);
 //!    with no Status of ours it is `2: ServerError`. When the floor is above the start of the
 //!    block serve window (`network_config::window`, L1527–1530: the node is not compliant
 //!    until it backfilled), that is logged once and shown in `rpc_block_window_gap_slots`.
+//!    A floor past the head is the short time after a new head, not that gap.
 //!    A start below the window's start and at or below the highest `F0` read so far (finality
 //!    only advances, so that is still finalized) is `3` too, at once (counted as
 //!    `{store, window}`): expired finalized history.
@@ -58,14 +60,14 @@ use super::blocks_root::ByRootResponder;
 use super::columns::fixed_message;
 use super::envelopes_range::EnvelopePart;
 use super::envelopes_root::EnvelopeRootPart;
-use super::inbound::StatusSource;
+use super::inbound::{status_now, StatusSource};
 use super::metrics::RpcMetrics;
 use super::responder::{ChunkSink, Responder, Serving};
 use consensus_types::{forked, EthSpec};
 use futures::{Stream, StreamExt as _};
 use libp2p::PeerId;
 use network_config::ForkName;
-use p2p_wire::rpc::messages::BlocksByRangeV2Request;
+use p2p_wire::rpc::messages::{BlocksByRangeV2Request, StatusV2};
 use p2p_wire::rpc::protocols::{Request, Response, ResultCode};
 use std::future::Future;
 use std::pin::Pin;
@@ -319,11 +321,19 @@ impl ByRangeResponder {
         failed
     }
 
-    /// Compares the floor `eas` with the serve window's start, if known.
-    fn check_window(&self, eas: u64, start: Option<u64>) {
+    /// Compares the floor of `status` with the serve window's start, if known.
+    ///
+    /// A Status whose `earliest_available_slot` is past `head_slot` claims no slot up to the
+    /// head. That is the short time after a new head, or a head the column store cannot serve.
+    /// It is not a backfill gap, so it does not start the warning.
+    fn check_window(&self, status: &StatusV2, start: Option<u64>) {
+        let eas = status.earliest_available_slot;
         let Some(start) = start else {
             return;
         };
+        if eas > status.head_slot {
+            return;
+        }
         if let Some(metrics) = &self.metrics {
             metrics.set_block_window_gap(eas.saturating_sub(start));
         }
@@ -358,11 +368,10 @@ impl ByRangeResponder {
         range: BlocksByRangeV2Request,
         out: &mut Out<E>,
     ) -> Result<(), Failed> {
-        let eas = self
-            .status
-            .status()
-            .ok_or_else(|| Failed::server_error("status", "no Status of ours"))?
-            .earliest_available_slot;
+        let status = status_now(self.status.as_ref())
+            .await
+            .ok_or_else(|| Failed::server_error("status", "no Status of ours"))?;
+        let eas = status.earliest_available_slot;
         if range.start_slot < eas {
             return Err(Failed {
                 code: ResultCode::ResourceUnavailable,
@@ -374,7 +383,7 @@ impl ByRangeResponder {
             });
         }
         let window = self.window.as_ref().and_then(|window| window());
-        self.check_window(eas, window);
+        self.check_window(&status, window);
         // Below the window only finalized history is refused: at once when an `F0` read before
         // proves the start finalized, else once `F0` is read.
         let below = window.filter(|start| range.start_slot < *start);
