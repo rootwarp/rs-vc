@@ -217,6 +217,12 @@ pub enum ReadError {
     /// A known fork digest other than Gloas.
     #[error("envelope context is not gloas")]
     EnvelopeNotGloas,
+    /// An envelope slot outside the requested range, or not above the one before it.
+    #[error("envelope slot {slot} is not in the requested range")]
+    EnvelopeRange {
+        /// `payload.slot_number`.
+        slot: u64,
+    },
     /// A single-response protocol's stream ended without a chunk.
     #[error("the stream ended without a response chunk")]
     NoResponse,

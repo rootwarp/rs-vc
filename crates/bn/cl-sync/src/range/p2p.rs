@@ -143,6 +143,61 @@ where
         Ok(blocks.finish())
     }
 
+    /// The envelopes that `peer` gives for `[start_slot, start_slot + count)`, as they came.
+    ///
+    /// # Errors
+    ///
+    /// The error of the call or of a chunk, or an envelope that the link drops.
+    pub async fn envelopes_by_range(
+        &self,
+        peer: &PeerId,
+        start_slot: u64,
+        count: u64,
+    ) -> Result<Vec<Envelope>, ContractError> {
+        let peer = common::PeerId::from(peer);
+        let request = pb::RequestPayloadEnvelopesByRangeRequest {
+            target: Some(pb::PeerTarget {
+                peer: Some(peer.clone()),
+                ..Default::default()
+            }),
+            start_slot,
+            count,
+            hello: Some(self.link.local()),
+        };
+        let mut client = self.client.clone();
+        let answer = client.request_payload_envelopes_by_range(request).await;
+        let answer = answer.map_err(|s| ContractError::from_status(&s))?;
+        let inbound = Inbound::from_server(answer.into_inner());
+        let mut answer = self.link.open(inbound).await?;
+        let mut envelopes = Vec::new();
+        while let Some(accepted) = answer.body().await? {
+            if let Some((_, why)) = accepted.dropped.first() {
+                let error = why.to_contract_error();
+                return Err(error.unwrap_or_else(|| invalid(why.to_string())));
+            }
+            let chunk = accepted.body.item.unwrap_or_default();
+            if chunk.peer.as_ref() != Some(&peer) {
+                return Err(ContractError::violation(
+                    "a chunk of another peer than the one that was asked",
+                ));
+            }
+            match chunk.result {
+                Some(Item::Chunk(envelope)) => {
+                    if envelope.payload_type() != PayloadType::SignedExecutionPayloadEnvelope {
+                        return Err(invalid(format!(
+                            "{:?} for an envelope",
+                            envelope.payload_type()
+                        )));
+                    }
+                    envelopes.push(envelope);
+                }
+                Some(Item::Error(why)) => return Err(of_peer(why.into())),
+                None => return Err(ContractError::violation("a chunk with no result")),
+            }
+        }
+        Ok(envelopes)
+    }
+
     /// One fault of `peer`. [`RangeFault::delta`] is [`PENALTY_DELTA`] or [`DISCONNECT_DELTA`].
     /// cl-p2p applies it. The reason is a short rule id and is not echoed to the remote peer.
     ///

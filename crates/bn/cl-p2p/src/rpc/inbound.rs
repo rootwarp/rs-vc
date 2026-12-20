@@ -82,6 +82,7 @@
 //!   [`Control::with_envelope_root_responder`], the service's
 //!   [`super::envelopes_root::EnvelopeRootResponder`]. More than 128 roots is past the request's SSZ
 //!   bound, `1: InvalidRequest` at the codec. Our own request is [`Control::ask_envelopes`].
+//!   Our own range request is [`Control::ask_envelopes_range`].
 //!
 //!   With a [`Responder`] the answer is streamed ([`super::responder`]): the request is checked
 //!   first, as above, before the responder runs or anything is read or booked (a BlocksByRange
@@ -311,6 +312,9 @@ use super::columns::{
 use super::envelopes::{
     behaviour as envelope_behaviour, AnswerEnd, EnvelopeNotAsked, EnvelopePool, EnvelopesAsk,
     EnvelopesAsked, FetchedEnvelopes, OpenEnvelopes,
+};
+use super::envelopes_range_ask::{
+    EnvelopeRangeNotAsked, EnvelopesRangeAsk, EnvelopesRangeAsked, OpenEnvelopesRange,
 };
 use super::limits::{
     shared_limiter, Admit, AnswerPermit, BookedChunks, ChunkPacer, ColumnPlaces, OutboundSemaphore,
@@ -885,6 +889,9 @@ pub struct Protocols<E: EthSpec> {
     pub envelopes_by_root_served: Duplex<E>,
     /// Our own requests, with a codec of their own. Outbound only.
     pub envelopes_by_root: request_response::Behaviour<super::envelopes::EnvelopeCodec<E>>,
+    /// Our own range requests, with a codec of their own. Outbound only.
+    pub envelopes_by_range_asked:
+        request_response::Behaviour<super::envelopes_range_ask::EnvelopeRangeCodec<E>>,
 }
 
 impl<E: EthSpec> Protocols<E> {
@@ -897,6 +904,8 @@ impl<E: EthSpec> Protocols<E> {
         metrics: Option<RpcMetrics>,
     ) -> Self {
         let envelopes_by_root = envelope_behaviour(Arc::clone(&contexts), deadlines);
+        let envelopes_by_range_asked =
+            super::envelopes_range_ask::behaviour(Arc::clone(&contexts), deadlines);
         let codec = RpcCodec::new(contexts, deadlines);
         let codec = match metrics {
             Some(m) => codec.with_metrics(m),
@@ -915,6 +924,7 @@ impl<E: EthSpec> Protocols<E> {
             envelopes_by_range: Duplex::listening(None, Protocol::EnvelopesByRangeV1, &codec),
             envelopes_by_root_served: Duplex::listening(None, Protocol::EnvelopesByRootV1, &codec),
             envelopes_by_root,
+            envelopes_by_range_asked,
         }
     }
 
@@ -1179,6 +1189,10 @@ pub struct Control<E: EthSpec> {
     envelopes_in_flight: HashMap<OutboundRequestId, OpenEnvelopes>,
     /// At most [`MAX_ENVELOPE_REQUESTS`](super::envelopes::MAX_ENVELOPE_REQUESTS) answers.
     envelope_pool: EnvelopePool,
+    /// Our envelope-range requests in flight, by that behaviour's request ID.
+    envelopes_range_in_flight: HashMap<OutboundRequestId, OpenEnvelopesRange>,
+    /// At most two range answers, the same cap as by root.
+    envelope_range_pool: EnvelopePool,
     /// The bytes that they and their answers hold.
     block_pool: BlockPool,
     /// Our range requests in flight, by the BlocksByRange behaviour's request ID. Not the
@@ -1342,6 +1356,8 @@ impl<E: EthSpec> Control<E> {
             blocks_by_root_in_flight: HashMap::new(),
             envelopes_in_flight: HashMap::new(),
             envelope_pool: EnvelopePool::new(),
+            envelopes_range_in_flight: HashMap::new(),
+            envelope_range_pool: EnvelopePool::new(),
             range_pool: RangePool::new(),
             range_in_flight: HashMap::new(),
             cfg,
@@ -2304,6 +2320,67 @@ impl<E: EthSpec> Control<E> {
         outcome: Result<FetchedEnvelopes, OutboundError>,
     ) {
         if let Some((_, reply, _held)) = self.envelopes_in_flight.remove(&id) {
+            let _ = reply.send(outcome);
+        }
+    }
+
+    /// Asks `ask.peer` for the envelopes of `[start_slot, start_slot + count)`.
+    ///
+    /// Nothing is sent when the peer cannot serve the range, or when two answers are already
+    /// open. A missing envelope is legal. Inbound stays unregistered without a responder.
+    ///
+    /// # Errors
+    ///
+    /// [`EnvelopeRangeNotAsked`]: nothing was sent.
+    pub fn ask_envelopes_range(
+        &mut self,
+        ask: &EnvelopesRangeAsk,
+    ) -> Result<EnvelopesRangeAsked, EnvelopeRangeNotAsked> {
+        if ask.count == 0
+            || ask.count > MAX_REQUEST_PAYLOADS
+            || ask.start_slot.checked_add(ask.count).is_none()
+        {
+            return Err(EnvelopeRangeNotAsked::Overloaded);
+        }
+        let status = self
+            .peers
+            .get(&ask.peer)
+            .filter(|state| state.status_valid == Some(true) && !state.leaving())
+            .and_then(|state| state.status.as_ref());
+        match status {
+            Some(status) if ask.start_slot >= status.earliest_available_slot => {}
+            _ => return Err(EnvelopeRangeNotAsked::NoPeer),
+        }
+        let place = self
+            .envelope_range_pool
+            .reserve()
+            .ok_or(EnvelopeRangeNotAsked::Overloaded)?;
+        let request = EnvelopesByRangeV1Request {
+            start_slot: ask.start_slot,
+            count: ask.count,
+        };
+        let id = self
+            .inner
+            .envelopes_by_range_asked
+            .send_request(&ask.peer, request);
+        let (reply, answer) = oneshot::channel();
+        self.envelopes_range_in_flight
+            .insert(id, (reply, place.clone()));
+        Ok(EnvelopesRangeAsked {
+            peer: ask.peer,
+            request,
+            answer,
+            place,
+        })
+    }
+
+    /// Envelope-range request `id` ended.
+    fn envelopes_range_done(
+        &mut self,
+        id: OutboundRequestId,
+        outcome: Result<FetchedEnvelopes, OutboundError>,
+    ) {
+        if let Some((reply, _held)) = self.envelopes_range_in_flight.remove(&id) {
             let _ = reply.send(outcome);
         }
     }
@@ -3517,12 +3594,10 @@ impl<E: EthSpec> Control<E> {
         tracing::debug!(%peer, %protocol, %error, "inbound request failed");
     }
 
-    fn on_envelope_event(
+    fn on_envelope_event<Req>(
         &mut self,
-        event: request_response::Event<
-            p2p_wire::rpc::messages::BlocksByRootV2Request,
-            FetchedEnvelopes,
-        >,
+        event: request_response::Event<Req, FetchedEnvelopes>,
+        range: bool,
     ) {
         use request_response::{Event, Message, OutboundFailure};
         match event {
@@ -3540,7 +3615,11 @@ impl<E: EthSpec> Control<E> {
                     AnswerEnd::Fault(_) => self.metrics.invalid_data(Direction::Outbound),
                     AnswerEnd::Closed | AnswerEnd::Refused(_) | AnswerEnd::NoRoom => {}
                 }
-                self.envelopes_done(request_id, Ok(response));
+                if range {
+                    self.envelopes_range_done(request_id, Ok(response));
+                } else {
+                    self.envelopes_done(request_id, Ok(response));
+                }
             }
             Event::OutboundFailure {
                 request_id, error, ..
@@ -3559,7 +3638,12 @@ impl<E: EthSpec> Control<E> {
                     },
                     _ => {}
                 }
-                self.envelopes_done(request_id, Err(outbound_failure(error)));
+                let outcome = Err(outbound_failure(error));
+                if range {
+                    self.envelopes_range_done(request_id, outcome);
+                } else {
+                    self.envelopes_done(request_id, outcome);
+                }
             }
             Event::Message { .. } | Event::InboundFailure { .. } | Event::ResponseSent { .. } => {}
         }
@@ -3568,7 +3652,10 @@ impl<E: EthSpec> Control<E> {
     fn on_protocol_event(&mut self, event: ProtocolsEvent<E>) {
         use request_response::{Event, Message};
         let (protocol, event) = match event {
-            ProtocolsEvent::EnvelopesByRoot(event) => return self.on_envelope_event(event),
+            ProtocolsEvent::EnvelopesByRoot(event) => return self.on_envelope_event(event, false),
+            ProtocolsEvent::EnvelopesByRangeAsked(event) => {
+                return self.on_envelope_event(event, true)
+            }
             ProtocolsEvent::Status(e) => (Protocol::StatusV2, e),
             ProtocolsEvent::Metadata(e) => (Protocol::MetaDataV3, e),
             ProtocolsEvent::Ping(e) => (Protocol::PingV1, e),

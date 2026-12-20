@@ -5,10 +5,12 @@
 //! cl-chain's Status, columns and custody subscriptions over its socket, cl-discv5's peers, the
 //! Goodbye ledger's feed and `/metrics`. [`service::network::NetworkServer`] serves
 //! `ethswarm.p2p.v1` on its socket: `RequestDataColumnsByRoot`, `RequestBlocksByRoot`,
-//! `RequestBlocksByRange`, `RequestPayloadEnvelopesByRoot`, `ListPeers`, `ReportPeer`,
+//! `RequestBlocksByRange`, `RequestPayloadEnvelopesByRoot`, `RequestPayloadEnvelopesByRange`,
+//! `ListPeers`, `ReportPeer`,
 //! `ConfirmDataColumns`, `DisconnectPeer`, and for cl-api `GetNodeIdentity` and `ListNodePeers`. Every other RPC is a
 //! stub that runs the `ipc` contract layer and then answers `UNIMPLEMENTED`. `RequestPayloadEnvelopesByRoot` dials
-//! `execution_payload_envelopes_by_root/1`. The service listens for it, and for the same by range,
+//! `execution_payload_envelopes_by_root/1`. `RequestPayloadEnvelopesByRange` dials
+//! `execution_payload_envelopes_by_range/1`. The service listens for either id
 //! only with `serve_envelopes` in its config.
 //! `tests/contract.rs` runs the
 //! contract suite against it, in process and over a Unix socket.

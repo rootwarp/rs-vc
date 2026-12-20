@@ -27,6 +27,7 @@ cl-sync = 996
 [methods]
 "/ethswarm.p2p.v1.NetworkService/ListPeers" = ["cl-sync"]
 "/ethswarm.p2p.v1.NetworkService/RequestBlocksByRange" = ["cl-sync"]
+"/ethswarm.p2p.v1.NetworkService/RequestPayloadEnvelopesByRange" = ["cl-sync"]
 "/ethswarm.p2p.v1.NetworkService/ReportPeer" = ["cl-sync"]
 "/ethswarm.p2p.v1.NetworkService/RequestBlocksByRoot" = ["cl-chain"]
 "/ethswarm.p2p.v1.NetworkService/RequestDataColumnsByRoot" = ["cl-chain"]
@@ -731,7 +732,8 @@ so this entry stays until the default is on:
 While the setting is off, cl-p2p listens for neither id, so a peer's request fails
 multistream-select negotiation (`phase0` L187–196): the answer to the proposal is `na`, no handler
 sees a stream, and the connection stays up. Our own requests still dial
-`execution_payload_envelopes_by_root/1`. No error chunk is sent for a peer's request: `3: ResourceUnavailable`
+`execution_payload_envelopes_by_root/1` and
+`execution_payload_envelopes_by_range/1`. No error chunk is sent for a peer's request: `3: ResourceUnavailable`
 is only valid where a protocol specifies it, not as a generic "unsupported" answer.
 
 Each refused proposal of one of the two ids counts in

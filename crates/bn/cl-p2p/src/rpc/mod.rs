@@ -29,10 +29,11 @@
 //!   and Goodbye, serving the custody columns, and BlocksByRange, BlocksByHead and BlocksByRoot
 //!   through responders ([`inbound::Control`]). [`inbound::Control::ask_blocks`] asks a peer for
 //!   blocks by root. [`inbound::Control::ask_envelopes`] asks for execution payload envelopes
-//!   by root.
+//!   by root. [`inbound::Control::ask_envelopes_range`] asks for them by range.
 //! - [`by_root`]: the pool, the peer and the per-chunk checks of our column and block requests
 //!   ([`by_root::BlocksAsk`]).
 //! - [`envelopes`]: our own `ExecutionPayloadEnvelopesByRoot` v1 requests.
+//! - [`envelopes_range_ask`]: our own `ExecutionPayloadEnvelopesByRange` v1 requests.
 //! - [`envelopes_range`]: ExecutionPayloadEnvelopesByRange v1 answers
 //!   ([`envelopes_range::EnvelopeRangeResponder`]) over the source of the blocks.
 //! - [`envelopes_root`]: ExecutionPayloadEnvelopesByRoot v1 answers
@@ -71,6 +72,7 @@ pub mod codec;
 pub mod columns;
 pub mod envelopes;
 pub mod envelopes_range;
+pub mod envelopes_range_ask;
 pub mod envelopes_root;
 pub mod inbound;
 pub mod limits;

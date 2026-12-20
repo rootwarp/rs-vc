@@ -52,7 +52,8 @@
 //! - **The reads of cl-api** ([`node`]): the node identity and the peer list of the Beacon API,
 //!   from a queue of their own. A config that gives them to another caller is refused.
 //! - **Its own socket**: `ethswarm.p2p.v1` ([`network`]: `RequestDataColumnsByRoot`,
-//!   `RequestBlocksByRoot`, `RequestBlocksByRange`, `ListPeers`, `ReportPeer`,
+//!   `RequestBlocksByRoot`, `RequestBlocksByRange`, `RequestPayloadEnvelopesByRoot`,
+//!   `RequestPayloadEnvelopesByRange`, `ListPeers`, `ReportPeer`,
 //!   `ConfirmDataColumns`, `DisconnectPeer`, `GetNodeIdentity` and `ListNodePeers`; every other
 //!   RPC is still a stub), behind the method ACL of its config, with `/metrics`. The swarm's metrics keep their names (`Hooks::unprefixed`):
 //!   `topic_msg_*`, `p2p_peers`, `p2p_goodbye_received_total`, and the rest.

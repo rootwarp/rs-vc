@@ -1047,6 +1047,7 @@ dependencies = [
  "alloy-primitives",
  "bytes",
  "consensus-types",
+ "ethereum_ssz",
  "ethswarm-proto",
  "getrandom 0.3.4",
  "http",

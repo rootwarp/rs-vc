@@ -3,6 +3,14 @@
 Operator-visible behavior changes land here during the development cycle and
 are folded into `docs/releases/vX.Y.Z.md` at release time.
 
+## cl-p2p: RequestPayloadEnvelopesByRange asks a peer for the envelopes of a slot range
+
+- `cl-p2p` serves `RequestPayloadEnvelopesByRange` on `ethswarm.p2p.v1`. The caller names the
+  peer. A count above 128 is a contract violation, and no peer is asked. A missing envelope is a
+  legal answer. Inbound serving of `execution_payload_envelopes_by_range/1` stays off unless
+  `serve_envelopes` is on. Give the method to `cl-sync` in the `[methods]` table of
+  `/etc/ethswarm/cl-p2p.toml`.
+
 ## Beacon API: debug state SSZ on loopback
 
 cl-api now serves `GET /eth/v2/debug/beacon/states/{state_id}` as SSZ when the request asks for `application/octet-stream`. The route reads a stored epoch snapshot from cl-store. A state id with no stored snapshot is 404. Every other debug route stays off. The Beacon API still binds to `127.0.0.1` by default (#1547).
