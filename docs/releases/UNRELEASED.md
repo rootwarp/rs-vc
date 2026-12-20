@@ -3,6 +3,10 @@
 Operator-visible behavior changes land here during the development cycle and
 are folded into `docs/releases/vX.Y.Z.md` at release time.
 
+## cl-p2p: inbound cap per /24, reserved outbound slots, column fetch from more than one /24
+
+cl-p2p admits at most 16 inbound connections from one IPv4 /24 or IPv6 /48. Inbound peers cannot take the 32 reserved outbound slots. A custody-column request prefers a peer from a /24 or /48 that has not yet served that block, when such a peer is connected.
+
 ## cl-p2p: RequestPayloadEnvelopesByRange asks a peer for the envelopes of a slot range
 
 - `cl-p2p` serves `RequestPayloadEnvelopesByRange` on `ethswarm.p2p.v1`. The caller names the

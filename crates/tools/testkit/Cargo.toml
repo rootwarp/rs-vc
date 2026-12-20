@@ -63,6 +63,9 @@ soak = ["dep:prometheus-client", "dep:ipc", "dep:ethswarm-proto", "dep:tonic", "
 # testkit does not enable this unless it names the feature.
 da-peers = ["dep:ipc", "dep:ethswarm-proto", "dep:tonic", "dep:tokio-stream"]
 
+# Sybil/saturation simulation (`sybil`). Tests opt in.
+sybil = ["dep:cl-p2p"]
+
 [dependencies]
 engine-api = { workspace = true, optional = true }
 # Match the production JWT digest pair without changing archive hashing's sha2 API.
@@ -83,6 +86,7 @@ crypto-bls = { workspace = true, optional = true, features = ["verify", "aggrega
 state-transition = { workspace = true, optional = true }
 # `max_compressed_len`, the gossip snappy bound.
 p2p-wire = { workspace = true }
+cl-p2p = { workspace = true, optional = true }
 tree_hash = { workspace = true }
 # Gossip payloads are snappy block-compressed SSZ; the same crate p2p-wire frames req/resp with.
 snap = { workspace = true }
@@ -108,7 +112,7 @@ ethereum_ssz = { workspace = true }
 ssz_types = { workspace = true, optional = true }
 
 [dev-dependencies]
-testkit = { path = ".", features = ["test-support", "replay", "mock-el", "checkpoint-server", "soak", "da-peers"] }
+testkit = { path = ".", features = ["test-support", "replay", "mock-el", "checkpoint-server", "soak", "da-peers", "sybil"] }
 tempfile = { workspace = true }
 # The replay fixture chain (tests/support/chain.rs): real validator keys and the test inputs
 # (`genesis_state`, `bid_for_state`). `testing` is dev-only (scripts/check-stf-testing.sh).
