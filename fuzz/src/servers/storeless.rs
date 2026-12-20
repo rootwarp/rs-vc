@@ -4,8 +4,8 @@
 //!   layers of the process for the ACL and for the deadline of a call are not there; the handlers
 //!   check the caller themselves.
 //! - cl-p2p with the req/resp of the node and no peer, and without its swarm: each request for a block,
-//!   a column or an envelope ends because no peer can take it. `RequestDataColumnsByRange` and
-//!   `RequestPayloadEnvelopesByRange` are stubs in the service too.
+//!   a column or an envelope ends because no peer can take it. `RequestDataColumnsByRange` is a
+//!   stub in the service too.
 //! - cl-discv5 without its socket, over a table of one other node, which is on the attestation subnet
 //!   1. `WatchPeers` has no news.
 //! - cl-sync with one report, and without its loop.

@@ -31,8 +31,8 @@ use libp2p::swarm::SwarmEvent;
 use libp2p::{noise, tcp, yamux, Multiaddr, PeerId, SwarmBuilder};
 use p2p_wire::rpc::codec::{decode_request, encode_error_chunk, encode_success_chunk};
 use p2p_wire::rpc::messages::{
-    BlocksByRangeV2Request, BlocksByRootV2Request, DataColumnsByRootV1Request, ForkDigest,
-    MetaDataV3, Ping, StatusV2,
+    BlocksByRangeV2Request, BlocksByRootV2Request, DataColumnsByRootV1Request,
+    EnvelopesByRangeV1Request, ForkDigest, MetaDataV3, Ping, StatusV2,
 };
 use p2p_wire::rpc::protocols::{Protocol, Request, ResultCode};
 use prometheus_client::registry::Registry;
@@ -276,6 +276,16 @@ pub struct EnvelopeSpawn {
     pub disconnect_after: Option<usize>,
 }
 
+/// Answers the `n`th (0-based) ExecutionPayloadEnvelopesByRange request.
+pub type EnvelopeRangeResponder =
+    Box<dyn Fn(&EnvelopesByRangeV1Request, usize) -> Option<BlocksReply> + Send + Sync>;
+
+/// The envelope-range listener of [`StatusPeer::spawn_with_envelope_range`].
+pub struct EnvelopeRangeSpawn {
+    /// ExecutionPayloadEnvelopesByRange v1, when the fixture should listen for it.
+    pub answer: Option<EnvelopeRangeResponder>,
+}
+
 /// One answer of the fixture, by protocol.
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)] // see `MetaDataReply`
@@ -293,6 +303,8 @@ enum Spoken {
     Spec(Protocol),
     /// `execution_payload_envelopes_by_root/1`.
     Envelopes,
+    /// `execution_payload_envelopes_by_range/1`.
+    EnvelopeRange,
 }
 
 impl AsRef<str> for Spoken {
@@ -300,6 +312,7 @@ impl AsRef<str> for Spoken {
         match self {
             Self::Spec(protocol) => protocol.id(),
             Self::Envelopes => Protocol::EnvelopesByRootV1.id(),
+            Self::EnvelopeRange => Protocol::EnvelopesByRangeV1.id(),
         }
     }
 }
@@ -310,6 +323,8 @@ enum Incoming {
     Spec(Request),
     /// An envelope request, the same SSZ list as blocks by root.
     Envelopes(BlocksByRootV2Request),
+    /// An envelope range request.
+    EnvelopeRange(EnvelopesByRangeV1Request),
 }
 
 /// The responder side of the fixture's protocols.
@@ -372,6 +387,11 @@ impl request_response::Codec for ResponderCodec {
             Spoken::Envelopes => match decode_request(Protocol::BlocksByRootV2, &buf) {
                 Ok(Request::BlocksByRoot(roots)) => Ok(Incoming::Envelopes(roots)),
                 Ok(_) => Err(refuse(&"an envelope request that is not a root list")),
+                Err(error) => Err(refuse(&error)),
+            },
+            Spoken::EnvelopeRange => match decode_request(Protocol::EnvelopesByRangeV1, &buf) {
+                Ok(Request::EnvelopesByRange(range)) => Ok(Incoming::EnvelopeRange(range)),
+                Ok(_) => Err(refuse(&"an envelope range request that is not a range")),
                 Err(error) => Err(refuse(&error)),
             },
         }
@@ -457,6 +477,7 @@ pub struct StatusPeer {
     columns_requests: Arc<Mutex<Vec<DataColumnsByRootV1Request>>>,
     block_root_requests: Arc<Mutex<Vec<BlocksByRootV2Request>>>,
     envelope_requests: Arc<Mutex<Vec<BlocksByRootV2Request>>>,
+    envelope_range_requests: Arc<Mutex<Vec<EnvelopesByRangeV1Request>>>,
     connections: Arc<AtomicU32>,
 }
 
@@ -557,10 +578,58 @@ impl StatusPeer {
         block_roots: Option<BlockRootsResponder>,
         tail: EnvelopeSpawn,
     ) -> Self {
+        Self::spawn_with_both(
+            respond,
+            metadata,
+            ping,
+            blocks,
+            columns,
+            block_roots,
+            (tail, EnvelopeRangeSpawn { answer: None }),
+        )
+        .await
+    }
+
+    /// A peer that answers Status, MetaData, Ping and ExecutionPayloadEnvelopesByRange v1.
+    pub async fn spawn_with_envelope_range(
+        respond: Responder,
+        metadata: Option<MetaDataResponder>,
+        ping: Option<PingResponder>,
+        range: EnvelopeRangeSpawn,
+    ) -> Self {
+        Self::spawn_with_both(
+            respond,
+            metadata,
+            ping,
+            None,
+            None,
+            None,
+            (
+                EnvelopeSpawn {
+                    answer: None,
+                    disconnect_after: None,
+                },
+                range,
+            ),
+        )
+        .await
+    }
+
+    async fn spawn_with_both(
+        respond: Responder,
+        metadata: Option<MetaDataResponder>,
+        ping: Option<PingResponder>,
+        blocks: Option<BlocksResponder>,
+        columns: Option<ColumnsResponder>,
+        block_roots: Option<BlockRootsResponder>,
+        listeners: (EnvelopeSpawn, EnvelopeRangeSpawn),
+    ) -> Self {
+        let (tail, range) = listeners;
         let EnvelopeSpawn {
             answer: envelopes,
             disconnect_after,
         } = tail;
+        let envelopes_range = range.answer;
         let requests = Arc::new(Mutex::new(Vec::new()));
         let metadata_requests = Arc::new(AtomicU32::new(0));
         let pings = Arc::new(Mutex::new(Vec::new()));
@@ -568,6 +637,7 @@ impl StatusPeer {
         let columns_requests = Arc::new(Mutex::new(Vec::new()));
         let block_root_requests = Arc::new(Mutex::new(Vec::new()));
         let envelope_requests = Arc::new(Mutex::new(Vec::new()));
+        let envelope_range_requests = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(AtomicU32::new(0));
         let mut protocols = vec![(Spoken::Spec(Protocol::StatusV2), ProtocolSupport::Inbound)];
         if metadata.is_some() {
@@ -596,6 +666,9 @@ impl StatusPeer {
         }
         if envelopes.is_some() {
             protocols.push((Spoken::Envelopes, ProtocolSupport::Inbound));
+        }
+        if envelopes_range.is_some() {
+            protocols.push((Spoken::EnvelopeRange, ProtocolSupport::Inbound));
         }
         let mut swarm = SwarmBuilder::with_existing_identity(Keypair::generate_secp256k1())
             .with_tokio()
@@ -631,6 +704,7 @@ impl StatusPeer {
         let columns_seen = Arc::clone(&columns_requests);
         let roots_seen = Arc::clone(&block_root_requests);
         let envelopes_seen = Arc::clone(&envelope_requests);
+        let envelope_range_seen = Arc::clone(&envelope_range_requests);
         let established = Arc::clone(&connections);
         tokio::spawn(async move {
             let mut answered = 0usize;
@@ -662,6 +736,22 @@ impl StatusPeer {
                         ..
                     }) => {
                         let reply = match (&request, &metadata, &ping) {
+                            (Incoming::EnvelopeRange(asked), _, _) => {
+                                let Some(answer) = &envelopes_range else {
+                                    continue;
+                                };
+                                let n = {
+                                    let mut seen =
+                                        envelope_range_seen.lock().expect("not poisoned");
+                                    seen.push(*asked);
+                                    seen.len() - 1
+                                };
+                                let Some(reply) = answer(asked, n) else {
+                                    unanswered.push(channel);
+                                    continue;
+                                };
+                                Reply::Blocks(reply)
+                            }
                             (Incoming::Envelopes(asked), _, _) => {
                                 let Some(answer) = &envelopes else { continue };
                                 let n = {
@@ -763,6 +853,7 @@ impl StatusPeer {
             columns_requests,
             block_root_requests,
             envelope_requests,
+            envelope_range_requests,
             connections,
         }
     }
@@ -817,6 +908,14 @@ impl StatusPeer {
     /// Every ExecutionPayloadEnvelopesByRoot request received, in order.
     pub fn envelope_requests(&self) -> Vec<BlocksByRootV2Request> {
         self.envelope_requests.lock().expect("not poisoned").clone()
+    }
+
+    /// Every ExecutionPayloadEnvelopesByRange request received, in order.
+    pub fn envelope_range_requests(&self) -> Vec<EnvelopesByRangeV1Request> {
+        self.envelope_range_requests
+            .lock()
+            .expect("not poisoned")
+            .clone()
     }
 
     /// Every BeaconBlocksByRoot request received, in order.

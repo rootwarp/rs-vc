@@ -14,12 +14,15 @@
 //!
 //! [`range`] downloads the blocks after the anchor from the peers of cl-p2p.
 //!
+//! [`envelopes`] asks for the payload envelopes of one block batch.
+//!
 //! [`backfill`] downloads the blocks below the anchor, and the custody columns of slots whose blocks
 //! are already imported. No binary calls the part for the columns yet.
 
 pub mod backfill;
 pub mod bootstrap;
 pub mod checkpoint;
+pub mod envelopes;
 mod import;
 pub mod range;
 pub mod server;

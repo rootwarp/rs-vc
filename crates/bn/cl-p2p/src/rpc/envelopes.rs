@@ -270,14 +270,14 @@ pub fn behaviour<E: EthSpec>(
 }
 
 /// The time of one chunk (see the module docs).
-struct Pace {
+pub(crate) struct Pace {
     start: Instant,
     per_chunk: Duration,
     came: usize,
 }
 
 impl Pace {
-    fn new(per_chunk: Duration) -> Self {
+    pub(crate) fn new(per_chunk: Duration) -> Self {
         Self {
             start: Instant::now(),
             per_chunk,
@@ -285,7 +285,7 @@ impl Pace {
         }
     }
 
-    async fn read<T: AsyncRead + Unpin>(
+    pub(crate) async fn read<T: AsyncRead + Unpin>(
         &mut self,
         io: &mut T,
         buf: &mut [u8],
@@ -302,7 +302,7 @@ impl Pace {
 
     /// Reads `n` more bytes to the end of `buf`, which grows to no more than twice its capacity, up
     /// to `max_len`.
-    async fn read_more<T: AsyncRead + Unpin>(
+    pub(crate) async fn read_more<T: AsyncRead + Unpin>(
         &mut self,
         io: &mut T,
         buf: &mut Vec<u8>,
@@ -332,7 +332,10 @@ impl Pace {
 }
 
 /// Takes the share of an envelope of `declared` SSZ bytes from `pool`. Never waits.
-fn take_share(pool: &Arc<Semaphore>, declared: usize) -> Result<EnvelopeBytes, ReadError> {
+pub(crate) fn take_share(
+    pool: &Arc<Semaphore>,
+    declared: usize,
+) -> Result<EnvelopeBytes, ReadError> {
     let len = envelope_share(declared);
     u32::try_from(len)
         .ok()
@@ -343,24 +346,24 @@ fn take_share(pool: &Arc<Semaphore>, declared: usize) -> Result<EnvelopeBytes, R
         })
 }
 
-enum One {
+pub(crate) enum One {
     Success(FetchedEnvelope, EnvelopeBytes),
     Error(ResultCode),
 }
 
 /// The largest SSZ of one envelope.
-fn max_ssz<E: EthSpec>() -> usize {
+pub(crate) fn max_ssz<E: EthSpec>() -> usize {
     caps::max_size::<E>(ObjectKind::SignedExecutionPayloadEnvelope, ForkName::Gloas)
         .expect("a gloas envelope has an SSZ bound")
 }
 
-/// One chunk. `Ok(None)` is a clean end before any byte of it.
-async fn read_one<E: EthSpec, T: AsyncRead + Unpin>(
+/// One chunk. `Ok(None)` is a clean end before any byte of it. The caller checks the root or the
+/// slot of a success chunk.
+pub(crate) async fn read_one<E: EthSpec, T: AsyncRead + Unpin>(
     io: &mut T,
     contexts: &ContextTable,
     per_chunk: Duration,
     pool: &Arc<Semaphore>,
-    asked: &mut HashMap<Root, bool>,
 ) -> Result<Option<One>, ReadError> {
     let mut pace = Pace::new(per_chunk);
     let mut buf = Vec::new();
@@ -420,11 +423,6 @@ async fn read_one<E: EthSpec, T: AsyncRead + Unpin>(
         slot,
         ..
     } = SignedExecutionPayloadEnvelope::<E>::check_ssz(&ssz).map_err(CodecError::from)?;
-    match asked.get_mut(&root) {
-        None => return Err(ReadError::EnvelopeUnrequested { root }),
-        Some(true) => return Err(ReadError::EnvelopeDuplicate { root }),
-        Some(seen) => *seen = true,
-    }
     let want = contexts
         .at_epoch(slot / E::slots_per_epoch())
         .map(|(digest, _)| digest);
@@ -440,44 +438,66 @@ async fn read_one<E: EthSpec, T: AsyncRead + Unpin>(
     Ok(Some(One::Success(envelope, share)))
 }
 
+/// The root of a by-root answer: asked once.
+pub(crate) fn accept_root(asked: &mut HashMap<Root, bool>, root: Root) -> Result<(), ReadError> {
+    match asked.get_mut(&root) {
+        None => Err(ReadError::EnvelopeUnrequested { root }),
+        Some(true) => Err(ReadError::EnvelopeDuplicate { root }),
+        Some(seen) => {
+            *seen = true;
+            Ok(())
+        }
+    }
+}
+
+pub(crate) struct ChunkRead<'a> {
+    pub contexts: &'a ContextTable,
+    pub per_chunk: Duration,
+    pub until: Instant,
+    pub pool: &'a Arc<Semaphore>,
+    pub max: u64,
+}
+
 /// Reads the chunks of an answer into `out`. After the first envelope, `until` is the end of it.
-async fn read_chunks<E: EthSpec, T: AsyncRead + Unpin>(
+pub(crate) async fn read_chunks<E, T, F>(
     io: &mut T,
-    contexts: &ContextTable,
-    per_chunk: Duration,
-    until: Instant,
-    pool: &Arc<Semaphore>,
-    asked: &mut HashMap<Root, bool>,
+    limits: ChunkRead<'_>,
     out: &mut FetchedEnvelopes,
-) -> Result<AnswerEnd, ReadError> {
-    let max = asked.len();
+    mut check: F,
+) -> Result<AnswerEnd, ReadError>
+where
+    E: EthSpec,
+    T: AsyncRead + Unpin,
+    F: FnMut(&FetchedEnvelope) -> Result<(), ReadError>,
+{
     loop {
-        let full = out.envelopes.len() == max;
+        let full = out.envelopes.len() as u64 == limits.max;
         let read = async {
             if full {
-                return match Pace::new(per_chunk).read(io, &mut [0]).await? {
+                return match Pace::new(limits.per_chunk).read(io, &mut [0]).await? {
                     0 => Ok(None),
-                    _ => Err(ReadError::TooManyChunks { max: max as u64 }),
+                    _ => Err(ReadError::TooManyChunks { max: limits.max }),
                 };
             }
-            read_one::<E, _>(io, contexts, per_chunk, pool, asked).await
+            read_one::<E, _>(io, limits.contexts, limits.per_chunk, limits.pool).await
         };
         let one = if out.envelopes.is_empty() {
             read.await?
         } else {
-            tokio::time::timeout_at(until, read)
+            tokio::time::timeout_at(limits.until, read)
                 .await
                 .map_err(|_| ReadError::Deadline(Deadline::Total))??
         };
         match one {
             None => return Ok(AnswerEnd::Closed),
             Some(One::Error(code)) => {
-                return match Pace::new(per_chunk).read(io, &mut [0]).await? {
+                return match Pace::new(limits.per_chunk).read(io, &mut [0]).await? {
                     0 => Ok(AnswerEnd::Refused(code)),
                     _ => Err(ReadError::DataAfterError),
                 }
             }
             Some(One::Success(envelope, share)) => {
+                check(&envelope)?;
                 out.envelopes.push(envelope);
                 match &mut out.bytes {
                     Some(bytes) => bytes.merge(share),
@@ -489,7 +509,7 @@ async fn read_chunks<E: EthSpec, T: AsyncRead + Unpin>(
 }
 
 /// The answer whose read ended with `read`: `out`, or the error if no envelope came.
-fn finish(
+pub(crate) fn finish(
     read: Result<AnswerEnd, ReadError>,
     mut out: FetchedEnvelopes,
 ) -> Result<FetchedEnvelopes, ReadError> {
@@ -544,14 +564,18 @@ impl<E: EthSpec> request_response::Codec for EnvelopeCodec<E> {
             return Ok(out);
         }
         let mut stream = (&first[..n]).chain(&mut *io);
-        let read = read_chunks::<E, _>(
+        let max = asked.len() as u64;
+        let read = read_chunks::<E, _, _>(
             &mut stream,
-            &contexts,
-            deadlines.per_chunk,
-            until,
-            &pool,
-            &mut asked,
+            ChunkRead {
+                contexts: &contexts,
+                per_chunk: deadlines.per_chunk,
+                until,
+                pool: &pool,
+                max,
+            },
             &mut out,
+            |envelope| accept_root(&mut asked, envelope.root),
         )
         .await;
         finish(read, out).map_err(io::Error::from)

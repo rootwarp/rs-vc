@@ -225,7 +225,12 @@ fn write_config(execution_client: &str) {
     let p2p_methods = [
         methods(
             "p2p.v1.NetworkService",
-            &["ListPeers", "RequestBlocksByRange", "ReportPeer"],
+            &[
+                "ListPeers",
+                "RequestBlocksByRange",
+                "RequestPayloadEnvelopesByRange",
+                "ReportPeer",
+            ],
             &["cl-sync"],
         ),
         methods(

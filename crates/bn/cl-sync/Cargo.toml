@@ -43,6 +43,9 @@ network-config = { workspace = true }
 state-transition = { workspace = true }
 # Range sync (`range`): the request limits of the p2p spec. No libp2p.
 p2p-wire = { workspace = true }
+# `SignedExecutionPayloadEnvelope::from_ssz_bytes` on an envelope of a range answer.
+# The package name is ethereum_ssz. The Rust library name is ssz.
+ethereum_ssz = { workspace = true }
 tree_hash = { workspace = true }
 alloy-primitives = { workspace = true }
 # The workspace tokio entry already enables `full`, including `rt-multi-thread`, `macros`,
@@ -95,3 +98,8 @@ store-schema = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }
 # tests/bootstrap.rs waits in paused time. `test-util` is not in `full`.
 tokio = { workspace = true, features = ["test-util"] }
+
+[package.metadata.cargo-machete]
+# The package name is ethereum_ssz. The Rust library name is ssz.
+# Production code calls ssz::Decode. cargo-machete matches the package name.
+ignored = ["ethereum_ssz"]
