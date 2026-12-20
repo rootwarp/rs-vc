@@ -181,6 +181,14 @@ impl Db {
         }
     }
 
+    /// [`store_schema::env::free_page_bytes`] of the env.
+    pub(crate) fn free_page_bytes(&self) -> Result<u64> {
+        Ok(match self {
+            Self::ReadOnly(env) => store_schema::env::free_page_bytes(env)?,
+            Self::Writer(env) => env.free_page_bytes()?,
+        })
+    }
+
     /// The env itself, for tests (store-schema's `test-hooks`).
     #[cfg(test)]
     pub(crate) fn raw(&self) -> &env::Env {

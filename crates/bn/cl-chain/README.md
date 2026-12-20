@@ -104,7 +104,7 @@ caveats below the table. **proposed**: no review has ruled on the value itself.
 
 | Value | Default | Config key | Status |
 |---|---|---|---|
-| Aggregate unfinalized bytes, all kinds | 48 GiB | `aggregate_mib = 49152` | accepted |
+| Aggregate unfinalized bytes, all kinds | 48 GiB for each of the two envs | `aggregate_mib = 49152` | accepted |
 | Columns | 32 GiB | `columns_mib = 32768` | accepted |
 | States (compressed snapshots) | 8 GiB | `states_mib = 8192` | accepted |
 | Fork-choice snapshots | 512 MiB | `fc_snapshots_mib = 512` | proposed |
@@ -121,12 +121,20 @@ caveats below the table. **proposed**: no review has ruled on the value itself.
 
 Caveats of the accepted values, and the estimates behind them:
 
-- **Aggregate, 48 GiB.** The typed caps add up to about 45.5 GiB. The rest is slack for blocks,
-  which have no cap of their own: the aggregate bounds them.
+- **Aggregate, 48 GiB.** It holds for each env on its own. The column env has the columns, and the
+  store env has all other kinds. So the two together can have 96 GiB of unfinalized bytes, and
+  105.6 GiB with the canonical headroom. Give the volume that space and the floor. The typed caps
+  of the store env add up to 13.5 GiB, so its blocks can take 34.5 GiB before another kind gets
+  less room.
+- **Blocks, no cap.** Each imported block is charged in the transaction that stores it, and the
+  budget never refuses one: the node must follow the chain. The bytes of the blocks count for the
+  aggregate, so the other kinds of the store env get less room. Only the free floor stops the
+  import of blocks. Finality takes the finalized blocks off the counter.
 - **Columns, 32 GiB.** At 21 blobs a block, a column is about 44 kB. A supernode stores all 128
   columns, about 5.6 MB per slot, so the cap binds after roughly 190 epochs (about 20 hours) of
-  non-finality. A node at `CUSTODY_REQUIREMENT` (4 groups) stores about 176 kB per slot, so the
-  cap binds after about 27 days. The cap is too low for the retention window of 4,096 epochs.
+  non-finality. A node stores each column that it samples: `max(SAMPLES_PER_SLOT, custody groups)`,
+  thus 8 columns at `CUSTODY_REQUIREMENT` (4 groups). That is about 352 kB per slot, so the cap
+  binds after about 13.6 days. The cap is too low for the retention window of 4,096 epochs.
   That window holds finalized columns, which this budget does not bound.
 - **States, 8 GiB.** Enough for the newest-2 policy with compressed snapshots. Tight for
   uncompressed ones: a raw Hoodi state is about 234 MB. The prune runs when finality advances,
@@ -147,18 +155,30 @@ What the values bound:
   deletes finalized data, the trusted checkpoint, the anchor's file set or the finalized state.
   It does not charge them either, with one exception: the column store counts every column above
   its finalized-slot watermark, and releases the finalized ones when the watermark passes them.
-- **At the budget** a write on a side branch is ignored. A canonical write is still admitted up
-  to the aggregate plus the canonical headroom, and in that band its kind's byte cap does not
-  bind it; past the band it is ignored too. The item caps bind both branches. The last quarter
-  of the pending items is for canonical rows only, so a side branch cannot fill the queue.
+- **At the budget** a write on a side branch is ignored, but not a block. A canonical write is
+  still admitted up to the aggregate plus the canonical headroom, and in that band its kind's byte
+  cap does not bind it; past the band it is ignored too. The item caps bind both branches. The last
+  quarter of the pending items is for canonical rows only, so a side branch cannot fill the queue.
 - **Metrics and logs.** Each refusal is counted in
   `chain_disk_budget_refusals_total{kind,branch}`. `chain_disk_budget_reached` is a latch: it
   rises with a refusal and falls with the next write of any kind admitted within the caps, each
   change logged once. A prune, or a canonical write in the headroom, does not clear it, and
   another kind's write clears it while a kind is still at its cap. For the state now, compare
-  `chain_disk_budget_bytes` with `chain_disk_budget_cap_bytes`.
+  `chain_disk_budget_bytes` with `chain_disk_budget_cap_bytes`. Both have a series for each kind (the
+  second one only for a kind with a cap), and one with `kind="aggregate"` for each env:
+  `env="columns"` and `env="store"`.
 - **A column before its block's head event** is on no known branch, so it is charged as a side
-  write. A column that the budget refuses is not stored.
+  write. Only the columns of the head are charged as canonical. A column that the budget refuses is
+  not stored.
+- **Past the column cap a side branch with blobs does not become available.** The columns of its
+  blocks are not stored, so their payloads do not count. A block on such a payload is not imported,
+  and the node cannot change to that branch, also if the rest of the network does. The log has one
+  warning for it until finality moves ("the disk budget refuses the columns of a block that is not
+  the head"), and `chain_disk_budget_refusals_total{kind="columns",branch="side"}` goes up. To
+  recover, set a higher `columns_mib`, and an `aggregate_mib` that is not below it. Make sure that
+  the volume has the space. Then restart cl-chain. When the next block of the branch comes, the node
+  asks its peers for the blocks, the columns and the envelopes that it misses. Finality also makes
+  room.
 - **Below the floor** import stops (the import gate closes) and finalized serving goes on;
   `chain_disk_floor_reached` is 1 and `chain_disk_free_bytes` shows the free space. The check
   before a large write reserves nothing: it looks at the free space as it is, without the
@@ -166,6 +186,14 @@ What the values bound:
   state goes to the disk too. An envelope is at most 10 MiB, less than the 16 MiB of
   `sync_check_over_mib`: its write asks for no look of its own at the default, and takes the
   result of the last one. The floor of 10 GiB or more has the room for the rows of one slot.
+- **A prune does not make a file smaller.** MDBX keeps the pages of the deleted rows in the file, and
+  new rows use them before the file grows. It can give back only free pages at the end of the file, so
+  do not count on that. `chain_env_free_page_bytes{env}` shows the free pages of the `store` and the
+  `columns` env, and cl-chain reads it once per slot. The last finality before the stop, or the age
+  limit of the columns, can thus free many pages while `chain_disk_free_bytes` stays the same and the
+  import stays stopped. Then the operator must give the volume more space: make it larger, or delete
+  or move other files on it. Do not delete a file of `data_dir`. The import starts again at the floor
+  plus 1 GiB, with no restart.
 - **Envelopes**: every unfinalized one is kept; a finalized one is kept inside
   `[max(GLOAS_FORK_EPOCH, current - compute_min_epochs_for_block_requests()), current]`, and
   older ones are prunable, except the anchor's. Each import deletes at most 1,024 old ones, and
@@ -175,8 +203,9 @@ What the values bound:
 - **The budget never deletes.** Pruning stays with each table's finality prune.
 
 The column store enforces the budget for columns. A chain core the installer starts enforces it
-for epoch snapshots, fork-choice snapshots and payload envelopes. Blocks and pending queues get the
-same admit and charge API when their writers land. No load test has validated these numbers yet.
+for epoch snapshots, fork-choice snapshots and payload envelopes, and charges blocks. Pending queues
+get the same admit and charge API when their writers land. No load test has validated these numbers
+yet.
 
 ## Map size of the store
 

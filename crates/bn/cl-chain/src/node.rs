@@ -130,7 +130,7 @@ use crate::import::block::PermitAll;
 use crate::import::install::{Installer, Parts};
 use crate::import::service::{ImportServer, MAX_IMPORT_STREAMS};
 use crate::network::{chain_link, system_ms, ChainNetwork};
-use crate::persist::budget::{Budget, BudgetMetrics, FloorWatcher, Statvfs, GIB};
+use crate::persist::budget::{Budget, BudgetMetrics, FloorWatcher, FreePages, Statvfs, GIB};
 use crate::persist::durable::FileSet;
 use crate::persist::envelopes::EnvelopeMetrics;
 use crate::persist::fc_restore::RestoreStats;
@@ -385,9 +385,12 @@ pub async fn serve<E: Preset>(
 
     let metrics = &mut hooks.unprefixed;
     columns.fetch.register_metrics(metrics);
+    let free_pages = FreePages::register(metrics, Arc::clone(&env), Arc::clone(&columns.writer));
+    let slot = Duration::from_millis(net.config().slot_duration_ms());
     // Two of them have a sender of the core.
     let mut tasks = JoinSet::new();
     tasks.spawn(columns::follow::<E>(views.clone(), head, finalized));
+    tasks.spawn(free_pages.run(slot));
     let pruner = Pruner {
         writer: Arc::clone(&columns.writer),
         env: Arc::clone(&env),
@@ -499,7 +502,6 @@ pub async fn serve<E: Preset>(
         // Open streams would hold the drain to its deadline: they end first.
         stop.send_replace(true);
     });
-    let slot = Duration::from_millis(net.config().slot_duration_ms());
     let looks = tokio::spawn(floor.run(slot));
     let served = svc_runtime::run_with(config, services, hooks).await;
     looks.abort();

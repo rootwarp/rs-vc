@@ -1,8 +1,8 @@
 //! The non-finality disk budget's core, shared by every writer of the env: the per-kind
 //! counters of unfinalized bytes and the admission decision at the budget. cl-chain-columns'
-//! column writer enforces it now; cl-chain's import calls the same API when it lands. cl-chain
-//! re-exports it as `persist::budget`, with the config, the free-space floor and the metrics,
-//! and its README holds the values and who accepted them.
+//! column writer and cl-chain's import use it. cl-chain re-exports it as `persist::budget`, with
+//! the config, the free-space floor and the metrics, and its README holds the values and who
+//! accepted them.
 //!
 //! - **What counts.** Only unfinalized bytes: the stored value lengths of a kind's rows above
 //!   finality (compressed where stored compressed). That is less than the disk they take: MDBX
@@ -11,6 +11,8 @@
 //!   [`Budget::admit`] does not charge them. A writer whose counter follows a watermark
 //!   ([`Budget::charge`]) counts every row above it, finalized ones too, until the watermark
 //!   passes them: cl-chain-columns' column writer does.
+//! - **Blocks** are charged and never refused ([`Kind::Blocks`]): their bytes leave less room for
+//!   the other kinds of the env.
 //! - **Counters.** One `meta` row per [`Kind`] (`budget_<kind>`: bytes then items, `u64 BE`
 //!   each), written in the same write transaction as the rows it counts, so a transaction that
 //!   aborts leaves both as they were. A finality prune lowers it in its own transaction. A
@@ -43,7 +45,8 @@ pub const KINDS: usize = 6;
 /// What a counted row holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
-    /// Unfinalized blocks: no cap of their own, only the aggregate.
+    /// Unfinalized blocks: no cap of their own. The import charges each one with no decision
+    /// ([`Budget::charge`]), so they count for the aggregate and it does not refuse them.
     Blocks,
     /// State snapshots.
     States,

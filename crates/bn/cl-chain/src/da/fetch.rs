@@ -173,6 +173,9 @@
 //! its write, is not counted. Each reason but `expired` also gives a warning, at most one in a minute for
 //! all of them.
 //!
+//! Past its cap the disk budget refuses the columns of each block that is not the head. The fetch warns of
+//! that one time until finality moves, and `chain_disk_budget_refusals_total` counts the refusals.
+//!
 //! # What calls it
 //!
 //! The core ([`ChainCore::with_column_fetch`](crate::core::ChainCore::with_column_fetch)) tells it of
@@ -439,6 +442,13 @@ impl Drops {
         let last = reason.name();
         tracing::warn!(last, dropped, "gossip columns are dropped");
         Some(dropped)
+    }
+
+    /// Counts one column with no warning of its own. The next warning has it in its number.
+    fn count_only(&self, reason: DropReason) {
+        self.counts.get_or_create(&reason.label()).inc();
+        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+        warned.since += 1;
     }
 
     /// Registers the counter in `registry`, with each reason at 0.
@@ -970,6 +980,8 @@ pub struct Fetcher<E, S, V> {
     /// `(root, index)` of a gossip column whose write has not finished.
     writing: Arc<Mutex<HashSet<(Root, ColumnIndex)>>>,
     drops: Drops,
+    /// The warning that the disk budget refuses columns is given, for this finality.
+    warned_budget: bool,
     gave_up: Counter,
     #[cfg(test)]
     hold_writes: Option<watch::Receiver<bool>>,
@@ -1013,6 +1025,7 @@ where
             retained: Arc::new(AtomicUsize::new(0)),
             writing: Arc::new(Mutex::new(HashSet::new())),
             drops: Drops::default(),
+            warned_budget: false,
             gave_up: Counter::default(),
             #[cfg(test)]
             hold_writes: None,
@@ -1745,6 +1758,7 @@ where
 
     fn on_finalized(&mut self) {
         let finalized = *self.inputs.finalized.borrow_and_update();
+        self.warned_budget = false;
         self.expire_early();
         let roots = self
             .blocks
@@ -1937,7 +1951,27 @@ where
         );
         if let Some(e) = error.filter(|_| !pruned) {
             // Only a gossip column has no job.
-            if id.is_some() || self.drops.count(DropReason::Store).is_some() {
+            let by_root = id.is_some();
+            let is_side = matches!(
+                e,
+                StoreError::OverBudget {
+                    branch: Branch::Side
+                }
+            );
+            let is_head = *self.inputs.head.borrow() == Some(root);
+            if is_side && !by_root {
+                // Usual for a column that comes before its block is the head: the job asks for it.
+                self.drops.count_only(DropReason::Store);
+            } else if is_side && !is_head {
+                if !std::mem::replace(&mut self.warned_budget, true) {
+                    tracing::warn!(
+                        %root,
+                        "the disk budget refuses the columns of a block that is not the head: its \
+                         payload does not become available, and the node cannot change to a branch on \
+                         it. Raise columns_mib in [chain.disk_budget], and restart cl-chain"
+                    );
+                }
+            } else if by_root || self.drops.count(DropReason::Store).is_some() {
                 tracing::warn!(%root, error = %e, "the columns of a block are not stored");
             }
         }
@@ -2102,6 +2136,7 @@ async fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::persist::verdict_frame::Errors;
     use crate::testing::{blobs, ClVerify};
     use consensus_types::das::custody_columns;
     use consensus_types::primitives::U256;
@@ -2349,6 +2384,68 @@ mod tests {
         ) -> crate::verify::client::KzgOutcome {
             crate::verify::client::KzgOutcome::NoVerdict("test".into())
         }
+    }
+
+    /// The refusals of a block that is not the head give one warning until finality moves. Those of a gossip
+    /// column and of the head do not take its place, and each other failure of a write gives its own.
+    #[tokio::test]
+    async fn the_refused_columns_of_a_side_branch_give_one_warning_until_finality_moves() {
+        const HEAD: Root = Root::repeat_byte(0x4e);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
+        let (finalized, final_seen) = watch::channel(0);
+        let inputs = Inputs {
+            sampling: watch::channel(BTreeSet::new()).1,
+            head: watch::channel(Some(HEAD)).1,
+            finalized: final_seen,
+        };
+        let wait: GossipWait = Arc::new(|_| Duration::ZERO);
+        let mut fetcher =
+            Fetcher::<Minimal, _, _>::new(Arc::new(Empty), Arc::new(NoKzg), store, inputs, wait);
+        let log = Errors::default();
+        let _guard = tracing::subscriber::set_default(log.clone());
+        let warnings = || std::mem::take(&mut *log.0.lock().unwrap());
+        let refused = |branch| Some(StoreError::OverBudget { branch });
+
+        for root in [HEAD, ROOT] {
+            fetcher.on_stored(root, None, &[], refused(Branch::Side));
+        }
+        assert!(
+            warnings().is_empty(),
+            "a column before its block is the head"
+        );
+        fetcher.on_stored(HEAD, Some(1), &[], refused(Branch::Side));
+        let logged = warnings();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("are not stored"), "{logged:?}");
+        // The refusals did not take the one warning of this minute.
+        fetcher.on_stored(ROOT, None, &[], Some(StoreError::MapFull));
+        let logged = warnings();
+        assert!(
+            logged.iter().any(|line| line.contains("map is full")),
+            "{logged:?}"
+        );
+
+        for job in 2..4 {
+            fetcher.on_stored(ROOT, Some(job), &[], refused(Branch::Side));
+        }
+        let logged = warnings();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("columns_mib"), "{logged:?}");
+
+        for job in 4..6 {
+            fetcher.on_stored(ROOT, Some(job), &[], refused(Branch::Canonical));
+        }
+        let logged = warnings();
+        assert_eq!(logged.len(), 2, "{logged:?}");
+        assert!(logged[0].contains("are not stored"), "{logged:?}");
+
+        finalized.send_replace(SLOT);
+        fetcher.on_finalized();
+        for job in 6..8 {
+            fetcher.on_stored(ROOT, Some(job), &[], refused(Branch::Side));
+        }
+        assert_eq!(warnings().len(), 1);
     }
 
     fn open_fetch<S: ColumnSource + 'static>(

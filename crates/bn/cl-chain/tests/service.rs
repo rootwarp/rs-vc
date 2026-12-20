@@ -431,7 +431,12 @@ async fn node_mode_restarts_on_the_head_of_its_imports() {
     assert_eq!(answer, (1, None), "{}", child.log());
     let metrics = node::metrics(&child.log()).await;
     assert!(metrics.contains("chain_fc_restore_"), "{metrics}");
-    for metric in ["da_anchor_payload_alerts_total 0", "da_envelopes_parked "] {
+    for metric in [
+        "da_anchor_payload_alerts_total 0",
+        "da_envelopes_parked ",
+        "chain_env_free_page_bytes{env=\"store\"} ",
+        "chain_env_free_page_bytes{env=\"columns\"} ",
+    ] {
         assert!(metrics.contains(metric), "{metrics}");
     }
     let (code, log) = stop(child).await;

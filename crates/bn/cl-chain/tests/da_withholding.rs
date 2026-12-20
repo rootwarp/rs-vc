@@ -30,8 +30,9 @@ use cl_chain::engine::fcu::PayloadStatus;
 use cl_chain::gossip::Dispatch;
 use cl_chain::import::block::PermitAll;
 use cl_chain::import::store::ImportStore;
+use cl_chain::persist::budget::{Branch, Budget, Caps, Kind};
 use cl_chain::verify::client::{BlsOutcome, BlsVerifier, KzgOutcome, KzgVerifier};
-use cl_chain_columns::ColumnWriter;
+use cl_chain_columns::{ColumnWriter, WriterOptions};
 use consensus_types::gloas::{
     DataColumnSidecar, ExecutionPayload, ExecutionPayloadEnvelope, ExecutionRequests,
     SignedExecutionPayloadEnvelope, Transaction,
@@ -39,13 +40,15 @@ use consensus_types::gloas::{
 use consensus_types::primitives::{Address, Bytes32, ColumnIndex, Hash32, Root, Slot, U256};
 use consensus_types::{ForkName, Minimal};
 use el::{
-    block_item, commit_all, full_child, hash, root, sealed, step, Block, El, Item, State,
+    block_item, commit_all, envelope, full_child, hash, root, sealed, step, Block, El, Item, State,
     ENGINE_TIMEOUT,
 };
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{PayloadType, PeerId, Verdict as Wire};
 use ethswarm_proto::p2p::network_service_server::NetworkServiceServer;
 use ethswarm_proto::verify::{BlsSet, KzgCellProof};
+use fork_choice::testing::set_latest_message;
+use fork_choice::LatestMessage;
 use ipc::testkit::fixture::{digest_epochs, v1_link};
 use ipc::testkit::{Mode as TransportMode, Server};
 use ipc::Link;
@@ -224,8 +227,13 @@ fn open_fetch(peers: Peers) -> (ColumnFetch, tempfile::TempDir) {
 fn open_fetch_from(peers: Peers, window: Arc<AtomicU64>) -> (ColumnFetch, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
+    (open_fetch_on(store, peers, window), dir)
+}
+
+/// A fetch that stores the columns in `store`.
+fn open_fetch_on(store: Arc<ColumnWriter>, peers: Peers, window: Arc<AtomicU64>) -> ColumnFetch {
     let (_sampling, sampling_rx) = watch::channel(sampling());
-    let fetch = Fetcher::<Minimal, _, _>::new(
+    Fetcher::<Minimal, _, _>::new(
         Arc::new(peers),
         Arc::new(AnyKzg),
         store,
@@ -238,8 +246,7 @@ fn open_fetch_from(peers: Peers, window: Arc<AtomicU64>) -> (ColumnFetch, tempfi
     )
     .with_limits(limits())
     .with_window(Arc::new(move || window.load(Ordering::SeqCst)))
-    .spawn();
-    (fetch, dir)
+    .spawn()
 }
 
 async fn until_status(fetch: &ColumnFetch, root: Root, want: DaStatus) {
@@ -609,6 +616,88 @@ fn metric_text(fetch: &ColumnFetch, core: ChainCore<Minimal>) -> String {
     let mut text = String::new();
     encode(&mut text, &registry).unwrap();
     text
+}
+
+/// The columns of a block beside the head do not fit in the budget, so its payload does not count. After a
+/// start with a larger cap, the next block on that payload makes the node ask for them, and its branch can
+/// become the head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_past_the_column_cap_can_become_the_head_after_a_start_with_a_larger_cap() {
+    let f = fixture();
+    let mut made = [0xb6, 0xb7].map(|n| blob_block(&f, n, n));
+    // The higher root wins between two blocks without a vote.
+    made.sort_by_key(|(block, _)| std::cmp::Reverse(root(block)));
+    let [(head, _), (side, post)] = &made;
+    let child = full_child(&f, side, post, 0xb8).0;
+    let payload = envelope(&f.config, side, post);
+    let side_root = root(side);
+    let peers = || {
+        let mut peers = Peers::withhold(side_root, side.message.slot, &["a", "b", "c"]);
+        peers.complete_after_hold = true;
+        peers
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let open = |cap| {
+        let mut caps = Caps::unlimited();
+        caps.bytes[Kind::Columns as usize] = cap;
+        let budget = Arc::new(Budget::new(caps));
+        ColumnWriter::open_with_budget(dir.path(), WriterOptions::default(), budget).unwrap()
+    };
+
+    let small = open(Some(1));
+    small.seed_stamp().unwrap();
+    let small = Arc::new(small);
+    let fetch = open_fetch_on(Arc::clone(&small), peers(), Arc::default());
+    fetch.committed(CommittedBlock::new(side_root, side));
+    until_status(&fetch, side_root, DaStatus::Unavailable).await;
+    assert!(small.budget().refusals(Kind::Columns, Branch::Side) > 0);
+    drop(fetch);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while Arc::strong_count(&small) > 1 {
+        assert!(std::time::Instant::now() < deadline, "the fetch goes on");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(small);
+
+    let fetch = open_fetch_on(Arc::new(open(None)), peers(), Arc::default());
+    let el = El::start().await;
+    let genesis = f.core.state(&f.anchor.block_root).unwrap().genesis_time;
+    let slot_ms = u128::from(f.config.slot_duration_ms());
+    let core = f
+        .core
+        .with_clock(clock_at(u128::from(genesis) * 1000 + 2 * slot_ms));
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[head, side], &verify).await;
+    let core = core
+        .with_column_fetch(fetch.clone())
+        .with_engine(el.client())
+        .with_engine_timeout(ENGINE_TIMEOUT);
+    assert_eq!(core.head().block_root, root(head));
+    assert!(!fetch.statuses().borrow().contains_key(&side_root));
+
+    let (outcome, core) = step(core, block_item(&child), &verify).await;
+    let needs = Outcome::ParentPayloadUnverified {
+        parent_root: side_root,
+        parent_slot: 1,
+    };
+    assert_eq!(outcome, needs);
+    until_status(&fetch, side_root, DaStatus::Available).await;
+    let (outcome, core) = step(core, payload, &verify).await;
+    assert!(
+        matches!(outcome, Outcome::PayloadVerified { .. }),
+        "{outcome:?}"
+    );
+    let vote = LatestMessage {
+        slot: 1,
+        root: side_root,
+        payload_present: false,
+    };
+    let voters = post.validators.len() as u64;
+    let core = core.with_fork_choice(|store| {
+        (0..voters).for_each(|voter| set_latest_message(store, voter, vote));
+    });
+    let core = commit_all(core, &[&child], &verify).await;
+    assert_eq!(core.head().block_root, root(&child));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

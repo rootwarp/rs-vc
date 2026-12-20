@@ -7,13 +7,14 @@
 //!   is IGNOREd, a canonical one admitted up to the canonical headroom. The column writer
 //!   (`cl_chain_columns::ColumnWriter::open_with_budget`) enforces it for columns. A core that
 //!   [`crate::import::install::arm_core`] starts loads the caller's account and charges epoch
-//!   snapshots to states and fork-choice snapshots, and payload envelopes to envelopes. Blocks
-//!   and pending queues call
+//!   snapshots to states and fork-choice snapshots, payload envelopes to envelopes, and each block
+//!   to blocks. A block is never refused: only the floor stops the import. Pending queues call
 //!   [`Budget::admit`] when their writers land. Finalized data ([`Branch::Finalized`]) is never
 //!   refused and [`Budget::admit`] never charges it; the column writer counts each row above its
 //!   watermark, finalized or not, until the watermark passes it. The budget never deletes.
 //! - **What it does not bound**: the counters hold value lengths, which undercount the MDBX
-//!   pages behind them. The floor is what guards the volume.
+//!   pages behind them. The floor is what guards the volume. The caps hold for each env on its
+//!   own: the store env and the column env.
 //! - **Config** ([`DiskBudget`]): the `[chain.disk_budget]` table of `/etc/ethswarm/cl-chain.toml`
 //!   (a table of `[chain]`, cl-chain's own). A missing key is its compiled-in default; an
 //!   unknown key, or a per-type cap above the aggregate, fails the start.
@@ -27,11 +28,13 @@
 //!   `[max(GLOAS_FORK_EPOCH, current - compute_min_epochs_for_block_requests()), current]`; older
 //!   ones are prunable, the anchor's never ([`crate::persist::envelopes`]).
 //! - **Metrics** ([`BudgetMetrics`]): `chain_disk_budget_bytes{kind}`,
-//!   `chain_disk_budget_cap_bytes{kind}`, `chain_disk_budget_refusals_total{kind,branch}`,
+//!   `chain_disk_budget_cap_bytes{kind}`, each with `kind="aggregate"` for each `env`,
+//!   `chain_disk_budget_refusals_total{kind,branch}`,
 //!   `chain_disk_budget_reached`, `chain_disk_free_bytes`, `chain_disk_floor_reached`. Reaching
 //!   the budget or the floor, and leaving it, is logged once per transition.
 //!   `chain_disk_budget_reached` is a latch, not the state of the caps now
-//!   ([`Budget::reached`]).
+//!   ([`Budget::reached`]). [`FreePages`] has `chain_env_free_page_bytes{env}`: what is free in
+//!   the files, which `chain_disk_free_bytes` does not show.
 //!
 //! # Values
 //!
@@ -49,17 +52,27 @@
 //! | synchronous `statvfs` | before writes over 16 MiB, else once per slot |
 
 use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use cl_chain_columns::ColumnWriter;
+use libmdbx::ObjectLength;
 use network_config::{window, ChainConfig, ConfigError, ForkName};
 use prometheus_client::collector::Collector;
 use prometheus_client::encoding::{DescriptorEncoder, EncodeMetric};
-use prometheus_client::metrics::{counter::ConstCounter, gauge::ConstGauge, MetricType};
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::{ConstGauge, Gauge};
+use prometheus_client::metrics::{counter::ConstCounter, MetricType};
 use prometheus_client::registry::Registry;
 use serde::Deserialize;
+use store_schema::env::WriterEnv;
+use store_schema::keys::{decode_slot_root_key, slot_root_key, Root};
+use store_schema::tables::BLOCKS;
+use store_schema::txn::RwTxn;
+use store_schema::Error;
 
 pub use store_schema::budget::{
     decide, stored, Branch, Budget, Caps, Decision, Kind, Observer, Usage, KINDS,
@@ -463,6 +476,79 @@ pub fn keep_envelope(
         || slot / window.slots_per_epoch.max(1) >= start
 }
 
+/// Charges the block `root` at `slot`, of `bytes`, in `txn`, with no decision. Call it before the write
+/// of the block: one that is stored has its charge.
+///
+/// # Errors
+///
+/// The env's.
+pub(crate) fn charge_block(
+    txn: &RwTxn<'_>,
+    budget: &Budget,
+    slot: u64,
+    root: &Root,
+    bytes: u64,
+) -> Result<(), Error> {
+    let table = txn.open_table(Some(BLOCKS))?;
+    let stored = txn.get::<ObjectLength>(&table, &slot_root_key(slot, root))?;
+    if stored.is_none() {
+        budget.charge(txn, Kind::Blocks, bytes, 1)?;
+    }
+    Ok(())
+}
+
+/// Sets the counter of `kind` to the rows of `table` above `finalized_slot`. What it was does not
+/// matter: a finalized row was charged when it was written, and is not now.
+///
+/// # Errors
+///
+/// As [`each_row`].
+pub(crate) fn recount(
+    txn: &RwTxn<'_>,
+    budget: &Budget,
+    kind: Kind,
+    table: &'static str,
+    finalized_slot: u64,
+) -> Result<(), Error> {
+    let (mut bytes, mut items) = (0u64, 0u64);
+    each_row(txn, table, finalized_slot.saturating_add(1), |_, _, len| {
+        bytes = bytes.saturating_add(len);
+        items += 1;
+        ControlFlow::Continue(())
+    })?;
+    let was = stored(txn, kind)?.unwrap_or_default();
+    if (was.bytes, was.items) != (bytes, items) {
+        budget.release(txn, kind, was.bytes, was.items)?;
+        budget.charge(txn, kind, bytes, items)?;
+    }
+    Ok(())
+}
+
+/// Shows `visit` the slot, the block and the length of each row of `table` from the slot `from` up,
+/// until it breaks. The keys of `table` are `slot ‖ root`.
+///
+/// # Errors
+///
+/// The env's, or [`Error::Corrupt`] for a key that does not decode.
+pub(crate) fn each_row(
+    txn: &RwTxn<'_>,
+    table: &'static str,
+    from: u64,
+    mut visit: impl FnMut(u64, Root, u64) -> ControlFlow<()>,
+) -> Result<(), Error> {
+    let handle = txn.open_table(Some(table))?;
+    let mut cursor = txn.cursor(&handle)?;
+    let mut next = cursor.set_range::<Vec<u8>, ObjectLength>(&from.to_be_bytes())?;
+    while let Some((key, len)) = next {
+        let (slot, root) = decode_slot_root_key(&key).ok_or(Error::Corrupt { table })?;
+        if visit(slot, root, *len as u64).is_break() {
+            break;
+        }
+        next = cursor.next()?;
+    }
+    Ok(())
+}
+
 /// The budget's and the floor's metrics, read at each scrape ([`Collector`]).
 #[derive(Debug)]
 pub struct BudgetMetrics {
@@ -493,17 +579,75 @@ impl BudgetMetrics {
     }
 }
 
+/// `chain_env_free_page_bytes{env}`, the free pages in the file of the store env and of the column env.
+/// Each look reads the whole list of them, so it is not done at a scrape.
+#[derive(Clone, Debug)]
+pub struct FreePages {
+    store: Arc<WriterEnv>,
+    columns: Arc<ColumnWriter>,
+    bytes: Family<[(&'static str, &'static str); 1], Gauge<u64, AtomicU64>>,
+}
+
+impl FreePages {
+    /// Registers the gauge in `registry`. It has no value until the first [`Self::look`].
+    #[must_use]
+    pub fn register(
+        registry: &mut Registry,
+        store: Arc<WriterEnv>,
+        columns: Arc<ColumnWriter>,
+    ) -> Self {
+        let bytes = Family::default();
+        registry.register(
+            "chain_env_free_page_bytes",
+            "Free pages in the file of each env, which new rows use before the file grows",
+            bytes.clone(),
+        );
+        Self {
+            store,
+            columns,
+            bytes,
+        }
+    }
+
+    /// Reads the free pages of both envs. It blocks. A look that fails is logged and keeps the value.
+    pub fn look(&self) {
+        let store = self.store.free_page_bytes().map_err(|e| e.to_string());
+        let columns = self.columns.free_page_bytes().map_err(|e| e.to_string());
+        for (env, free) in [("store", store), ("columns", columns)] {
+            match free {
+                Ok(free) => {
+                    self.bytes.get_or_create(&[("env", env)]).set(free);
+                }
+                Err(error) => tracing::warn!(env, error, "the free pages are not read"),
+            }
+        }
+    }
+
+    /// Looks once every `every` (a slot) until the future is dropped.
+    pub async fn run(self, every: Duration) {
+        let mut ticks = tokio::time::interval(every);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            let pages = self.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || pages.look()).await {
+                tracing::warn!(%error, "the look at the free pages failed");
+            }
+        }
+    }
+}
+
 /// One gauge with no label.
 fn gauge(encoder: &mut DescriptorEncoder, name: &str, help: &str, value: u64) -> std::fmt::Result {
     ConstGauge::new(value).encode(encoder.encode_descriptor(name, help, None, MetricType::Gauge)?)
 }
 
 /// One gauge per label set.
-fn gauges<const N: usize>(
+fn gauges(
     encoder: &mut DescriptorEncoder,
     name: &str,
     help: &str,
-    series: &[([(&'static str, &'static str); N], u64)],
+    series: &[(Vec<(&'static str, &'static str)>, u64)],
 ) -> std::fmt::Result {
     let mut metric = encoder.encode_descriptor(name, help, None, MetricType::Gauge)?;
     for (labels, value) in series {
@@ -516,13 +660,23 @@ impl Collector for BudgetMetrics {
     fn encode(&self, mut encoder: DescriptorEncoder) -> std::fmt::Result {
         let budget = &self.budget;
         let caps = budget.caps();
-        let mut used = vec![([("kind", "aggregate")], budget.total())];
-        let mut capped = vec![([("kind", "aggregate")], caps.aggregate)];
+        // The aggregate holds for each env: the column env has the columns, the store env the rest.
+        let columns = budget.used(Kind::Columns).bytes;
+        let store = (Kind::ALL.iter().filter(|kind| **kind != Kind::Columns))
+            .fold(0_u64, |sum, kind| {
+                sum.saturating_add(budget.used(*kind).bytes)
+            });
+        let of_env = |env| vec![("kind", "aggregate"), ("env", env)];
+        let mut used = vec![(of_env("store"), store), (of_env("columns"), columns)];
+        let mut capped = vec![
+            (of_env("store"), caps.aggregate),
+            (of_env("columns"), caps.aggregate),
+        ];
         let mut refusals = Vec::new();
         for kind in Kind::ALL {
-            used.push(([("kind", kind.name())], budget.used(kind).bytes));
+            used.push((vec![("kind", kind.name())], budget.used(kind).bytes));
             if let Some(cap) = caps.bytes[kind as usize] {
-                capped.push(([("kind", kind.name())], cap));
+                capped.push((vec![("kind", kind.name())], cap));
             }
             for branch in [Branch::Canonical, Branch::Side] {
                 let labels = [("kind", kind.name()), ("branch", branch.name())];
@@ -533,13 +687,13 @@ impl Collector for BudgetMetrics {
         gauges(
             e,
             "chain_disk_budget_bytes",
-            "Unfinalized bytes stored, by kind",
+            "Unfinalized bytes stored, by kind, and together for each env",
             &used,
         )?;
         gauges(
             e,
             "chain_disk_budget_cap_bytes",
-            "Disk budget caps, by kind",
+            "Disk budget caps, by kind, and together for each env",
             &capped,
         )?;
         let help = "Unfinalized writes the disk budget ignored, by kind and branch";
@@ -577,5 +731,122 @@ impl Collector for BudgetMetrics {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::core::ChainCore;
+    use crate::persist::verdict_frame::{
+        chained, child, clock_at, drive_and, restart, root_at, tip_root,
+    };
+    use crate::testing::Spec;
+    use store_schema::{blocks, txn};
+    use tree_hash::TreeHash;
+
+    /// What `blocks` has above `slot`.
+    fn blocks_above(env: &WriterEnv, slot: u64) -> Usage {
+        let mut usage = Usage::default();
+        let txn = txn::begin(env).unwrap();
+        each_row(&txn, BLOCKS, slot + 1, |_, _, len| {
+            usage.bytes += len;
+            usage.items += 1;
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        usage
+    }
+
+    fn used(core: &ChainCore<Spec>) -> Usage {
+        core.disk_budget_for_test().used(Kind::Blocks)
+    }
+
+    /// Each block of an import is charged one time, also if its write comes again. A restart loads the
+    /// counter.
+    #[test]
+    fn an_imported_block_is_charged_one_time() {
+        let mut want = Usage::default();
+        let chain = drive_and(chained(&[8, 9], false, None), |core, millis, _| {
+            let env = core.writer_env_for_test();
+            assert_eq!(used(core).items, 2);
+            assert_eq!(used(core), blocks_above(&env, 0));
+            let config = clock_at(millis, 10);
+            let (next, mut post) = child(core, 10, 9, &config);
+            core.import_prepared_for_test(&next, &post, 9, None)
+                .unwrap();
+            want = blocks_above(&env, 0);
+            assert_eq!(want.items, 3);
+            assert_eq!(used(core), want);
+            let root = next.message.tree_hash_root();
+            core.keep_for_test(&next, root, &mut post, 9).unwrap();
+            assert_eq!(used(core), want);
+        });
+        assert_eq!(used(&restart(&chain)), want);
+    }
+
+    /// The import that moves finality takes the finalized blocks off the counter.
+    #[test]
+    fn a_finalized_block_leaves_the_counter() {
+        let spec = chained(&[8, 9, 16, 17], false, Some((16, 8)));
+        drive_and(spec, |core, _, _| {
+            let env = core.writer_env_for_test();
+            assert_eq!(blocks_above(&env, 0).items, 4);
+            assert_eq!(used(core).items, 3);
+            assert_eq!(used(core), blocks_above(&env, 8));
+        });
+    }
+
+    /// With no room in the budget a block is still stored and charged. Then another kind has no room.
+    #[test]
+    fn the_budget_never_refuses_a_block_and_the_other_kinds_get_less_room() {
+        drive_and(chained(&[8, 9], false, None), |core, millis, _| {
+            let env = core.writer_env_for_test();
+            let before = used(core);
+            core.set_disk_budget_for_test(Arc::new(Budget::new(Caps {
+                aggregate: before.bytes,
+                ..Caps::unlimited()
+            })));
+            let config = clock_at(millis, 10);
+            let (next, post) = child(core, 10, 9, &config);
+            core.import_prepared_for_test(&next, &post, 9, None)
+                .unwrap();
+            assert_eq!(
+                root_at(core.fork_choice_store(), 10),
+                next.message.tree_hash_root()
+            );
+            let root = tip_root(core.fork_choice_store());
+            let seen = env.begin_ro_txn().unwrap();
+            assert!(blocks::stored(&seen, &root.0).unwrap().is_some());
+            drop(seen);
+            let budget = core.disk_budget_for_test();
+            assert!(budget.used(Kind::Blocks).bytes > before.bytes);
+            for branch in [Branch::Canonical, Branch::Side] {
+                assert_eq!(budget.refusals(Kind::Blocks, branch), 0);
+                let txn = txn::begin(&env).unwrap();
+                let states = budget.admit(&txn, Kind::States, branch, 1, 1).unwrap();
+                assert_eq!(states, Decision::Ignore, "{branch:?}");
+            }
+        });
+    }
+
+    /// A commit that fails leaves no charge. The counter of the columns, which are in another env, stays.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_failed_import_leaves_the_counters() {
+        drive_and(chained(&[8, 9], false, None), |core, millis, _| {
+            let before = used(core);
+            let columns = Usage { bytes: 7, items: 1 };
+            core.disk_budget_for_test().set(Kind::Columns, columns);
+            core.fail_before_commit(|| true);
+            let config = clock_at(millis, 10);
+            let (next, post) = child(core, 10, 9, &config);
+            core.import_prepared_for_test(&next, &post, 9, None)
+                .unwrap_err();
+            assert_eq!(used(core), before);
+            let budget = core.disk_budget_for_test();
+            assert_eq!(budget.used(Kind::Columns), columns);
+        });
     }
 }

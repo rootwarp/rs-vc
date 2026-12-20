@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use cl_chain::persist::budget::{
     keep_envelope, stored, BudgetMetrics, DiskBudget, EnvelopeWindow, FloorError, FloorWatcher,
-    FsSpace, FsStats, Statvfs, GIB, MIB,
+    FreePages, FsSpace, FsStats, Statvfs, GIB, MIB,
 };
 use cl_chain::persist::budget::{Branch, Budget, Caps, Decision, Kind, Usage, KINDS};
 use cl_chain::service::{settings, ChainSettings, SettingsError, CHAIN_SERVICE, NODE_CALLERS};
@@ -438,6 +438,9 @@ fn the_column_writer_refuses_a_side_branch_column_at_the_budget() {
             items: 6
         }
     );
+    // The other env of the node charges the same account.
+    let states = Usage { bytes: 9, items: 1 };
+    writer.budget().set(Kind::States, states);
     let err = write(&writer, 3, 3, Branch::Side, 1).unwrap_err();
     assert!(
         matches!(
@@ -448,6 +451,7 @@ fn the_column_writer_refuses_a_side_branch_column_at_the_budget() {
         ),
         "{err}"
     );
+    assert_eq!(writer.budget().used(Kind::States), states);
     assert_eq!(writer.reader().columns_for_root(&root(3)).unwrap(), vec![]);
     assert_eq!(writer.reader().slot_of(&root(3)).unwrap(), None);
     assert_eq!(writer.reader().column_count().unwrap(), 6);
@@ -861,6 +865,9 @@ fn the_metrics_follow_the_budget_and_the_floor() {
     );
     write(&writer, 1, 1, Branch::Canonical, 6).unwrap();
     assert!(write(&writer, 2, 2, Branch::Side, 1).is_err());
+    for (kind, bytes) in [(Kind::Blocks, 70), (Kind::Envelopes, 5)] {
+        writer.budget().set(kind, Usage { bytes, items: 1 });
+    }
     watcher.tick().unwrap();
     let scrape = || {
         let mut text = String::new();
@@ -870,10 +877,12 @@ fn the_metrics_follow_the_budget_and_the_floor() {
     let text = scrape();
     for line in [
         "chain_disk_budget_bytes{kind=\"columns\"} 600",
-        "chain_disk_budget_bytes{kind=\"aggregate\"} 600",
+        "chain_disk_budget_bytes{kind=\"aggregate\",env=\"columns\"} 600",
+        "chain_disk_budget_bytes{kind=\"aggregate\",env=\"store\"} 75",
         "chain_disk_budget_bytes{kind=\"states\"} 0",
         "chain_disk_budget_cap_bytes{kind=\"columns\"} 600",
-        "chain_disk_budget_cap_bytes{kind=\"aggregate\"} 1000",
+        "chain_disk_budget_cap_bytes{kind=\"aggregate\",env=\"columns\"} 1000",
+        "chain_disk_budget_cap_bytes{kind=\"aggregate\",env=\"store\"} 1000",
         "chain_disk_budget_refusals_total{kind=\"columns\",branch=\"side\"} 1",
         "chain_disk_budget_refusals_total{kind=\"columns\",branch=\"canonical\"} 0",
         "# HELP chain_disk_budget_reached Latch: 1 from a write the disk budget refused until \
@@ -888,4 +897,36 @@ fn the_metrics_follow_the_budget_and_the_floor() {
     fs.set(GIB, 100 * GIB);
     watcher.tick().unwrap();
     assert!(scrape().contains("chain_disk_floor_reached 1"));
+}
+
+/// The columns that finality prunes become free pages of the column env, and the gauge shows them. Those of
+/// the store env have a series of their own.
+#[test]
+fn the_free_pages_of_each_env_are_a_metric() {
+    let (store, columns) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let env = Arc::new(stamped_env(store.path()));
+    let writer = Arc::new(writer(columns.path(), Caps::unlimited()));
+    let mut registry = Registry::default();
+    let pages = FreePages::register(&mut registry, Arc::clone(&env), Arc::clone(&writer));
+    let free = |name: &str| -> u64 {
+        pages.look();
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
+        let series = format!("chain_env_free_page_bytes{{env=\"{name}\"}} ");
+        let line = text.lines().find_map(|line| line.strip_prefix(&series));
+        line.unwrap_or_else(|| panic!("{series} in\n{text}"))
+            .parse()
+            .unwrap()
+    };
+    let big = vec![1u8; MIB as usize];
+    let rows: Vec<Column<'_>> = (0..4).map(|index| Column { index, ssz: &big }).collect();
+    writer
+        .write_block_columns_on(1, &root(1), BlockLink::Gap, Branch::Canonical, &rows)
+        .unwrap();
+    write(&writer, 2, 2, Branch::Canonical, 1).unwrap();
+    assert!(free("columns") < MIB);
+    writer.prune_finalized(1).unwrap();
+    assert_eq!(writer.reader().column_count().unwrap(), 1);
+    assert!(free("columns") > 3 * MIB);
+    assert!(free("store") < MIB);
 }

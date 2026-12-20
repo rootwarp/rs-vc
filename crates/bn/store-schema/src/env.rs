@@ -160,6 +160,11 @@ impl WriterEnv {
         Ok(RoTxn(self.env().begin_ro_txn()?))
     }
 
+    /// [`free_page_bytes`] of the env.
+    pub fn free_page_bytes(&self) -> Result<u64> {
+        free_page_bytes(self.env())
+    }
+
     /// A write transaction of the env, inside this crate; outside it, [`txn::begin`]. It
     /// commits only through [`txn::commit`].
     pub(crate) fn begin_rw_txn(&self) -> Result<RwTxn<'_>> {
@@ -342,6 +347,15 @@ pub fn open_reader(path: &Path) -> Result<Env> {
     Ok(env)
 }
 
+/// The bytes of the free pages in the file of `env`. A row that is deleted gives its pages to this
+/// list, and new rows take them from it. The file itself does not get smaller for them.
+///
+/// It reads the whole list, so it can block on the disk.
+pub fn free_page_bytes(env: &Env) -> Result<u64> {
+    let pages = env.freelist()? as u64;
+    Ok(pages.saturating_mul(u64::from(env.stat()?.page_size())))
+}
+
 /// A read transaction of an env [`open_reader`] opened. The caller holds the env already; the
 /// [`RoTxn`] adds no way back to it.
 pub fn begin_reader_txn(env: &Env) -> Result<RoTxn<'_>> {
@@ -514,6 +528,7 @@ fn is_eagain(err: &libmdbx::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libmdbx::WriteFlags;
 
     // Errno that `is_eagain` treats as EAGAIN / EWOULDBLOCK on this platform.
     // Linux uses 11. macOS uses 35. Both map to `ErrorKind::WouldBlock`.
@@ -527,6 +542,32 @@ mod tests {
 
     fn pace() -> WriterLockPace {
         WriterLockPace { attempts: WRITER_LOCK_ATTEMPTS, interval: Duration::ZERO }
+    }
+
+    /// A deleted row goes to the free pages, and the file keeps its size.
+    #[test]
+    fn the_pages_of_a_deleted_row_are_free_pages_of_the_file() {
+        const ROW: usize = 8 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let env = open_writer(dir.path(), WriterOptions { max_size: MIN_MAX_SIZE }).unwrap();
+        let write = |key: &[u8], value: Option<&[u8]>| {
+            let txn = env.env().begin_rw_txn().unwrap();
+            let table = txn.open_table(Some(COLUMNS)).unwrap();
+            match value {
+                Some(value) => txn.put(&table, key, value, WriteFlags::UPSERT).unwrap(),
+                None => assert!(txn.del(&table, key, None).unwrap()),
+            }
+            txn.commit().unwrap();
+        };
+        let size = || std::fs::metadata(dir.path().join("mdbx.dat")).unwrap().len();
+        write(b"a", Some(&vec![1u8; ROW]));
+        write(b"b", Some(&[2]));
+        let (full, before) = (size(), env.free_page_bytes().unwrap());
+        assert!(before < ROW as u64, "{before}");
+        write(b"a", None);
+        let free = env.free_page_bytes().unwrap();
+        assert!(free >= ROW as u64, "{free}");
+        assert_eq!(size(), full);
     }
 
     #[test]

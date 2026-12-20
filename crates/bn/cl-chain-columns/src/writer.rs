@@ -255,7 +255,7 @@ impl ColumnWriter {
     }
 
     /// [`Self::open_with`], the unfinalized column writes admitted and charged by `budget`
-    /// ([`store_schema::budget`]), its counters loaded from the env. [`Self::open`] and
+    /// ([`store_schema::budget`]), its columns counter loaded from the env. [`Self::open`] and
     /// [`Self::open_with`] count with no cap ([`Caps::unlimited`]). Blocks the same way.
     ///
     /// The columns counter is the bytes and rows of the columns above the finalized-slot
@@ -290,8 +290,8 @@ impl ColumnWriter {
         &self.budget
     }
 
-    /// Mirrors the env's counters into the budget: at open, and after a write transaction that
-    /// did not commit.
+    /// Mirrors the env's columns counter into the budget: at open, and after a write transaction
+    /// that did not commit. The counters of the other kinds can be those of another env.
     fn reload_budget(self) -> Result<Self> {
         self.load_budget()?;
         Ok(self)
@@ -299,9 +299,14 @@ impl ColumnWriter {
 
     fn load_budget(&self) -> Result<()> {
         let txn = self.reader.db.begin_ro_txn()?;
-        self.budget.load(&txn)?;
         self.budget.set(Kind::Columns, column_usage(&txn)?.0);
         Ok(())
+    }
+
+    /// The bytes of the free pages in the file of the env
+    /// ([`store_schema::env::free_page_bytes`]). It can block on the disk.
+    pub fn free_page_bytes(&self) -> Result<u64> {
+        self.reader.db.free_page_bytes()
     }
 
     /// Read access through the writer's own env.

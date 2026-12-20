@@ -2,7 +2,7 @@
 //! ([`super`] has the order of an import, and what a crash leaves).
 
 use super::base::BaseWriter;
-use crate::persist::budget::{Branch, Budget};
+use crate::persist::budget::{charge_block, recount, stored, Branch, Budget, Kind};
 use crate::persist::confirmed_root;
 use crate::persist::deposit_verdicts;
 use crate::persist::durable::{ElStatus, FileSet, ImportRecord, PayloadStatus};
@@ -20,6 +20,7 @@ use store_schema::backfill::{self, HashedBlock};
 use store_schema::blocks;
 use store_schema::env::WriterEnv;
 use store_schema::stamp::{self, Stamp};
+use store_schema::tables::BLOCKS;
 use store_schema::txn::{self, Update};
 
 /// The time from the start of a write of the restart base that fails to the next one \[est\]: 8 slots.
@@ -97,7 +98,7 @@ pub(crate) struct EpochSnap<'a, E: EthSpec> {
     pub slots_per_epoch: u64,
     /// Canonical or side, as the caller knows it. Finalized is never charged.
     pub branch: Branch,
-    /// Charged the compressed size of a new snapshot.
+    /// Charged the compressed size of a new snapshot, and the block.
     pub budget: &'a Budget,
     /// The fork-choice store's finalized epoch. A move past the last prune runs retention.
     pub finalized_epoch: u64,
@@ -147,10 +148,16 @@ struct Disk {
 
 impl Disk {
     /// Sets the counters of `budget` to what is on disk, after a transaction that did not commit:
-    /// `admit` mirrors a charge before the commit.
+    /// `admit` mirrors a charge before the commit. The columns are in an env of their own, so their
+    /// counter stays.
     fn reload(&self, budget: &Budget) {
-        if let Ok(seen) = self.env.begin_ro_txn() {
-            let _ = budget.load(&seen);
+        let Ok(seen) = self.env.begin_ro_txn() else {
+            return;
+        };
+        for kind in Kind::ALL.into_iter().filter(|kind| *kind != Kind::Columns) {
+            if let Ok(usage) = stored(&seen, kind) {
+                budget.set(kind, usage.unwrap_or_default());
+            }
         }
     }
 }
@@ -349,10 +356,11 @@ impl ImportStore {
     /// replays the block with them ([`deposit_verdicts`]).
     ///
     /// The verdicts, the snapshot and the block share one transaction. A budget IGNORE skips the
-    /// snapshot and still commits the block. Dropping the transaction, or the test hook stopping it, leaves
-    /// neither. The stamp stays `Update::Carry`. Finality is the fork-choice epoch in `snap`:
-    /// the prune runs in this transaction when that epoch moves, and `pruned_through` advances
-    /// only after the commit. The prune keeps the snapshot at or before the block named by
+    /// snapshot and still commits the block, which is charged and never refused. Dropping the
+    /// transaction, or the test hook stopping it, leaves neither. The stamp stays `Update::Carry`.
+    ///
+    /// Finality is the fork-choice epoch in `snap`: the prune runs in this transaction when that
+    /// epoch moves, and `pruned_through` advances only after the commit. The prune keeps the snapshot at or before the block named by
     /// `snap.checkpoint_epoch`, which is earlier than the checkpoint epoch when that epoch is empty.
     pub(crate) fn write_block_with<E: EthSpec>(
         &mut self,
@@ -367,7 +375,12 @@ impl ImportStore {
         let wrote = (|| -> Result<Wrote, StoreError> {
             // Each row of the import goes into this one transaction.
             let txn = txn::begin(&disk.env)?;
-            let (slot, root) = blocks::put::<E>(&txn, &disk.schedule, &block.as_ssz_bytes())?;
+            let ssz = block.as_ssz_bytes();
+            if let Some(snap) = &snap {
+                let (slot, len) = (block.message.slot, ssz.len() as u64);
+                charge_block(&txn, snap.budget, slot, &block_root.0, len)?;
+            }
+            let (slot, root) = blocks::put::<E>(&txn, &disk.schedule, &ssz)?;
             if root != block_root.0 {
                 return Err(StoreError::OtherRoot {
                     stored: Root::from(root),
@@ -402,6 +415,9 @@ impl ImportStore {
                 }
                 if let Some(retain) = &snap.envelopes {
                     let (schedule, budget) = (&disk.schedule, snap.budget);
+                    if finality_moved {
+                        recount(&txn, budget, Kind::Blocks, BLOCKS, retain.finalized_slot)?;
+                    }
                     envelopes::prune::<E>(&txn, schedule, budget, retain, finality_moved)?;
                 }
             }

@@ -22,17 +22,19 @@ use std::ops::ControlFlow;
 
 use consensus_types::forked::fork_at_slot;
 use consensus_types::{EthSpec, ForkName, ForkSchedule};
-use libmdbx::{ObjectLength, WriteFlags};
+use libmdbx::WriteFlags;
 use network_config::ChainConfig;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
 use prometheus_client::registry::Registry;
-use store_schema::keys::{decode_slot_root_key, slot_root_key, Root, ENVELOPES_SETTLED_KEY};
+use store_schema::keys::{slot_root_key, Root, ENVELOPES_SETTLED_KEY};
 use store_schema::tables::{BLOCKS, ENVELOPES, META};
 use store_schema::txn::RwTxn;
 use store_schema::{blocks, envelopes, finalized, stamp, Error};
 
-use crate::persist::budget::{keep_envelope, stored, Branch, Budget, EnvelopeWindow, Kind};
+use crate::persist::budget::{
+    each_row, keep_envelope, recount, Branch, Budget, EnvelopeWindow, Kind,
+};
 
 /// The most blocks whose payloads one prune settles \[est\]. It reads the bid of each, on the core
 /// thread. A finality that comes back after two weeks has 100,800 blocks, which take 394 imports. A
@@ -183,7 +185,13 @@ pub fn prune<E: EthSpec>(
     finality_moved: bool,
 ) -> Result<(), Error> {
     if finality_moved {
-        recount(txn, budget, retain.finalized_slot)?;
+        recount(
+            txn,
+            budget,
+            Kind::Envelopes,
+            ENVELOPES,
+            retain.finalized_slot,
+        )?;
     }
     settle::<E>(txn, schedule)?;
     delete(txn, &expired(txn, retain)?)
@@ -203,13 +211,18 @@ pub fn drop_unverified(
     verified: impl Fn(&Root) -> bool,
 ) -> Result<u64, Error> {
     let (mut rows, mut bytes) = (Vec::new(), 0u64);
-    each(txn, finalized.saturating_add(1), |slot, root, len| {
-        if !verified(&root) {
-            rows.push((slot, root));
-            bytes = bytes.saturating_add(len);
-        }
-        ControlFlow::Continue(())
-    })?;
+    each_row(
+        txn,
+        ENVELOPES,
+        finalized.saturating_add(1),
+        |slot, root, len| {
+            if !verified(&root) {
+                rows.push((slot, root));
+                bytes = bytes.saturating_add(len);
+            }
+            ControlFlow::Continue(())
+        },
+    )?;
     let items = rows.len() as u64;
     delete(txn, &rows)?;
     if let Some(budget) = budget.filter(|_| items > 0) {
@@ -272,7 +285,7 @@ fn settle<E: EthSpec>(txn: &RwTxn<'_>, schedule: &ForkSchedule) -> Result<(), Er
         })
     })?;
     let mut unused = Vec::new();
-    each(txn, from, |slot, root, _| {
+    each_row(txn, ENVELOPES, from, |slot, root, _| {
         if slot >= to {
             return ControlFlow::Break(());
         }
@@ -295,7 +308,7 @@ fn settle<E: EthSpec>(txn: &RwTxn<'_>, schedule: &ForkSchedule) -> Result<(), Er
 /// The oldest rows that are out of the serve window, at most [`MAX_EXPIRED_PER_PRUNE`].
 fn expired(txn: &RwTxn<'_>, retain: &Retain<'_>) -> Result<Vec<(u64, Root)>, Error> {
     let mut rows = Vec::new();
-    each(txn, 0, |slot, root, _| {
+    each_row(txn, ENVELOPES, 0, |slot, root, _| {
         if !keep_envelope(
             slot,
             retain.finalized_slot,
@@ -313,43 +326,6 @@ fn expired(txn: &RwTxn<'_>, retain: &Retain<'_>) -> Result<Vec<(u64, Root)>, Err
         ControlFlow::Continue(())
     })?;
     Ok(rows)
-}
-
-/// Sets the counter to the rows above `finalized_slot`. What it was does not matter: a finalized row
-/// was charged when it was written, and is not now.
-fn recount(txn: &RwTxn<'_>, budget: &Budget, finalized_slot: u64) -> Result<(), Error> {
-    let (mut bytes, mut items) = (0u64, 0u64);
-    each(txn, finalized_slot.saturating_add(1), |_, _, len| {
-        bytes = bytes.saturating_add(len);
-        items += 1;
-        ControlFlow::Continue(())
-    })?;
-    let was = stored(txn, Kind::Envelopes)?.unwrap_or_default();
-    if (was.bytes, was.items) != (bytes, items) {
-        budget.release(txn, Kind::Envelopes, was.bytes, was.items)?;
-        budget.charge(txn, Kind::Envelopes, bytes, items)?;
-    }
-    Ok(())
-}
-
-/// Shows `visit` the slot, the block and the length of each row from the slot `from` up, until it
-/// breaks.
-fn each(
-    txn: &RwTxn<'_>,
-    from: u64,
-    mut visit: impl FnMut(u64, Root, u64) -> ControlFlow<()>,
-) -> Result<(), Error> {
-    let table = txn.open_table(Some(ENVELOPES))?;
-    let mut cursor = txn.cursor(&table)?;
-    let mut next = cursor.set_range::<Vec<u8>, ObjectLength>(&from.to_be_bytes())?;
-    while let Some((key, len)) = next {
-        let (slot, root) = decode_slot_root_key(&key).ok_or(Error::Corrupt { table: ENVELOPES })?;
-        if visit(slot, root, *len as u64).is_break() {
-            break;
-        }
-        next = cursor.next()?;
-    }
-    Ok(())
 }
 
 fn delete(txn: &RwTxn<'_>, rows: &[(u64, Root)]) -> Result<(), Error> {
@@ -414,7 +390,7 @@ mod tests {
 
     use super::*;
     use crate::core::{ChainCore, Outcome as CoreOutcome};
-    use crate::persist::budget::{Caps, Usage, KINDS};
+    use crate::persist::budget::{stored, Caps, Usage, KINDS};
     use crate::persist::verdict_frame::{
         chained, child, clock_at, drive_and, produce, restart, root_at, tip_root, Drive, Driven,
     };
@@ -489,7 +465,7 @@ mod tests {
 
     fn rows(txn: &RwTxn<'_>) -> Vec<(u64, Root)> {
         let mut rows = Vec::new();
-        each(txn, 0, |slot, root, _| {
+        each_row(txn, ENVELOPES, 0, |slot, root, _| {
             rows.push((slot, root));
             ControlFlow::Continue(())
         })
