@@ -27,11 +27,11 @@
 //!
 //! The snapshot has no block bodies and no states. Those come from `blocks`, from the
 //! snappy `states` rows, and from the files of the restart base and of the operator anchor. Only a
-//! block that opens an epoch has a `states` row. The state of another block is rebuilt: the stored
-//! blocks after the nearest row are replayed on it. The anchor, the justified block, the parent of
-//! each replayed import, the head, and each block of the newest
-//! three epochs of the snapshot get a state that way. With normal finality these are all its
-//! blocks. A chain that does not finalize has older ones, and they stay without a state.
+//! block that opens an epoch has a `states` row. The restore installs those rows and the files of
+//! the bases. It rebuilds only the states that fork choice and the replay read: the anchor, the
+//! justified block, each block of the current epoch, the parent and the attestation targets of
+//! each replayed import, and the head. Another block without a state stays without one until the
+//! core rebuilds it at the first use (`rebuild_missing_state`).
 //!
 //! A replay asks no cl-verify and waits for none. An invalid deposit signature does not make a block
 //! invalid, so the replay skips the same deposits as the live import: it reads the verdicts that the
@@ -47,6 +47,7 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::fmt::Display;
+use std::time::Instant;
 
 use consensus_types::forked::SignedBeaconBlock as ForkedBlock;
 use consensus_types::gloas::{BeaconBlock, BeaconState, Checkpoint, SignedBeaconBlock};
@@ -78,7 +79,44 @@ use tree_hash::TreeHash;
 use crate::core::{Committees, Votes};
 use crate::import::block::Aggregator;
 use crate::persist::deposit_verdicts;
-use crate::persist::durable::{Base, BaseKind, ElStatus, FileSet, ImportRecord};
+use crate::persist::durable::{Base, BaseKind, ElStatus, FileReads, FileSet, ImportRecord};
+
+/// The durable files a state rebuild reads. The core does not open a second [`FileSet`].
+pub(crate) trait StateFiles {
+    /// The base CURRENT names, or `None` before the first anchor.
+    fn current_base(&self) -> Result<Option<Base>, crate::persist::durable::Error>;
+    /// The SSZ of the state in `anchor-<root>/`.
+    fn anchor_state(
+        &self,
+        root: [u8; 32],
+    ) -> Result<Option<Vec<u8>>, crate::persist::durable::Error>;
+}
+
+impl StateFiles for FileSet {
+    fn current_base(&self) -> Result<Option<Base>, crate::persist::durable::Error> {
+        FileSet::current_base(self)
+    }
+
+    fn anchor_state(
+        &self,
+        root: [u8; 32],
+    ) -> Result<Option<Vec<u8>>, crate::persist::durable::Error> {
+        FileSet::anchor_state(self, root)
+    }
+}
+
+impl StateFiles for FileReads {
+    fn current_base(&self) -> Result<Option<Base>, crate::persist::durable::Error> {
+        FileReads::current_base(self)
+    }
+
+    fn anchor_state(
+        &self,
+        root: [u8; 32],
+    ) -> Result<Option<Vec<u8>>, crate::persist::durable::Error> {
+        FileReads::anchor_state(self, root)
+    }
+}
 use crate::persist::state_snapshot::{self, DecodeError};
 
 /// What startup should do with the anchor store.
@@ -114,6 +152,10 @@ pub(crate) struct CaughtUp {
     pub replayed_to: Option<u64>,
     /// Payload verdicts applied to `store`.
     pub payloads: Vec<PayloadNote>,
+    /// States rebuilt while the imports after the base replayed.
+    pub rebuilt_states: u64,
+    /// Transitions that those rebuilds ran.
+    pub rebuilt_transitions: u64,
 }
 
 /// `chain_fc_restore_*`. Epoch 0 is a real snapshot, so a missing epoch stays unset.
@@ -131,6 +173,12 @@ pub struct RestoreStats {
     pub fallbacks: u64,
     /// The [`Self::fallbacks`] whose cause was a corrupt stored state. Any is worth an alert.
     pub corrupt_states: u64,
+    /// States that the restore rebuilt by running stored blocks, because they had no row.
+    pub rebuilt_states: u64,
+    /// Transitions that those rebuilds ran.
+    pub rebuilt_transitions: u64,
+    /// The time of `install_states`, in milliseconds.
+    pub install_states_ms: u64,
 }
 
 impl RestoreStats {
@@ -209,6 +257,8 @@ pub fn restore_latest<E: Preset>(
         before: Root::from(base.before),
         base: Some(&base),
         progress,
+        rebuilt: Cell::new(0),
+        transitions: Cell::new(0),
     };
     disk.check_base::<E>(&base)?;
     if rows.is_empty() {
@@ -242,6 +292,9 @@ pub fn restore_latest<E: Preset>(
                         replayed_to_slot: Some(done.replayed.last().copied().unwrap_or(done.tip)),
                         fallbacks,
                         corrupt_states,
+                        rebuilt_states: done.rebuilt_states,
+                        rebuilt_transitions: done.rebuilt_transitions,
+                        install_states_ms: done.install_states_ms,
                     },
                     payloads: done.payloads,
                 });
@@ -258,6 +311,9 @@ pub fn restore_latest<E: Preset>(
         stats: RestoreStats {
             fallbacks,
             corrupt_states,
+            rebuilt_states: 0,
+            rebuilt_transitions: 0,
+            install_states_ms: 0,
             ..RestoreStats::default()
         },
         payloads: Vec::new(),
@@ -294,6 +350,8 @@ pub(crate) fn catch_up<E: Preset>(
         before: Root::from(before),
         base: None,
         progress,
+        rebuilt: Cell::new(0),
+        transitions: Cell::new(0),
     };
     let (replayed, payloads) =
         tick_and_replay(&disk, store, &records, now, tip).map_err(|refusal| match refusal {
@@ -305,6 +363,86 @@ pub(crate) fn catch_up<E: Preset>(
         replayed_from: replayed.first().copied(),
         replayed_to: replayed.last().copied(),
         payloads,
+        rebuilt_states: disk.rebuilt.get(),
+        rebuilt_transitions: disk.transitions.get(),
+    })
+}
+
+/// Rebuilds the post-state of block `root` from the nearest stored state, and installs it.
+///
+/// A block that already has a state, or that the store does not hold, is left as it is.
+/// The walk is the one of a restore: at most one epoch of blocks while each epoch has a row.
+///
+/// # Errors
+///
+/// The disk could not be read, a stored state is corrupt, or a stored block did not replay.
+pub(crate) fn rebuild_missing_state<E: Preset>(
+    env: &WriterEnv,
+    files: &FileSet,
+    schedule: &ForkSchedule,
+    config: &ChainConfig,
+    store: &mut Store<E>,
+    root: Root,
+) -> Result<(), String> {
+    if store.block_state(root).is_some() || store.block(root).is_none() {
+        return Ok(());
+    }
+    let Some(base) = files.current_base().map_err(|err| err.to_string())? else {
+        return Err("no durable anchor".into());
+    };
+    let txn = env.begin_ro_txn().map_err(|err| err.to_string())?;
+    let disk = Disk {
+        txn: &txn,
+        schedule,
+        config,
+        files,
+        operator: Root::from(base.anchor.root),
+        before: Root::from(base.before),
+        base: Some(&base),
+        progress: &|| (),
+        rebuilt: Cell::new(0),
+        transitions: Cell::new(0),
+    };
+    disk.ensure_state(store, root)
+        .map_err(|refusal| match refusal {
+            Refusal::Startup(err) => err.to_string(),
+            Refusal::CorruptState(err) => err.to_string(),
+            Refusal::Unusable(why) | Refusal::NotReplayed(why) => why,
+        })
+}
+
+/// The post-states of the walk to `root`, from the nearest stored state. The core installs them.
+///
+/// # Errors
+///
+/// The disk could not be read, a stored state is corrupt, or a stored block did not replay.
+pub(crate) fn rebuild_walk<E: Preset>(
+    env: &WriterEnv,
+    files: &dyn StateFiles,
+    schedule: &ForkSchedule,
+    config: &ChainConfig,
+    root: Root,
+) -> Result<Vec<(Root, BeaconState<E>)>, String> {
+    let Some(base) = files.current_base().map_err(|err| err.to_string())? else {
+        return Err("no durable anchor".into());
+    };
+    let txn = env.begin_ro_txn().map_err(|err| err.to_string())?;
+    let disk = Disk {
+        txn: &txn,
+        schedule,
+        config,
+        files,
+        operator: Root::from(base.anchor.root),
+        before: Root::from(base.before),
+        base: Some(&base),
+        progress: &|| (),
+        rebuilt: Cell::new(0),
+        transitions: Cell::new(0),
+    };
+    disk.walked(root).map_err(|refusal| match refusal {
+        Refusal::Startup(err) => err.to_string(),
+        Refusal::CorruptState(err) => err.to_string(),
+        Refusal::Unusable(why) | Refusal::NotReplayed(why) => why,
     })
 }
 
@@ -353,6 +491,9 @@ struct Done<E: Preset> {
     replayed: Vec<u64>,
     tip: u64,
     payloads: Vec<PayloadNote>,
+    rebuilt_states: u64,
+    rebuilt_transitions: u64,
+    install_states_ms: u64,
 }
 
 /// Why one snapshot was not restored. Only [`Refusal::Startup`] stops the walk.
@@ -404,7 +545,9 @@ fn apply_snapshot<E: Preset, T: ReadTxn>(
         )));
     }
     install_bodies(disk, &mut store)?;
+    let begun = Instant::now();
     install_states(disk, &mut store)?;
+    let install_states_ms = u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX);
     persist::rebuild_indexes(&mut store).map_err(Refusal::unusable)?;
     persist::clear_proposer_boost(&mut store);
     let tip = tip_slot(&store);
@@ -412,11 +555,15 @@ fn apply_snapshot<E: Preset, T: ReadTxn>(
     let (replayed, payloads) = tick_and_replay(disk, &mut store, records, now, tip)?;
     let head = get_head(&store).map_err(Refusal::unusable)?.root;
     disk.ensure_state(&mut store, head)?;
+    disk.ensure_current_epoch(&mut store)?;
     Ok(Done {
         store,
         replayed,
         tip,
         payloads,
+        rebuilt_states: disk.rebuilt.get(),
+        rebuilt_transitions: disk.transitions.get(),
+        install_states_ms,
     })
 }
 
@@ -445,7 +592,7 @@ struct Disk<'a, T> {
     txn: &'a T,
     schedule: &'a ForkSchedule,
     config: &'a ChainConfig,
-    files: &'a FileSet,
+    files: &'a dyn StateFiles,
     /// The anchor of the operator.
     operator: Root,
     /// The base before the restart base, where each walk ends. Of an operator anchor: itself.
@@ -454,6 +601,10 @@ struct Disk<'a, T> {
     base: Option<&'a Base>,
     /// Told of each read.
     progress: &'a dyn Fn(),
+    /// States rebuilt in this restore.
+    rebuilt: Cell<u64>,
+    /// Transitions run to rebuild those states.
+    transitions: Cell<u64>,
 }
 
 /// How [`Disk::walk_down`] ends.
@@ -600,7 +751,7 @@ impl<T: ReadTxn> Disk<'_, T> {
     /// `block.state_root`. The ancestor can be below the anchor of `store`.
     fn rebuilt_state<E: Preset>(
         &self,
-        store: &Store<E>,
+        store: &mut Store<E>,
         root: Root,
     ) -> Result<BeaconState<E>, Refusal> {
         // Roots only: without a near row the walk is long, and a body is large.
@@ -624,13 +775,57 @@ impl<T: ReadTxn> Disk<'_, T> {
             path.push(at);
             at = block.parent_root;
         };
+        let mut caches = TransitionCaches::default();
         for root in path.into_iter().rev() {
             let block = self.block(root)?;
             let deposits = Stored::new(self.txn);
-            transition(self.config, &deposits, &mut state, &block)
+            transition(self.config, &deposits, &mut state, &block, &mut caches)
                 .map_err(|err| deposits.not_replayed(block.message.slot, root, &err))?;
+            self.transitions
+                .set(self.transitions.get().saturating_add(1));
+            // A pruned ancestor can still be on the walk. The store holds only its descendants.
+            if store.block(root).is_some() {
+                persist::install_block_state(store, root, state.clone())
+                    .map_err(Refusal::unusable)?;
+                self.rebuilt.set(self.rebuilt.get().saturating_add(1));
+            }
         }
         Ok(state)
+    }
+
+    /// The post-states from the nearest stored state up to `root`. One [`TransitionCaches`]
+    /// covers the walk. The walk does not read the fork-choice store.
+    fn walked<E: Preset>(&self, root: Root) -> Result<Vec<(Root, BeaconState<E>)>, Refusal> {
+        let mut path = Vec::new();
+        let mut at = root;
+        let mut below = u64::MAX;
+        let mut state = loop {
+            let block = self.block::<E>(at)?.message;
+            if block.slot >= below {
+                return Err(Refusal::unusable(format!(
+                    "block {at} is not at a lower slot than its child"
+                )));
+            }
+            if let Some(state) = self.state(at, &block)? {
+                break state;
+            }
+            below = block.slot;
+            path.push(at);
+            at = block.parent_root;
+        };
+        if path.is_empty() {
+            return Ok(vec![(root, state)]);
+        }
+        let mut states = Vec::with_capacity(path.len());
+        let mut caches = TransitionCaches::default();
+        for root in path.into_iter().rev() {
+            let block = self.block(root)?;
+            let deposits = Stored::new(self.txn);
+            transition(self.config, &deposits, &mut state, &block, &mut caches)
+                .map_err(|err| deposits.not_replayed(block.message.slot, root, &err))?;
+            states.push((root, state.clone()));
+        }
+        Ok(states)
     }
 
     /// Installs the rebuilt state of block `root` when it has none. A block that is not in `store`
@@ -645,7 +840,10 @@ impl<T: ReadTxn> Disk<'_, T> {
             )));
         }
         let state = self.rebuilt_state(store, root)?;
-        persist::install_block_state(store, root, state).map_err(Refusal::unusable)
+        if store.block_state(root).is_none() {
+            persist::install_block_state(store, root, state).map_err(Refusal::unusable)?;
+        }
+        Ok(())
     }
 
     /// Keeps the state of the justified checkpoint of `store`, which `get_head` reads, and the
@@ -659,6 +857,47 @@ impl<T: ReadTxn> Disk<'_, T> {
         self.ensure_state(store, justified.root)?;
         let state = self.checkpoint_state(store, &justified)?;
         persist::install_checkpoint_state(store, justified.epoch, justified.root, state);
+        Ok(())
+    }
+
+    /// The replay of a block gives its votes to fork choice, which reads the state of each
+    /// attestation target. A target the store does not hold, or a walk that cannot rebuild it,
+    /// leaves that vote as it is.
+    fn ensure_vote_targets<E: Preset>(
+        &self,
+        store: &mut Store<E>,
+        block: &SignedBeaconBlock<E>,
+    ) -> Result<(), Refusal> {
+        for attestation in block.message.body.attestations.iter() {
+            let target = attestation.data.target.root;
+            if store.block(target).is_none() || store.block_state(target).is_some() {
+                continue;
+            }
+            match self.ensure_state(store, target) {
+                Ok(()) => {}
+                Err(Refusal::Unusable(_) | Refusal::NotReplayed(_)) => {}
+                Err(refusal) => return Err(refusal),
+            }
+        }
+        Ok(())
+    }
+
+    /// `get_head` reads the state of each current-epoch block whose EMPTY or FULL node is a
+    /// leaf (`get_voting_source`). A verified payload makes one of those nodes a leaf even when
+    /// the block has a child.
+    fn ensure_current_epoch<E: Preset>(&self, store: &mut Store<E>) -> Result<(), Refusal> {
+        let epoch = fork_choice::get_current_store_epoch(store);
+        let roots: Vec<Root> = store
+            .block_roots()
+            .filter(|root| {
+                store
+                    .block(*root)
+                    .is_some_and(|block| E::epoch_at_slot(block.slot) == epoch)
+            })
+            .collect();
+        for root in roots {
+            self.ensure_state(store, root)?;
+        }
         Ok(())
     }
 
@@ -699,8 +938,14 @@ impl<T: ReadTxn> Disk<'_, T> {
         .map_err(|err| deposits.not_replayed(start, checkpoint.root, &err))?;
         if let Some(child) = proof {
             let block = self.block(child)?;
-            transition(self.config, &deposits, &mut state.clone(), &block)
-                .map_err(|err| deposits.not_replayed(block.message.slot, child, &err))?;
+            transition(
+                self.config,
+                &deposits,
+                &mut state.clone(),
+                &block,
+                &mut TransitionCaches::default(),
+            )
+            .map_err(|err| deposits.not_replayed(block.message.slot, child, &err))?;
         }
         Ok(state)
     }
@@ -729,55 +974,25 @@ fn install_bodies<E: Preset, T: ReadTxn>(
     Ok(())
 }
 
-/// Installs each stored state of the snapshot's blocks, then rebuilds the ones that the restored
-/// store reads and that have no row.
+/// Installs each stored state of the snapshot's blocks, then rebuilds only the states that
+/// fork choice reads before the first live import: the anchor, the justified block, and each
+/// block of the current epoch.
 fn install_states<E: Preset, T: ReadTxn>(
     disk: &Disk<'_, T>,
     store: &mut Store<E>,
 ) -> Result<(), Refusal> {
-    let mut blocks: Vec<(Slot, Root)> = store
-        .block_roots()
-        .filter_map(|root| store.block(root).map(|block| (block.slot, root)))
-        .collect();
-    blocks.sort_unstable();
-    for (_, root) in &blocks {
-        let Some(block) = store.block(*root) else {
+    let roots: Vec<Root> = store.block_roots().collect();
+    for root in roots {
+        let Some(block) = store.block(root) else {
             continue;
         };
-        if let Some(state) = disk.state(*root, block)? {
-            persist::install_block_state(store, *root, state).map_err(Refusal::unusable)?;
+        if let Some(state) = disk.state(root, block)? {
+            persist::install_block_state(store, root, state).map_err(Refusal::unusable)?;
         }
     }
     disk.ensure_state(store, store.anchor_root())?;
-    let newest = blocks.last().map_or(0, |(slot, _)| E::epoch_at_slot(*slot));
-    let mut without = 0u64;
-    for (slot, root) in blocks {
-        match newest - E::epoch_at_slot(slot) {
-            // `get_head` reads the state of a leaf of the current epoch, and the imports to
-            // replay build on this epoch.
-            0 => disk.ensure_state(store, root)?,
-            // A later import can build on these. With finality they are all the other blocks.
-            // Without it there is no bound on the older ones. A missing row is not walked past.
-            1 | 2 if has_parent_state(store, root) => match disk.ensure_state(store, root) {
-                Err(Refusal::Unusable(_) | Refusal::NotReplayed(_)) => without += 1,
-                done => done?,
-            },
-            _ => without += u64::from(store.block_state(root).is_none()),
-        }
-    }
-    if without > 0 {
-        tracing::warn!(
-            without,
-            "blocks of the fork-choice snapshot have no state: an import on one of them is ignored"
-        );
-    }
+    disk.ensure_current_epoch(store)?;
     disk.keep_justified(store)
-}
-
-fn has_parent_state<E: Preset>(store: &Store<E>, root: Root) -> bool {
-    store
-        .block(root)
-        .is_some_and(|block| store.block_state(block.parent_root).is_some())
 }
 
 fn tip_slot<E: Preset>(store: &Store<E>) -> u64 {
@@ -811,8 +1026,10 @@ fn tick_and_replay<E: Preset, T: ReadTxn>(
         disk.keep_justified(store)
     };
     tick(store)?;
+    disk.ensure_current_epoch(store)?;
     let replayed = replay(disk, store, records, tip)?;
     tick(store)?;
+    disk.ensure_current_epoch(store)?;
     Ok(replayed)
 }
 
@@ -895,6 +1112,7 @@ fn replay<E: Preset, T: ReadTxn>(
             on_block(store, &provider, &signed)
                 .map_err(|err| Error::Replay(provider.deposits.explain(record.slot, root, &err)))?;
             disk.keep_justified(store)?;
+            disk.ensure_vote_targets(store, &signed)?;
             votes.take_block(&mut committees, store, &signed, root);
             replayed.push(record.slot);
         }
@@ -1007,7 +1225,13 @@ impl<E: Preset, T: ReadTxn> StateProvider<E> for Replaying<'_, E, T> {
             state.clone_from(post);
             return Ok(());
         }
-        transition(self.config, &self.deposits, state, block)
+        transition(
+            self.config,
+            &self.deposits,
+            state,
+            block,
+            &mut TransitionCaches::default(),
+        )
     }
 
     /// `on_block` does not call it: see [`Disk::checkpoint_state`].
@@ -1022,9 +1246,10 @@ fn transition<E: Preset>(
     backend: &dyn SignatureBackend,
     state: &mut BeaconState<E>,
     block: &SignedBeaconBlock<E>,
+    caches: &mut TransitionCaches,
 ) -> Result<(), StfError> {
     run_with(config, backend, |bls| {
-        state_transition_with(state, block, true, bls, &mut TransitionCaches::default())
+        state_transition_with(state, block, true, bls, caches)
     })
 }
 
@@ -1103,7 +1328,19 @@ impl Collector for RestoreStats {
             "Fork-choice snapshots skipped at startup because a stored state was corrupt",
             None,
             MetricType::Counter,
-        )?)
+        )?)?;
+        gauge(
+            &mut encoder,
+            "chain_fc_restore_rebuilt_states",
+            "States rebuilt at startup because they had no stored row",
+            self.rebuilt_states,
+        )?;
+        gauge(
+            &mut encoder,
+            "chain_fc_restore_install_states_ms",
+            "Time of install_states at startup, in milliseconds",
+            self.install_states_ms,
+        )
     }
 }
 
@@ -1118,7 +1355,8 @@ mod tests {
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
 
-    use consensus_types::common::PendingDeposit;
+    use consensus_types::common::{AttestationData, PendingDeposit, SingleAttestation};
+    use consensus_types::gloas::{AttesterSlashing, IndexedAttestation};
     use consensus_types::gloas::{BeaconState, Checkpoint, SignedBeaconBlock};
     use consensus_types::primitives::Root;
     use fork_choice::{get_head, get_parent_payload_status, is_payload_verified, ForkChoiceNode};
@@ -1137,9 +1375,10 @@ mod tests {
 
     use super::{FileSet, RestoreStats};
     use crate::core::publish::Publisher;
-    use crate::core::ChainCore;
+    use crate::core::{queue, ChainCore, Operation, Outcome};
     use crate::engine::verdict::ExecutionStatus;
     use crate::events::ChainEvents;
+    use crate::import::block::PermitAll;
     #[cfg(feature = "test-hooks")]
     use crate::import::store::BASE_RETRY_MS;
     #[cfg(feature = "test-hooks")]
@@ -1147,12 +1386,17 @@ mod tests {
     use crate::persist::durable::{
         self, BaseFiles, BaseKind, ElStatus, ImportRecord, PayloadStatus,
     };
+    use crate::persist::envelopes::envelope_of;
     use crate::persist::verdict_frame::{
         advanced, arm_at, arm_told, arm_with, chained, child, clock_at, drive_and,
         drive_with_deposits, gloas_at_genesis, import_voting, produce, restart, root_at, tip_root,
         Drive, Driven, Errors, GENESIS_TIME, INVALID_SIGNATURE,
     };
     use crate::testing::Spec;
+    use crate::verify::client::{BlsOutcome, BlsVerifier};
+    use ethswarm_proto::verify::BlsSet;
+    use state_transition::caches::CommitteeCache;
+    use tokio::time::Instant;
 
     #[test]
     fn equals_live() {
@@ -1172,6 +1416,35 @@ mod tests {
         assert_eq!(stats.replayed_from_slot, Some(25));
         assert_eq!(stats.replayed_to_slot, Some(26));
         assert_eq!(stats.fallbacks, 0);
+        assert!(
+            stats.install_states_ms < 60_000,
+            "install_states took {} ms",
+            stats.install_states_ms
+        );
+    }
+
+    /// The restore stats count each state that `install_states` rebuilds, and the time of that step.
+    #[test]
+    fn restore_stats_count_the_rebuilt_states() {
+        let slots: Vec<u64> = (1..=16).collect();
+        let chain = drive_with(chained(&slots, false, None));
+        let restored = restart(&chain);
+        let stats = restored.restore_stats();
+        assert_eq!(stats.snapshot_epoch, Some(1), "the snapshot of slot 8");
+        assert!(
+            stats.install_states_ms < 60_000,
+            "install_states took {} ms",
+            stats.install_states_ms
+        );
+        let text = encode_stats(stats);
+        assert!(
+            text.contains("chain_fc_restore_rebuilt_states"),
+            "the metrics miss the rebuilt states: {text}"
+        );
+        assert!(
+            text.contains("chain_fc_restore_install_states_ms"),
+            "the metrics miss the time of install_states: {text}"
+        );
     }
 
     #[test]
@@ -1320,6 +1593,8 @@ mod tests {
             before: chain.live.anchor_root(),
             base: None,
             progress: &|| steps.set(steps.get() + 1),
+            rebuilt: std::cell::Cell::new(0),
+            transitions: std::cell::Cell::new(0),
         };
         let tip = tip_root(&chain.live);
         let end = disk.walk_down::<Spec>(tip, 0, |root| root == disk.operator);
@@ -1815,8 +2090,8 @@ mod tests {
     #[test]
     fn a_head_behind_the_tip_gets_its_state() {
         // Each block builds on the EMPTY payload of its parent, so the FULL payload of each block
-        // is a leaf. Without a boost and votes, one of them is the head. Only slot 32 has a row, and
-        // the other blocks are too old for the rebuild of the newest epochs.
+        // is a leaf. Without a boost and votes, one of them is the head. Only slot 32 has a row.
+        // The restore rebuilds the state of the head.
         // No block is replayed: a replayed block of the current slot would get the boost.
         let chain = drive(&[1, 2, 3, 4, 5, 6, 7, 32]);
         let restored = restart(&chain);
@@ -2154,10 +2429,10 @@ mod tests {
         let chain = drive_with(chained(&slots, false, None));
         let mut restored = arm_at(&chain, 17).unwrap();
         assert_eq!(restored.restore_stats().snapshot_epoch, Some(1));
-        let store = restored.fork_choice_store();
-        for root in store.block_roots() {
-            assert_own_state(store, root);
-        }
+        let parent = root_at(restored.fork_choice_store(), 15);
+        restored
+            .ensure_block_state_for_test(parent)
+            .expect("the parent of the reorg");
         let config = ChainConfig::load(Network::Sepolia).unwrap();
         let (block, post) = child(&restored, 17, 15, &config);
         restored
@@ -2165,7 +2440,8 @@ mod tests {
             .unwrap();
     }
 
-    /// Without finality the rebuild stops after three epochs.
+    /// Without finality a block that has no row and is not a leaf of the current epoch stays
+    /// without a state.
     #[test]
     fn an_old_block_stays_without_a_state() {
         let slots: Vec<u64> = (1..=40).collect();
@@ -2175,9 +2451,9 @@ mod tests {
         let store = restored.fork_choice_store();
         for slot in 1..=40 {
             let state = store.block_state(root_at(store, slot));
-            // A stall still prunes. The newest 3 snapshots stay, at slots 24, 32 and 40.
-            // The rebuild fills those epochs.
-            assert_eq!(state.is_some(), slot >= 24, "slot {slot}");
+            // A stall prune keeps the newest 3 snapshots, at slots 24, 32 and 40.
+            // The restore does not rebuild the other blocks of those epochs.
+            assert_eq!(state.is_some(), slot >= 24 && slot % 8 == 0, "slot {slot}");
         }
     }
 
@@ -2290,6 +2566,7 @@ mod tests {
             replayed_to_slot: Some(8),
             fallbacks: 2,
             corrupt_states: 1,
+            ..RestoreStats::default()
         });
         assert!(used.contains("chain_fc_restore_snapshot_epoch 0"));
         assert!(used.contains("chain_fc_restore_snapshot_slot 7"));
@@ -2297,6 +2574,576 @@ mod tests {
         assert!(used.contains("chain_fc_restore_replayed_to_slot 8"));
         assert!(used.contains("chain_fc_restore_fallbacks_total 2"));
         assert!(used.contains("chain_fc_restore_corrupt_states_total 1"));
+        assert!(used.contains("chain_fc_restore_rebuilt_states 0"));
+        assert!(used.contains("chain_fc_restore_install_states_ms 0"));
+        let counted = encode_stats(RestoreStats {
+            rebuilt_states: 3,
+            install_states_ms: 12,
+            ..RestoreStats::default()
+        });
+        assert!(counted.contains("chain_fc_restore_rebuilt_states 3"));
+        assert!(counted.contains("chain_fc_restore_install_states_ms 12"));
+    }
+
+    /// After a restart, a block that has no `states` row has no state until a use rebuilds it.
+    #[test]
+    fn a_restart_leaves_a_block_without_a_row_without_a_state() {
+        let slots: Vec<u64> = (1..=16).collect();
+        let chain = drive_with(chained(&slots, false, None));
+        let restored = restart(&chain);
+        let store = restored.fork_choice_store();
+        let mid = root_at(store, 7);
+        assert!(
+            store.block_state(mid).is_none(),
+            "slot 7 has no row, so the restore does not rebuild its state"
+        );
+        assert_own_state(store, root_at(store, 8));
+        assert_own_state(store, root_at(store, 16));
+    }
+
+    /// A child of a block that has no stored state imports after a restart, as it does without one.
+    #[test]
+    fn a_block_on_a_parent_without_a_stored_state_imports_after_a_restart() {
+        let slots: Vec<u64> = (1..=16).collect();
+        let chain = drive_with(chained(&slots, false, None));
+        let live_parent = chain
+            .live
+            .block_state(root_at(&chain.live, 7))
+            .unwrap()
+            .clone();
+        let config = ChainConfig::load(Network::Sepolia).unwrap();
+        let hash = live_parent.latest_execution_payload_bid.block_hash;
+        let (block, post) = produce(&live_parent, 17, &config, hash, false);
+        let mut restored = arm_at(&chain, 17).unwrap();
+        restored
+            .import_prepared_for_test(&block, &post, 7, None)
+            .expect("the parent state is rebuilt at the import");
+        let root = block.message.tree_hash_root();
+        assert_own_state(restored.fork_choice_store(), root);
+        assert_eq!(
+            restored
+                .fork_choice_store()
+                .block_state(root)
+                .map(|state| state.slot),
+            Some(17)
+        );
+    }
+
+    /// The first use of a block without a stored state rebuilds the same post-state as the live chain.
+    #[test]
+    fn a_missing_state_rebuilds_to_the_live_post_state() {
+        let slots: Vec<u64> = (1..=16).collect();
+        let chain = drive_with(chained(&slots, false, None));
+        let live = chain
+            .live
+            .block_state(root_at(&chain.live, 7))
+            .unwrap()
+            .clone();
+        let mut restored = restart(&chain);
+        let root = root_at(restored.fork_choice_store(), 7);
+        restored
+            .ensure_block_state_for_test(root)
+            .expect("the core rebuilds the state");
+        let got = restored
+            .fork_choice_store()
+            .block_state(root)
+            .expect("the rebuilt state");
+        assert_eq!(got.slot, live.slot);
+        assert_eq!(
+            state_transition::state_root(&mut got.clone()).unwrap(),
+            state_transition::state_root(&mut live.clone()).unwrap()
+        );
+    }
+
+    /// After a restart, an envelope of a block without a stored state has the same gossip result
+    /// as without the restart.
+    #[test]
+    fn an_envelope_of_a_block_without_a_stored_state_matches_the_live_check() {
+        let slots: Vec<u64> = (1..=16).collect();
+        let mut live = None;
+        let mut envelope = None;
+        let chain = drive_and(
+            Drive {
+                slots: &slots,
+                skip_last: false,
+                optimistic: true,
+                chain: true,
+                finalize: None,
+            },
+            |core, _, _| {
+                let root = root_at(core.fork_choice_store(), 7);
+                let block = core.fork_choice_store().block(root).unwrap();
+                let signed = envelope_of(block, root, 0);
+                live = Some(core.check_envelope_for_test(&signed));
+                envelope = Some(signed);
+            },
+        );
+        let envelope = envelope.expect("the live envelope");
+        let mut restored = restart(&chain);
+        let root = root_at(restored.fork_choice_store(), 7);
+        assert!(
+            restored.fork_choice_store().block_state(root).is_none(),
+            "slot 7 has no stored state after the restart"
+        );
+        let got = restored.check_envelope_for_test(&envelope);
+        assert_eq!(got, live.expect("the live check"), "envelope of slot 7");
+        assert!(
+            restored.fork_choice_store().block_state(root).is_some(),
+            "the check rebuilds the state of slot 7"
+        );
+    }
+
+    /// After a restart, an attestation that names a block without a stored state has the same
+    /// gossip result as without the restart.
+    #[test]
+    fn an_attestation_of_a_block_without_a_stored_state_matches_the_live_check() {
+        let slots: Vec<u64> = (1..=16).collect();
+        let mut live = None;
+        let mut vote = None;
+        let chain = drive_and(chained(&slots, false, None), |core, _, _| {
+            let store = core.fork_choice_store();
+            let root = root_at(store, 7);
+            let state = store.block_state(root).unwrap().clone();
+            let target_state = store.block_state(root_at(store, 8)).unwrap().clone();
+            let source = state.current_justified_checkpoint.clone();
+            let anchor = store.anchor_root();
+            core.keep_committees_for_test(&target_state, 0);
+            let cache = CommitteeCache::new(&state, 0).unwrap();
+            let attestation = SingleAttestation {
+                committee_index: 0,
+                attester_index: cache.committee(7, 0).unwrap()[0],
+                data: AttestationData {
+                    slot: 7,
+                    index: 0,
+                    beacon_block_root: root,
+                    source,
+                    target: consensus_types::gloas::Checkpoint {
+                        epoch: 0,
+                        root: anchor,
+                    },
+                },
+                signature: [0x33; 96],
+            };
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let operation = Operation::Attestation {
+                attestation: Box::new(attestation.clone()),
+                subnet_id: 0,
+            };
+            live = Some(core.check_operation_for_test(operation, runtime.handle()));
+            vote = Some(attestation);
+        });
+        let attestation = vote.expect("the live attestation");
+        let mut restored = restart(&chain);
+        let store = restored.fork_choice_store();
+        let root = root_at(store, 7);
+        assert!(
+            store.block_state(root).is_none(),
+            "slot 7 has no stored state after the restart"
+        );
+        let target_state = store.block_state(root_at(store, 8)).unwrap().clone();
+        restored.keep_committees_for_test(&target_state, 0);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let got = restored.check_operation_for_test(
+            Operation::Attestation {
+                attestation: Box::new(attestation),
+                subnet_id: 0,
+            },
+            runtime.handle(),
+        );
+        assert_eq!(got, live.expect("the live check"), "attestation of slot 7");
+        assert!(
+            restored.fork_choice_store().block_state(root).is_some(),
+            "the check rebuilds the state of slot 7"
+        );
+    }
+
+    /// A restart keeps the votes of the replayed blocks when the first slot of an epoch is empty.
+    #[test]
+    fn a_restart_keeps_the_votes_of_replayed_blocks_when_an_epoch_starts_empty() {
+        let slots: Vec<u64> = (1..=15).collect();
+        let chain = drive_and(chained(&slots, false, None), |core, millis, _| {
+            import_from(core, millis, (17, 15), true);
+            (18..=23).for_each(|slot| {
+                import_from(core, millis, (slot, slot - 1), true);
+            });
+        });
+        let restored = restart(&chain);
+        let live = &chain.live;
+        let store = restored.fork_choice_store();
+        assert_eq!(
+            restored.restore_stats().fallbacks,
+            0,
+            "the restart refused the snapshot"
+        );
+        assert_eq!(head(store).root, head(live).root, "the head changed");
+        for index in 0..64 {
+            assert_eq!(
+                store.latest_message(index),
+                live.latest_message(index),
+                "validator {index} has another latest message"
+            );
+        }
+    }
+
+    /// A cl-verify that answers VALID. The live import does not need a real signature.
+    struct AlwaysValid;
+
+    impl BlsVerifier for AlwaysValid {
+        async fn verify_sets(&self, _: Vec<BlsSet>, _: Instant) -> BlsOutcome {
+            BlsOutcome::Valid
+        }
+    }
+
+    /// After a restart, a live import rebuilds the justified state that the restore left out.
+    /// Each later block then commits, and the head reaches the last of those blocks.
+    #[test]
+    fn a_live_import_rebuilds_the_justified_state_that_a_restart_left_out() {
+        let slots: Vec<u64> = (1..=15).collect();
+        let chain = drive_and(
+            Drive {
+                slots: &slots,
+                skip_last: false,
+                optimistic: false,
+                chain: false,
+                finalize: None,
+            },
+            |core, millis, _| {
+                let config = clock_at(millis, 17);
+                let parent = root_at(core.fork_choice_store(), 15);
+                let state = core.fork_choice_store().block_state(parent).unwrap();
+                let (block, post) = produce(state, 17, &config, Root::ZERO, false);
+                core.import_prepared_for_test(&block, &post, 15, None)
+                    .unwrap();
+                core.note_payload_for_test(block.message.tree_hash_root(), false)
+                    .unwrap();
+            },
+        );
+        let config = ChainConfig::load(Network::Sepolia).unwrap();
+        let mut state = chain
+            .live
+            .block_state(root_at(&chain.live, 17))
+            .unwrap()
+            .clone();
+        let mut blocks = Vec::new();
+        for slot in 18..=40 {
+            let (block, post) = produce(&state, slot, &config, Root::ZERO, true);
+            blocks.push(block);
+            state = post;
+        }
+
+        let restored = arm_at(&chain, 60).unwrap();
+        let target = root_at(restored.fork_choice_store(), 15);
+        assert_eq!(
+            restored.restore_stats().fallbacks,
+            0,
+            "the restart refused the snapshot"
+        );
+        assert!(
+            restored.fork_choice_store().block_state(target).is_none(),
+            "slot 15 has a state after the restart"
+        );
+        assert_eq!(
+            restored.fork_choice_store().justified_checkpoint().epoch,
+            0,
+            "the restart moved the justified checkpoint"
+        );
+
+        let core = restored.with_payload_gate(PermitAll);
+        let (sender, items) = queue::<Spec>(8);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let writer = core
+            .spawn(items, Arc::new(AlwaysValid), runtime.handle().clone())
+            .unwrap();
+        let outcomes = runtime.block_on(async {
+            let mut outcomes = Vec::new();
+            for block in blocks {
+                let served = sender
+                    .import(block)
+                    .expect("the import queue has a place")
+                    .await
+                    .expect("the core answers the import");
+                outcomes.push(served.outcome);
+            }
+            outcomes
+        });
+        drop(sender);
+        let core = writer.join().expect("the core thread does not panic");
+        for (slot, outcome) in (18..=40).zip(&outcomes) {
+            assert!(
+                matches!(outcome, Outcome::Committed { .. }),
+                "slot {slot} does not commit: {outcome:?}"
+            );
+        }
+        let store = core.fork_choice_store();
+        let head = head(store);
+        assert_eq!(
+            store.block(head.root).map(|block| block.slot),
+            Some(40),
+            "the head is not the block of slot 40"
+        );
+    }
+
+    /// A snapshot that holds an interior block of the current epoch still restores.
+    #[test]
+    fn a_snapshot_with_an_interior_block_of_the_current_epoch_restores() {
+        let slots: Vec<u64> = (1..=18).collect();
+        let chain = drive_and(chained(&slots, false, None), |core, millis, _| {
+            import_on(core, millis, 19, 15);
+        });
+        let restored = restart(&chain);
+        assert_eq!(
+            restored.restore_stats().fallbacks,
+            0,
+            "the restart refused the snapshot"
+        );
+        let store = restored.fork_choice_store();
+        assert_eq!(head(store).root, head(&chain.live).root, "the head changed");
+        assert_own_state(store, root_at(store, 17));
+    }
+
+    /// An attestation of slot 7, and the live gossip answer of that attestation.
+    fn slot_7_attestation(core: &mut ChainCore<Spec>) -> (SingleAttestation, GossipAnswer) {
+        let store = core.fork_choice_store();
+        let root = root_at(store, 7);
+        let state = store.block_state(root).unwrap().clone();
+        let target_state = store.block_state(root_at(store, 8)).unwrap().clone();
+        let source = state.current_justified_checkpoint.clone();
+        let anchor = store.anchor_root();
+        core.keep_committees_for_test(&target_state, 0);
+        let cache = CommitteeCache::new(&state, 0).unwrap();
+        let attestation = SingleAttestation {
+            committee_index: 0,
+            attester_index: cache.committee(7, 0).unwrap()[0],
+            data: AttestationData {
+                slot: 7,
+                index: 0,
+                beacon_block_root: root,
+                source,
+                target: Checkpoint {
+                    epoch: 0,
+                    root: anchor,
+                },
+            },
+            signature: [0x33; 96],
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let live = core.check_operation_for_test(
+            Operation::Attestation {
+                attestation: Box::new(attestation.clone()),
+                subnet_id: 0,
+            },
+            runtime.handle(),
+        );
+        (attestation, live)
+    }
+
+    /// The gossip answer type of the core.
+    type GossipAnswer = crate::core::actor::GossipAnswer;
+
+    /// Unsigned gossip ignores a message while the state rebuild runs off the core.
+    #[test]
+    fn an_unsigned_gossip_rebuild_runs_off_the_core() {
+        let slots: Vec<u64> = (1..=16).collect();
+        let mut live = None;
+        let mut vote = None;
+        let chain = drive_and(chained(&slots, false, None), |core, _, _| {
+            let (attestation, answer) = slot_7_attestation(core);
+            live = Some(answer);
+            vote = Some(attestation);
+        });
+        let attestation = vote.expect("the live attestation is missing");
+        let mut restored = restart(&chain);
+        let root = root_at(restored.fork_choice_store(), 7);
+        assert!(
+            restored.fork_choice_store().block_state(root).is_none(),
+            "slot 7 has a state after the restart"
+        );
+        let target_state = restored
+            .fork_choice_store()
+            .block_state(root_at(restored.fork_choice_store(), 8))
+            .unwrap()
+            .clone();
+        restored.keep_committees_for_test(&target_state, 0);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let done = restored.watch_rebuilds_for_test();
+        let _open = restored.hold_rebuilds_for_test();
+        let mut cheap = attestation.clone();
+        cheap.data.index = 2;
+        let cheap_answer = restored.serve_operation_for_test(
+            Operation::Attestation {
+                attestation: Box::new(cheap),
+                subnet_id: 0,
+            },
+            runtime.handle(),
+        );
+        assert_ne!(
+            cheap_answer,
+            Err("the core has no state of the block that the message names"),
+            "the cheap check waited for a state"
+        );
+        assert_eq!(
+            restored.rebuilds_started_for_test(),
+            0,
+            "the cheap check started a rebuild"
+        );
+        let slashing = AttesterSlashing {
+            attestation_1: IndexedAttestation {
+                attesting_indices: vec![2, 1].try_into().unwrap(),
+                data: attestation.data.clone(),
+                signature: [1; 96],
+            },
+            attestation_2: IndexedAttestation {
+                attesting_indices: vec![1].try_into().unwrap(),
+                data: attestation.data.clone(),
+                signature: [2; 96],
+            },
+        };
+        let _ = restored.serve_operation_for_test(
+            Operation::AttesterSlashing(std::sync::Arc::new(slashing)),
+            runtime.handle(),
+        );
+        assert_eq!(
+            restored.rebuilds_started_for_test(),
+            0,
+            "the attester slashing started a rebuild"
+        );
+        assert!(
+            restored.fork_choice_store().block_state(root).is_none(),
+            "the attester slashing installed a state"
+        );
+        let first = restored.serve_operation_for_test(
+            Operation::Attestation {
+                attestation: Box::new(attestation.clone()),
+                subnet_id: 0,
+            },
+            runtime.handle(),
+        );
+        assert_eq!(
+            first,
+            Err("the core has no state of the block that the message names"),
+            "the first check did not ignore the attestation"
+        );
+        assert!(
+            restored.fork_choice_store().block_state(root).is_none(),
+            "the core installed the state before the rebuild finished"
+        );
+        assert_eq!(
+            restored.rebuilds_started_for_test(),
+            1,
+            "the missing state started no rebuild"
+        );
+        restored.open_rebuilds_for_test();
+        done.recv().expect("the rebuild did not finish");
+        restored.install_rebuilds_for_test(runtime.handle());
+        let store = restored.fork_choice_store();
+        assert!(
+            store.block_state(root_at(store, 6)).is_some(),
+            "slot 6 has no state after the walk to slot 7"
+        );
+        let second = restored.serve_operation_for_test(
+            Operation::Attestation {
+                attestation: Box::new(attestation),
+                subnet_id: 0,
+            },
+            runtime.handle(),
+        );
+        assert_eq!(
+            second,
+            live.expect("the live check is missing"),
+            "the check after the rebuild differs from the live check"
+        );
+    }
+
+    /// A failed rebuild of a root is remembered, and a later message does not walk it again.
+    #[test]
+    fn a_failed_gossip_rebuild_is_not_tried_again() {
+        let slots: Vec<u64> = (1..=16).collect();
+        let mut vote = None;
+        let chain = drive_and(chained(&slots, false, None), |core, _, _| {
+            let (attestation, _) = slot_7_attestation(core);
+            vote = Some(attestation);
+        });
+        let attestation = vote.expect("the live attestation is missing");
+        let mut restored = restart(&chain);
+        let root = root_at(restored.fork_choice_store(), 7);
+        std::fs::remove_file(chain.dir.path().join("durable/CURRENT"))
+            .expect("CURRENT is still on disk");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _open = restored.hold_rebuilds_for_test();
+        let done = restored.watch_rebuilds_for_test();
+        let first = restored.serve_operation_for_test(
+            Operation::Attestation {
+                attestation: Box::new(attestation.clone()),
+                subnet_id: 0,
+            },
+            runtime.handle(),
+        );
+        assert_eq!(
+            first,
+            Err("the core has no state of the block that the message names"),
+            "the first check did not ignore the attestation"
+        );
+        restored.open_rebuilds_for_test();
+        done.recv().expect("the rebuild did not finish");
+        restored.install_rebuilds_for_test(runtime.handle());
+        assert!(
+            restored.rebuild_failed_for_test(root),
+            "the failed root is not remembered"
+        );
+        assert_eq!(
+            restored.rebuilds_started_for_test(),
+            1,
+            "the failed rebuild did not start"
+        );
+        let _ = restored.serve_operation_for_test(
+            Operation::Attestation {
+                attestation: Box::new(attestation),
+                subnet_id: 0,
+            },
+            runtime.handle(),
+        );
+        assert_eq!(
+            restored.rebuilds_started_for_test(),
+            1,
+            "the failed root started another rebuild"
+        );
+    }
+
+    /// A rebuild of one block installs the states of the blocks on the walk.
+    #[test]
+    fn a_rebuild_installs_the_states_of_the_walk() {
+        let slots: Vec<u64> = (1..=16).collect();
+        let chain = drive_with(chained(&slots, false, None));
+        let mut restored = restart(&chain);
+        let root = root_at(restored.fork_choice_store(), 6);
+        restored
+            .ensure_block_state_for_test(root)
+            .expect("slot 6 has no rebuilt state");
+        let store = restored.fork_choice_store();
+        assert!(
+            store.block_state(root_at(store, 5)).is_some(),
+            "slot 5 has no state after the walk to slot 6"
+        );
+    }
+
+    /// With a block in each slot, a restart at the last slot of an epoch runs at most one epoch
+    /// of transitions, replayed and rebuilt ones.
+    #[test]
+    fn a_restart_at_the_end_of_an_epoch_runs_at_most_one_epoch_of_transitions() {
+        let slots: Vec<u64> = (1..=16).collect();
+        let chain = drive_with(chained(&slots, false, Some((16, 8))));
+        let restored = restart(&chain);
+        let stats = restored.restore_stats();
+        let replayed = stats
+            .replayed_to_slot
+            .unwrap_or(0)
+            .saturating_sub(stats.snapshot_slot.unwrap_or(0));
+        let ran = replayed.saturating_add(stats.rebuilt_transitions);
+        assert!(
+            ran <= 8,
+            "the restart ran {ran} transitions, replayed {replayed} and rebuilt {}",
+            stats.rebuilt_transitions
+        );
     }
 
     /// The last frame of `import.log` is whole and its CRC is bad: the cut is in the log, with its place.

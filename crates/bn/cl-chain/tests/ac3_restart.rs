@@ -6,9 +6,8 @@
 //! datadir, in the order of their slots.
 //!
 //! The span is `replayed_to_slot - snapshot_slot` of the restore stats of cl-chain, in slots and not in
-//! blocks. A start with no snapshot replays from its base, so the slot of the base counts. The stats do
-//! not count the stored blocks before `snapshot_slot` that a restore runs again to rebuild states which
-//! have no row.
+//! blocks. A start with no snapshot replays from its base, so the slot of the base counts. The stats
+//! also count the states that the restore rebuilds, and the transitions of those rebuilds.
 //!
 //! The first block of an epoch writes the snapshot in the transaction of its import. So the longest span
 //! is at the last slot of an epoch, and the shortest one at the block that wrote the snapshot.
@@ -325,4 +324,49 @@ fn ac3_without_finality() {
     let starts = restarts(&chain, seed, &mut random, kills);
     assert!(starts.iter().all(|found| !found.finalized_base));
     println!("AC3: {:?}, {built:?} for the chain", begun.elapsed());
+}
+
+/// With normal finality and a block in each slot, a restart at the last slot of an epoch runs the
+/// transition of at most 32 blocks, replayed and rebuilt ones.
+#[test]
+fn ac3_full_slots_restart_runs_at_most_32_transitions() {
+    let state = BeaconState::from_ssz_bytes(&sepolia::read(sepolia::STATE)).unwrap();
+    let (mut blocks, _) = sepolia::segment();
+    let is_self_build = |block: &sepolia::Block| {
+        let bid = &block.message.body.signed_execution_payload_bid.message;
+        bid.builder_index == BUILDER_INDEX_SELF_BUILD
+    };
+    let template = blocks[1..].iter().find(|block| is_self_build(block));
+    let template = template.unwrap().clone();
+    let last = 64;
+    let slots = (1..=last).map(|slot| ANCHOR_SLOT + slot);
+    let chain = Chain::on(
+        config(),
+        blocks.swap_remove(0),
+        state,
+        &template,
+        slots,
+        ANCHOR_SLOT + last,
+    );
+    let items = tempfile::tempdir().unwrap();
+    chain.write_items(items.path(), ANCHOR_SLOT + last);
+    let data = chain.datadir();
+    let wall = ANCHOR_SLOT + 63;
+    // The first child writes the chain. The second one is the restart under test.
+    let _ = run_killed(data.path(), items.path(), wall, Point::AT_THE_END);
+    let run = run_killed(data.path(), items.path(), wall, Point::AT_THE_END);
+    let found = run.resumed;
+    let replayed = found.span();
+    let ran = replayed.saturating_add(found.rebuilt_transitions);
+    println!(
+        "AC3 full slots: head {}, snapshot {}, replayed {replayed}, rebuilt states {}, \
+         rebuilt transitions {}, ran {ran}",
+        found.slot, found.snapshot_slot, found.rebuilt_states, found.rebuilt_transitions
+    );
+    assert_eq!(found.slot, wall, "the head is the last slot of the epoch");
+    assert!(
+        ran <= MAX_SPAN,
+        "the restart ran {ran} transitions, replayed {replayed} and rebuilt {}",
+        found.rebuilt_transitions
+    );
 }
