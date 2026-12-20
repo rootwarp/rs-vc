@@ -9,7 +9,8 @@
 //! - [`message_id`]: the Altair `message-id`.
 //! - [`prefilter`]: the checks of a message that need no chain state, with the bounded decode.
 //!
-//! `cl-p2p` adapts these to gossipsub (its `DataTransform` and `message_id_fn`).
+//! `cl-p2p` adapts these to gossipsub (its `DataTransform` and `message_id_fn`). After the
+//! transform it calls [`Prefilter::prefilter_ssz`] on the decompressed SSZ, and never ACCEPTs.
 
 pub mod message_id;
 pub mod prefilter;

@@ -251,7 +251,7 @@ impl Net {
 
     /// [`Self::meshed`], where the test reports the verdicts.
     async fn judged(cfg: &GossipConfig) -> Self {
-        Self::start(cfg, None, Some(Box::new(|_| true))).await
+        Self::start(cfg, None, Some(Box::new(|_| crate::gossip::Handled::Later))).await
     }
 
     async fn start(cfg: &GossipConfig, liar: Option<usize>, handler: Option<Handler>) -> Self {
@@ -1391,7 +1391,7 @@ async fn invalid_snappy_penalised() {
         let (handed, seen) = std::sync::mpsc::channel();
         let refuse: Handler = Box::new(move |message: Captured| {
             handed.send(message.data).unwrap();
-            false
+            crate::gossip::Handled::Ignore
         });
         let gossip = IgnoreAll::new(&cfg, &mut registry).unwrap();
         let gossip = gossip.with_handler(refuse);

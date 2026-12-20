@@ -37,10 +37,12 @@
 //!   one autonomous system gets at most 25 % of the dials and of the connections
 //!   ([`crate::peers::ip_asn`]); on a public network without one the start logs a warning. A dial
 //!   waits for our first Status: a reference CL drops a peer that sends none.
-//! - **The gossip verdicts** ([`validate`]): every gossip message goes to cl-chain's
-//!   `GossipService/Validate` and waits for the verdict ([`validate::lanes`]). gossipsub forwards what
-//!   cl-chain ACCEPTs, and a REJECT lowers the score of the peer. Without a verdict in time a message
-//!   is IGNORE. cl-chain stores its custody columns from these messages too.
+//! - **The gossip verdicts** ([`validate`]): the prefilter of `p2p-wire` runs first, and never
+//!   ACCEPTs. A message that it IGNOREs or REJECTs does not go to cl-chain. Every other gossip
+//!   message goes to cl-chain's `GossipService/Validate` and waits for the verdict
+//!   ([`validate::lanes`]). gossipsub forwards what cl-chain ACCEPTs, and a REJECT lowers the
+//!   score of the peer. Without a verdict in time a message is IGNORE. cl-chain stores its
+//!   custody columns from these messages too.
 //! - **The bans** ([`crate::peers::bans`], [`bans`]): a peer that a fatal `ReportPeer` or
 //!   `DisconnectPeer` cuts off, or whose score is graylisted
 //!   ([`crate::peers::manager::GraylistWatch`]), is banned for an hour. The list is in
@@ -588,9 +590,9 @@ pub async fn serve<E: EthSpec>(
     );
     let gossip = swarm::Gossip {
         topics,
-        handler: Some(crate::gossip::bridge::with_grace(
-            Arc::clone(&health),
-            handler,
+        handler: Some(crate::gossip::bridge::with_prefilter(
+            p2p_wire::gossip::Prefilter::<E>::new(network.config(), &network.genesis()),
+            crate::gossip::bridge::with_grace(Arc::clone(&health), handler),
         )),
         thresholds: settings.score_thresholds,
     };

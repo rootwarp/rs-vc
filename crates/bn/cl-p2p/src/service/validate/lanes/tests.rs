@@ -2,11 +2,11 @@
 
 //! The lanes against a cl-chain that names its verdicts, and the swarm of the service with them.
 
-use super::super::tests::{eventually, link, net, serve, Answer, FakeChain, NO_VERDICT};
+use super::super::tests::{eventually, link, net, serve, Answer, FakeChain};
 use super::*;
 use crate::custody::CustodySubscriptions;
 use crate::gossip::tests::Neighbour;
-use crate::gossip::TopicList;
+use crate::gossip::{Handled, TopicList};
 use crate::rpc::inbound::SharedStatus;
 use crate::service::tests::{body, sepolia_owner, sepolia_swarm};
 use crate::service::{digests, swarm};
@@ -87,7 +87,14 @@ impl Running {
         let (channel, dir) = serve(routes).await;
         let mut registry = Registry::default();
         let (stop, stopped) = watch::channel(false);
-        let judging = start::<Minimal>(&channel, &link, || 24, limits, &mut registry, &stopped);
+        let mut judging = start::<Minimal>(&channel, &link, || 24, limits, &mut registry, &stopped);
+        judging.handler = crate::gossip::bridge::with_prefilter(
+            p2p_wire::gossip::Prefilter::<Minimal>::new(
+                &ipc::testkit::devnet::kurtosis_config(),
+                &ipc::testkit::devnet::DEVNET_GENESIS,
+            ),
+            judging.handler,
+        );
         Self {
             judging,
             digest: net.digest_at(3).unwrap(),
@@ -107,15 +114,20 @@ impl Running {
 
     /// Hands over a message of `kind` whose verdict at cl-chain is `last`.
     fn hand(&mut self, kind: GossipKind, last: i32) -> bool {
-        let mut data = match kind {
-            GossipKind::BeaconBlock => wire::gloas_block::<Minimal>(24).as_ssz_bytes(),
+        let data = match kind {
+            GossipKind::BeaconBlock => {
+                let mut block = wire::gloas_block::<Minimal>(24);
+                block.message.proposer_index = 100 + u64::try_from(last).unwrap();
+                block.as_ssz_bytes()
+            }
             GossipKind::ExecutionPayload => {
                 wire::gloas_envelope::<Minimal>(24, Vec::new()).as_ssz_bytes()
             }
             _ => wire::single_attestation(24).as_ssz_bytes(),
         };
-        *data.last_mut().unwrap() = u8::try_from(last).unwrap();
-        (self.judging.handler)(captured(self.digest, kind, PeerId::random(), data))
+        let mut captured = captured(self.digest, kind, PeerId::random(), data);
+        captured.message_id[0] = u8::try_from(last).unwrap();
+        matches!((self.judging.handler)(captured), Handled::Later)
     }
 
     async fn verdict(&mut self) -> Judged {
@@ -488,7 +500,11 @@ async fn only_an_accepted_message_is_forwarded() {
         deadline: Duration::from_secs(2),
         ..HandOffLimits::default()
     };
-    let judging = start::<Mainnet>(&channel, &link, slot_now, limits, &mut registry, &stopped);
+    let mut judging = start::<Mainnet>(&channel, &link, slot_now, limits, &mut registry, &stopped);
+    judging.handler = crate::gossip::bridge::with_prefilter(
+        p2p_wire::gossip::Prefilter::<Mainnet>::new(&config, &sepolia.genesis().unwrap()),
+        judging.handler,
+    );
 
     let status: Arc<dyn crate::rpc::inbound::StatusSource> = Arc::new(SharedStatus::new(None));
     let (mut owner, _feed) = sepolia_owner(Arc::clone(&status), U256::ZERO, &mut registry);
@@ -534,35 +550,25 @@ async fn only_an_accepted_message_is_forwarded() {
         prometheus_client::encoding::text::encode(&mut text, registry).unwrap();
         text.lines().any(|line| line.contains(count))
     };
-    let block = |index: u64, last: u8| {
+    let block = |index: u64| {
         let mut block = wire::gloas_block::<Mainnet>(slot);
         block.message.proposer_index = index;
-        let mut ssz = block.as_ssz_bytes();
-        *ssz.last_mut().unwrap() = last;
-        ssz
+        block.as_ssz_bytes()
     };
 
     let open = "p2p_gossip_stream_open{lane=\"blocks\"} 1";
     eventually(|| shows(&registry, open)).await;
-    honest.publish(block(0, V::Accept as u8)).await;
+    honest.publish(block(0)).await;
     eventually(|| all_got() == [0, 1, 1, 1]).await;
 
-    for (index, last, count) in [
-        (
-            1,
-            V::Ignore as u8,
-            "verdicts_total{lane=\"blocks\",verdict=\"ignore\"} 1",
-        ),
-        (
-            2,
-            NO_VERDICT,
-            "handoff_total{lane=\"blocks\",result=\"ignored\"} 1",
-        ),
+    for (index, count) in [
+        (1, "verdicts_total{lane=\"blocks\",verdict=\"ignore\"} 1"),
+        (2, "handoff_total{lane=\"blocks\",result=\"ignored\"} 1"),
     ] {
-        honest.publish(block(index, last)).await;
+        honest.publish(block(index)).await;
         eventually(|| shows(&registry, count)).await;
     }
-    bad.publish(block(3, V::Reject as u8)).await;
+    bad.publish(block(3)).await;
     bad.wait_for_no_mesh_with(center).await;
     let below = format!("score_per_mesh_bucket{{le=\"-1000.0\",hash=\"{name}\"}} 1");
     assert!(shows(&of_swarm, &below), "one peer, one time");
@@ -571,7 +577,7 @@ async fn only_an_accepted_message_is_forwarded() {
     }
 
     // The last block comes after the others had their time, and is the only one that travels.
-    honest.publish(block(4, V::Accept as u8)).await;
+    honest.publish(block(4)).await;
     eventually(|| others.iter().all(|peer| got(peer) >= 2)).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     // The bad peer can still ask for the last block (IWANT), because its score is above the gossip
@@ -582,4 +588,25 @@ async fn only_an_accepted_message_is_forwarded() {
         "only the accepted blocks: {got:?}"
     );
     stop.send_replace(true);
+}
+
+/// SSZ that does not decode is REJECT. The handler does not take it, and cl-chain does not get it.
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_ssz_is_reject_without_validate() {
+    let mut running = Running::start(Answer::Late(Duration::ZERO), HandOffLimits::default()).await;
+    let taken = (running.judging.handler)(captured(
+        running.digest,
+        GossipKind::BeaconBlock,
+        PeerId::random(),
+        vec![0xff; 8],
+    ));
+    assert_eq!(
+        taken,
+        Handled::Reject,
+        "SSZ that does not decode must be REJECT."
+    );
+    assert!(
+        running.judging.verdicts.try_recv().is_err(),
+        "A message that the prefilter REJECTs must not go to cl-chain."
+    );
 }

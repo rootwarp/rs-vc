@@ -163,6 +163,32 @@ fn cap(n: usize, kind: GossipKind) -> Option<usize> {
     caps.cap_at(net().schedule[n].fork_digest, kind)
 }
 
+/// The transform of cl-p2p gives the prefilter the SSZ. That check is the check of the
+/// compressed message after the snappy decode.
+#[test]
+fn prefilter_ssz_matches_prefilter_on_the_decompressed_bytes() {
+    let kind = GossipKind::BeaconBlock;
+    let n = 3;
+    let slot = first_slot(n);
+    let ssz = object(kind, n, slot);
+    let topic = topic(n, kind);
+    let now = time_at(slot);
+    let compressed = check(&topic, &compress(&ssz), now);
+    let decompressed = net().prefilter.prefilter_ssz(&topic, &ssz, now);
+    assert_eq!(
+        decompressed, compressed,
+        "The SSZ check must give the same result as the compressed check."
+    );
+    assert!(decompressed.is_ok(), "A valid block must pass the SSZ check: {decompressed:?}");
+
+    let bad = vec![0xff; 8];
+    let bad_ssz = net().prefilter.prefilter_ssz(&topic, &bad, now);
+    assert!(
+        matches!(bad_ssz, Err(PreVerdict::Reject(_))),
+        "Bytes that do not decode must be REJECT: {bad_ssz:?}"
+    );
+}
+
 /// A valid message of each topic passes under each digest of its forks, at the first and the last
 /// slot of that digest, in the shape of that fork.
 #[test]

@@ -1,6 +1,7 @@
 //! The gossipsub of cl-p2p, subscribed to the configured topics (`beacon_block` by default). In
-//! the service it has a [`Handler`]: it reports the verdicts of cl-chain, and forwards what cl-chain
-//! ACCEPTs. In `devnet-probe` it has none: it reports IGNORE for every message, and forwards no data
+//! the service it has a [`Handler`]: the prefilter of `p2p-wire` IGNOREs or REJECTs first, and
+//! never ACCEPTs. The other messages go to cl-chain, and gossipsub forwards what cl-chain ACCEPTs.
+//! In `devnet-probe` it has none: it reports IGNORE for every message, and forwards no data
 //! message at all.
 //!
 //! - [`config`]: [`GossipConfig`] (topics, caps, timings), the gossipsub settings it builds
@@ -25,7 +26,7 @@ pub(crate) mod tests;
 
 pub use config::{GossipConfig, TopicSet, WireTransform};
 pub use ignore_all::{
-    Captured, Handler, IgnoreAll, IgnoreAllEvent, ProbeGossipsub, ValidationSink,
+    Captured, Handled, Handler, IgnoreAll, IgnoreAllEvent, ProbeGossipsub, ValidationSink,
 };
 pub use topics::{ByteBudget, TopicList, TopicListError, MAX_FORK_DIGESTS};
 

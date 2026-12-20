@@ -6,7 +6,7 @@ use cl_p2p::rpc::codec::{read_response_chunks, ReadError, MAX_RESPONSE_BYTES};
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use ethswarm_fuzz::seeds::{self, Seed};
 use ethswarm_fuzz::{
-    api_params, contexts, gossip_digests, gossip_prefilter, open_envelope, prefilter_message,
+    api_params, contexts, gossip_check, gossip_digests, open_envelope, prefilter_message,
     proto_request, proto_rpcs, proto_targets, responder, rpc_chunk, split_message, store_kind,
     store_rows, store_values, structured_record, topic_caps, E, PREFILTER_TOPICS,
     PROTO_GENERATION_BIT, PROTO_GIVEN_BIT, PROTO_RAW_BIT, REQUEST_SELECTOR, ROUTES, STORE_KINDS,
@@ -817,7 +817,7 @@ fn prefilter_beacon_block_seeds() {
     let got = |name: &str| {
         let bytes = seed("prefilter_beacon_block", name);
         let (topic, data) = split_message(&bytes).unwrap_or_else(|| panic!("{name}"));
-        gossip_prefilter().prefilter(topic, data, u64::MAX)
+        gossip_check(topic, data, u64::MAX)
     };
     for (n, (_, fork, _)) in gossip_digests().iter().enumerate() {
         let Ok(Decoded::BeaconBlock(block)) = got(&format!("valid-digest-{n}")) else {
@@ -903,7 +903,7 @@ fn prefilter_topic_seeds() {
     for target in PREFILTER_TOPICS {
         let got = |name: &str| {
             let (topic, data) = prefilter_message(target, &seed(target, name)).expect(name);
-            gossip_prefilter().prefilter(&topic, &data, u64::MAX)
+            gossip_check(&topic, &data, u64::MAX)
         };
         let first = if gloas_only.contains(&target) { 3 } else { 0 };
         for n in first..4 {

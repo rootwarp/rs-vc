@@ -20,14 +20,15 @@
 //! - `message_id` holds `compute_message_id` to the spec's rule, written out here on its own, and
 //!   to the id gossipsub's `message_id_fn` (`cl_p2p::gossip::config::message_id`) gives the
 //!   message the transform accepted.
-//! - `prefilter_beacon_block` runs `Prefilter::prefilter` (`p2p_wire::gossip`) at the last
-//!   millisecond of the clock, where only a slot past the clock is a future slot, and holds the
-//!   result to the snappy transform and to the decode of the topic's object: a size or snappy
+//! - `prefilter_beacon_block` runs the checks of cl-p2p: the snappy transform, then
+//!   `Prefilter::prefilter_ssz` (`p2p_wire::gossip`) on the decompressed SSZ, at the last
+//!   millisecond of the clock, where only a slot past the clock is a future slot. It holds the
+//!   result to the transform and to the decode of the topic's object: a size or snappy
 //!   REJECT is the error of the transform, a payload REJECT is a message that does not decode at
 //!   the fork of its digest, and a message that passes is an object of its topic, has the shape of
 //!   the fork of its digest, and re-encodes to the decompressed bytes. A message with a slot passes under the digest of its own epoch only,
 //!   from 500 ms before its slot and not one millisecond earlier. The clock does not matter for an
-//!   exit or a slashing.
+//!   exit or a slashing. The prefilter never ACCEPTs.
 //!
 //! Each target of [`PREFILTER_TOPICS`] holds the prefilter to the same on one topic. Its input is a
 //! selector byte ([`DIGEST_MASK`], [`SSZ_BIT`] and the subnet id), then the message: compressed
@@ -141,6 +142,14 @@ pub fn gossip_first_slot(n: usize) -> u64 {
 /// The prefilter of the pinned Sepolia config, with the mainnet preset.
 pub fn gossip_prefilter() -> &'static Prefilter<E> {
     &gossip().prefilter
+}
+
+/// The checks that cl-p2p runs on a gossip message: the snappy transform, then
+/// [`Prefilter::prefilter_ssz`] on the SSZ. Never ACCEPT.
+pub fn gossip_check(topic: &str, data: &[u8], now_ms: u64) -> Result<Decoded<E>, PreVerdict> {
+    let g = gossip();
+    let ssz = g.snappy.inbound(topic, data)?;
+    g.prefilter.prefilter_ssz(topic, &ssz, now_ms)
 }
 
 /// The input of the gossip targets: `topic`'s length (at most 255 bytes), `topic`, then `data`.
@@ -395,7 +404,7 @@ fn prefilter(topic: &str, data: &[u8]) {
     let inner = g.snappy.inbound(topic, data);
     let served = || GossipTopic::parse(topic).expect("a served topic");
     // No arm for an ACCEPT: that variant does not compile here.
-    let decoded = match g.prefilter.prefilter(topic, data, u64::MAX) {
+    let decoded = match gossip_check(topic, data, u64::MAX) {
         Ok(decoded) => decoded,
         Err(PreVerdict::Reject(PreReject::Data(e))) => {
             assert_eq!(inner, Err(e), "REJECT of data the transform accepts");
@@ -446,7 +455,7 @@ fn prefilter(topic: &str, data: &[u8]) {
         "an object of another topic"
     );
     assert!(
-        inner.ok() == Some(ssz),
+        inner.as_ref().ok() == Some(&ssz),
         "the object re-encodes to other bytes"
     );
     // An aggregate and an attester slashing have the same bytes in both forks.
@@ -455,9 +464,10 @@ fn prefilter(topic: &str, data: &[u8]) {
         "the shape of another fork: {:?}",
         shape(&decoded)
     );
+    let raw = inner.expect("a message that passes is decompressed data");
     let Some(slot) = slot else {
         assert_eq!(
-            g.prefilter.prefilter(topic, data, 0),
+            g.prefilter.prefilter_ssz(topic, &raw, 0),
             Ok(decoded),
             "the clock changes the result of an operation"
         );
@@ -471,11 +481,11 @@ fn prefilter(topic: &str, data: &[u8]) {
     );
     let edge = u64::try_from(start_ms(slot) - DISPARITY_MS).unwrap_or(u64::MAX);
     assert!(
-        g.prefilter.prefilter(topic, data, edge).is_ok(),
+        g.prefilter.prefilter_ssz(topic, &raw, edge).is_ok(),
         "slot {slot} is a future slot at {edge}"
     );
     assert_eq!(
-        g.prefilter.prefilter(topic, data, edge - 1),
+        g.prefilter.prefilter_ssz(topic, &raw, edge - 1),
         Err(PreVerdict::Ignore(PreIgnore::FutureSlot { slot })),
         "slot {slot} is no future slot at {edge} - 1"
     );

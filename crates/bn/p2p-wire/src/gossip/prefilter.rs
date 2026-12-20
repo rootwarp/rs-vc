@@ -1,5 +1,5 @@
 //! The checks of a gossip message that need no chain state, before cl-chain sees it
-//! ([`Prefilter::prefilter`]).
+//! ([`Prefilter::prefilter`] on compressed data, [`Prefilter::prefilter_ssz`] on the SSZ).
 //!
 //! They run in this order, the cheap ones first:
 //!
@@ -156,23 +156,73 @@ impl<E: EthSpec> Prefilter<E> {
         raw: &[u8],
         now_ms: u64,
     ) -> Result<Decoded<E>, PreVerdict> {
-        let topic = GossipTopic::parse(topic).map_err(TransformError::Topic)?;
-        let GossipTopic { fork_digest, kind } = topic;
-        let no_cap = TransformError::NoCap(topic);
-        let cap = self.caps.cap_at(fork_digest, kind).ok_or(no_cap.clone())?;
-        if kind == GossipKind::ExecutionPayloadBid {
-            return Err(PreVerdict::Ignore(PreIgnore::NoDecoder(kind)));
+        let parsed = GossipTopic::parse(topic).map_err(TransformError::Topic)?;
+        let cap = self
+            .caps
+            .cap_at(parsed.fork_digest, parsed.kind)
+            .ok_or(TransformError::NoCap(parsed))?;
+        if parsed.kind == GossipKind::ExecutionPayloadBid {
+            return Err(PreVerdict::Ignore(PreIgnore::NoDecoder(parsed.kind)));
         }
         // The size checks come first, so the decode below is of at most `cap` bytes.
         let ssz = decompress_bounded(raw, cap)?;
-        let fork = match peek_slot::<E>(kind, &ssz)? {
+        self.check_ssz(parsed, &ssz, now_ms)
+    }
+
+    /// Checks the decompressed `ssz` of a message on `topic` at `now_ms`. The transform of
+    /// cl-p2p has already done the size and snappy checks.
+    ///
+    /// # Errors
+    ///
+    /// The IGNORE or REJECT of the first check that fails.
+    pub fn prefilter_ssz(
+        &self,
+        topic: &str,
+        ssz: &[u8],
+        now_ms: u64,
+    ) -> Result<Decoded<E>, PreVerdict> {
+        let parsed = GossipTopic::parse(topic).map_err(TransformError::Topic)?;
+        let cap = self
+            .caps
+            .cap_at(parsed.fork_digest, parsed.kind)
+            .ok_or(TransformError::NoCap(parsed))?;
+        if parsed.kind == GossipKind::ExecutionPayloadBid {
+            return Err(PreVerdict::Ignore(PreIgnore::NoDecoder(parsed.kind)));
+        }
+        if ssz.len() > cap {
+            let fork = self
+                .schedule
+                .iter()
+                .find(|i| i.fork_digest == parsed.fork_digest)
+                .ok_or(TransformError::NoCap(parsed))?
+                .fork;
+            return Err(PreVerdict::Reject(PreReject::Payload(DecodeError::TooLarge {
+                kind: parsed.kind.object_kind(),
+                fork,
+                len: ssz.len(),
+                max: cap,
+            })));
+        }
+        self.check_ssz(parsed, ssz, now_ms)
+    }
+
+    /// Checks 3 to 5 of the module docs on the decompressed `ssz` of `topic`.
+    fn check_ssz(
+        &self,
+        topic: GossipTopic,
+        ssz: &[u8],
+        now_ms: u64,
+    ) -> Result<Decoded<E>, PreVerdict> {
+        let GossipTopic { fork_digest, kind } = topic;
+        let no_cap = TransformError::NoCap(topic);
+        let fork = match peek_slot::<E>(kind, ssz)? {
             Some(slot) => self.fork_at(slot, fork_digest, now_ms)?,
             None => {
                 let inputs = self.schedule.iter().find(|i| i.fork_digest == fork_digest);
                 inputs.ok_or(no_cap)?.fork
             }
         };
-        Ok(match decode_for::<E>(kind.object_kind(), fork, &self.network, &ssz)? {
+        Ok(match decode_for::<E>(kind.object_kind(), fork, &self.network, ssz)? {
             Object::SignedBeaconBlock(o) => Decoded::BeaconBlock(Box::new(o)),
             Object::SignedAggregateAndProof(o) => Decoded::BeaconAggregateAndProof(Box::new(o)),
             Object::SingleAttestation(o) => Decoded::BeaconAttestation(o),

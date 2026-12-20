@@ -18,7 +18,7 @@
 
 use super::{hand_off, unix_ms, HandOffLimits, HandOffMetrics, Handed, QUEUE_DROPPED};
 use crate::gossip::config::MESH_N_HIGH;
-use crate::gossip::{Captured, Handler};
+use crate::gossip::{Captured, Handled, Handler};
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use consensus_types::gloas::{PayloadAttestationMessage, SignedExecutionPayloadEnvelope};
 use consensus_types::{forked, EthSpec};
@@ -335,12 +335,12 @@ pub fn start<E: EthSpec>(
     let link = link.clone();
     let handler = move |captured: Captured| {
         let Ok(topic) = GossipTopic::parse(&captured.topic) else {
-            return false;
+            return Handled::Ignore;
         };
         let lane = &lanes[Lane::of(topic.kind) as usize];
         let Some(place) = lane.room.take(captured.source, captured.data.len()) else {
             lane.metrics.add(QUEUE_DROPPED, 1);
-            return false;
+            return Handled::Ignore;
         };
         let ticket = Ticket {
             id: MessageId(captured.message_id.clone()),
@@ -358,7 +358,7 @@ pub fn start<E: EthSpec>(
             message: gossip_message(&topic, captured, slot),
             ticket,
         });
-        true
+        Handled::Later
     };
     Judging {
         handler: Box::new(handler),
