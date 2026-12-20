@@ -225,6 +225,23 @@
 //! that turn did before the tick stays: a block is committed, and a payload is verified in the
 //! store, but its envelope is IGNORE.
 //!
+//! # Fast confirmation
+//!
+//! With [`ChainCore::with_fast_confirmation`] the core updates the fast confirmation rule one time in
+//! each slot, and the confirmed block gives the safe hash of the forkchoiceUpdated. The update is a turn
+//! of its own after the tick of the slot start (`core/confirm.rs` has when it runs, and for how long it
+//! holds the core). Without it, the justified block is the safe one. That is also so until the first
+//! good update, while the last good one is more than one epoch old, and after the last or the first slot
+//! of an epoch had no update.
+//!
+//! The rule confirms only a block that is VALID in the sense of the Optimistic sync specification
+//! (`phase0/fast-confirmation.md`, `is_one_confirmed`). That specification reads the payload in the body
+//! of the block, and a Gloas block has none. Here the status of a block is that of the payload it builds
+//! on, `bid.parent_block_hash`, because the safe hash of the block names that payload
+//! (`gloas/fast-confirmation.md`, `get_safe_execution_block_hash`). The payload of the block itself does
+//! not count, as its builder can withhold it. The safe hash names it only when a child on it is
+//! confirmed, and the status of that child is the status of this payload.
+//!
 //! # Seen roots
 //!
 //! The core keeps the root of each block it committed, and of the anchor, apart from the
@@ -481,6 +498,7 @@ use super::advance::{
 use super::anchor::{Anchor, Missing};
 use super::clock::steady;
 use super::committees::{Committees, For};
+use super::confirm::{ConfirmMetrics, Now, SlotUpdates};
 use super::da_metrics::DaMetrics;
 use super::envelope::{record, EnvelopeHooks};
 use super::gossip::{
@@ -529,7 +547,7 @@ use consensus_types::signing::{
     SignatureSet, SignerRef, BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_PROPOSER,
 };
 use ethswarm_proto::verify::{BlsSet, KeyNamespace, Signer, VerifyOrigin};
-use fork_choice::fcr::FastConfirmation;
+use fork_choice::fcr::{self, FastConfirmation, FcrState};
 use fork_choice::{
     get_ancestor, get_checkpoint_block, get_current_slot, get_current_store_epoch,
     get_forkchoice_store, get_head, insert_verified_payload, invalidate_after_latest_valid_hash,
@@ -955,7 +973,7 @@ impl<E: Preset> CoreQueue<E> {
             let event = tokio::select! {
                 biased;
                 () = &mut ready => return self,
-                event = queued(&mut self) => event,
+                event = queued(&mut self, false) => event,
             };
             match event {
                 Some(Event::Item(Item::Import(ImportItem { reply, .. })))
@@ -1241,6 +1259,8 @@ enum Event<E: Preset> {
     SlotStart,
     /// A try of the accepted envelope of this block, in its own turn.
     Kept(Root),
+    /// The update of the fast confirmation rule of this slot.
+    Confirm,
     /// Data availability may have changed.
     DataReady,
     Item(Item<E>),
@@ -1345,9 +1365,11 @@ pub struct ChainCore<E: Preset> {
     store: Store<E>,
     /// The finalized checkpoint of the store at the last prune of `statuses`.
     finalized: Checkpoint,
-    /// The fast confirmation rule on `store`. Nothing updates it in a slot yet (#1588), so it stays
-    /// [`FcrState::Rebuilding`](fork_choice::fcr::FcrState) and the safe block is the justified one.
+    /// The fast confirmation rule on `store`. Without `slot_updates` it stays
+    /// [`FcrState::Rebuilding`](fcr::FcrState) and the safe block is the justified one.
     confirmation: FastConfirmation,
+    /// `None` until [`Self::with_fast_confirmation`]: nothing updates `confirmation`.
+    slot_updates: Option<SlotUpdates<E>>,
     /// The EL did not find the finalized payload VALID before `statuses` dropped it.
     finalized_optimistic: bool,
     /// The slot of the block of [`Self::from_anchor`]. After a restart on a finalized block, the slot
@@ -1467,6 +1489,7 @@ impl<E: Preset> ChainCore<E> {
             head,
             finalized: store.finalized_checkpoint().clone(),
             confirmation: FastConfirmation::new(&store, None),
+            slot_updates: None,
             finalized_optimistic: true,
             anchor_slot: head.slot,
             anchor: Anchor::new(head.block_root),
@@ -1559,6 +1582,15 @@ impl<E: Preset> ChainCore<E> {
     pub fn with_da_metrics(mut self, metrics: DaMetrics) -> Self {
         self.park.set_metric(metrics.parked);
         self.anchor.set_metric(metrics.anchor_alerts);
+        self
+    }
+
+    /// The same core that updates the fast confirmation rule one time in each slot (see the module
+    /// docs), and counts the updates in `metrics`.
+    #[must_use]
+    pub fn with_fast_confirmation(mut self, metrics: ConfirmMetrics) -> Self {
+        let slot_ms = self.config.slot_duration_ms();
+        self.slot_updates = Some(SlotUpdates::new(metrics, slot_ms));
         self
     }
 
@@ -1844,6 +1876,12 @@ impl<E: Preset> ChainCore<E> {
         self
     }
 
+    /// The fast confirmation rule.
+    #[cfg(feature = "test-hooks")]
+    pub fn confirmation(&self) -> &FastConfirmation {
+        &self.confirmation
+    }
+
     /// The same core that sends each forkchoiceUpdated to `sink`, with `custody_columns` (the
     /// SSZ `CustodyColumnBits` of the advertised custody group count:
     /// [`forkchoice_custody_bits`](crate::da::custody::Custody::forkchoice_custody_bits)).
@@ -2124,11 +2162,13 @@ impl<E: Preset> ChainCore<E> {
         while open || !self.calls.is_empty() || !self.retry.is_empty() || self.park.has_turn() {
             self.shuffle_ahead(runtime);
             let kept = self.park.next_turn(self.room_for_calls());
+            let confirm = self.is_confirm_due(None);
             let landing = &mut self.landing;
             let mut waits = Waits {
                 retry: &mut self.retry,
                 kept,
                 item_first,
+                confirm,
                 statuses: &mut self.statuses_watch,
             };
             let next = next_event(landing, &mut waits, &mut queue, open, slot_start, behind);
@@ -2172,6 +2212,7 @@ impl<E: Preset> ChainCore<E> {
                     self.answer_import(item, turn, verifier, runtime);
                 }
                 Event::Kept(root) => self.try_envelope(root, verifier, runtime),
+                Event::Confirm => self.confirm(),
                 Event::DataReady => self.wake_park(Wake::Data),
                 Event::Item(Item::Envelope(item)) => {
                     self.answer_envelope(item, turn, verifier, runtime);
@@ -3125,6 +3166,9 @@ impl<E: Preset> ChainCore<E> {
                 let snapshots = &self.snapshots;
                 self.advanced.retain(|parent| snapshots.contains(parent));
                 self.committed.insert(imported.block_root);
+                if let Some(updates) = &mut self.slot_updates {
+                    updates.imported(block.message.slot);
+                }
                 if let Some(columns) = &self.columns {
                     columns.committed(CommittedBlock::new(imported.block_root, block));
                 }
@@ -4141,17 +4185,159 @@ impl<E: Preset> ChainCore<E> {
         }
     }
 
+    /// The payload that the finalized block builds on, if it is VALID. The spec lets a node assume that
+    /// for the anchor of the operator (`bellatrix/optimistic-sync.md`, "Checkpoint Sync"). It comes from
+    /// the state, because the bid of a genesis block does not name the genesis payload.
+    fn valid_finalized_payload(&self) -> Option<Hash32> {
+        let root = self.store.finalized_checkpoint().root;
+        let is_valid = !self.finalized_optimistic || root == self.anchor.root();
+        let state = self.store.block_state(root).filter(|_| is_valid)?;
+        Some(state.latest_block_hash)
+    }
+
+    /// `true` if the fast confirmation rule needs its update now. `head_slot` is the slot of the head
+    /// once the waiting votes are applied.
+    fn is_confirm_due(&mut self, head_slot: Option<Slot>) -> bool {
+        if self.slot_updates.is_none() || self.halted().is_some() {
+            return false;
+        }
+        let genesis_ms = u128::from(self.genesis_time) * 1000;
+        let Some(since) = (self.clock)().checked_sub(genesis_ms) else {
+            return false;
+        };
+        let slot_ms = u128::from(self.store.slot_duration_ms().get());
+        let part = |ms: u128| u64::try_from(ms).unwrap_or(u64::MAX);
+        let now = Now {
+            slot: part(since / slot_ms),
+            into_slot: Duration::from_millis(part(since % slot_ms)),
+            store_slot: get_current_slot(&self.store),
+            head_slot,
+        };
+        let updates = self.slot_updates.as_mut();
+        let is_due = updates.is_some_and(|updates| updates.is_due(now));
+        if !is_due && self.skip_slots() {
+            // The EL has the confirmed block as the safe one, and no other turn is sure to come soon.
+            self.publish_head();
+        }
+        is_due
+    }
+
+    /// Tells the rule which slots get no update. `true` if it gives no confirmed block any more.
+    fn skip_slots(&mut self) -> bool {
+        let Some(updates) = &self.slot_updates else {
+            return false;
+        };
+        let was_ready = self.confirmation.state() == FcrState::Ready;
+        let next = updates.next(get_current_slot(&self.store));
+        self.confirmation.skip_to(&self.store, next);
+        was_ready && self.confirmation.state() != FcrState::Ready
+    }
+
+    /// The update of the fast confirmation rule of the current slot (see
+    /// [Fast confirmation](#fast-confirmation)), if it is still due. A new safe block goes to the EL.
+    fn confirm(&mut self) {
+        // The start of the turn can have halted the core.
+        if !self.is_confirm_due(None) {
+            return;
+        }
+        let start = std::time::Instant::now();
+        self.votes.apply(&mut self.store, &self.committees);
+        // The votes can move the head. `publish_head` below takes the new one, also if the rule has an
+        // error or the new head is too old for it.
+        let head = store_head(&self.store).unwrap_or(self.head);
+        if self.is_confirm_due(Some(head.slot)) {
+            if let Some(mut updates) = self.slot_updates.take() {
+                let slot = get_current_slot(&self.store);
+                updates.start(slot);
+                let updated = self.update_confirmation(&mut updates, head, slot);
+                updates.end(slot, updated.is_ok());
+                match updated {
+                    Ok(()) => self.keep_confirmed_root(&mut updates),
+                    Err(error) => {
+                        tracing::warn!(%error, slot, "no fast confirmation in this slot");
+                    }
+                }
+                updates.held(slot, start.elapsed());
+                self.slot_updates = Some(updates);
+            }
+        }
+        self.publish_head();
+    }
+
+    fn update_confirmation(
+        &mut self,
+        updates: &mut SlotUpdates<E>,
+        head: Head,
+        slot: Slot,
+    ) -> Result<(), fork_choice::Error> {
+        if let Some(state) = self.store.block_state(head.block_root) {
+            for caches in [&mut updates.caches, &mut self.caches] {
+                self.committees.lend(state, head.block_root, caches);
+            }
+        }
+        let is_synced = updates.is_synced(head.slot, slot);
+        // As in `prepare_fork_choice`: a deposit without a verdict is an error, and the import of the
+        // next block fetches it.
+        let verdict = |_: Vec<BlsSet>| BlsOutcome::NoVerdict("no VerifyBls call".into());
+        let provider = Provider {
+            post: None,
+            config: &self.config,
+            verdict: &verdict,
+            deposits: &self.deposits,
+            caches: RefCell::new(&mut updates.caches),
+        };
+        let finalized = self.valid_finalized_payload();
+        let (store, statuses) = (&self.store, &self.statuses);
+        let status = |root| block_status(store, statuses, finalized, root);
+        self.confirmation.on_slot(
+            store,
+            &mut self.caches,
+            &mut updates.sources,
+            &provider,
+            &status,
+            is_synced,
+        )
+    }
+
+    /// Stores the confirmed root for the next start, if it is another one. `None` writes nothing: the
+    /// disk then still has the root of before the restart.
+    fn keep_confirmed_root(&mut self, updates: &mut SlotUpdates<E>) {
+        let confirmed = self.confirmation.confirmed_root(&self.store);
+        let (Some(root), Some(imports)) = (confirmed, &mut self.imports) else {
+            return;
+        };
+        if updates.stored == Some(root) {
+            return;
+        }
+        match imports.record_confirmed_root(root) {
+            Ok(()) => updates.stored = Some(root),
+            Err(error) => tracing::warn!(%error, %root, "the confirmed root is not stored"),
+        }
+    }
+
+    /// The confirmed block, if it can be the safe block of the head. `None` also if the last good update
+    /// is too old, or if a slot that moves the checkpoints of the rule had no update.
+    fn safe_root(&mut self) -> Option<Root> {
+        self.skip_slots();
+        let slot = get_current_slot(&self.store);
+        let updates = self.slot_updates.as_ref();
+        if updates.is_some_and(|updates| !updates.is_fresh(slot)) {
+            return None;
+        }
+        self.confirmation
+            .safe_root(&self.store, self.head.block_root)
+    }
+
     /// Sends forkchoiceUpdated for the head when its arguments differ from the last ones sent.
     fn send_forkchoice(&mut self) {
+        let confirmed = self.safe_root();
         let Some(sink) = self.sink.as_deref() else {
             return;
         };
         let view = View {
             store: &self.store,
             head: (self.head.block_root, self.head.payload_status),
-            confirmed: self
-                .confirmation
-                .safe_root(&self.store, self.head.block_root),
+            confirmed,
         };
         match forkchoice_args(&view, self.custody) {
             Ok(args) if self.sent != Some(args) => {
@@ -4594,6 +4780,27 @@ fn store_head<E: Preset>(store: &Store<E>) -> Result<Head, fork_choice::Error> {
     })
 }
 
+/// The status of block `root` for the fast confirmation rule: that of the payload it builds on (see
+/// [Fast confirmation](#fast-confirmation)). `finalized` is the payload of
+/// [`ChainCore::valid_finalized_payload`], which the table does not keep. The zero hash is no payload.
+fn block_status<E: Preset>(
+    store: &Store<E>,
+    statuses: &ExecutionStatuses,
+    finalized: Option<Hash32>,
+    root: Root,
+) -> Option<fcr::ExecutionStatus> {
+    let parent = bid_of(store, &root)?.parent_block_hash;
+    if parent == Hash32::ZERO {
+        return Some(fcr::ExecutionStatus::Valid);
+    }
+    match statuses.status(&parent) {
+        Some(ExecutionStatus::Valid) => Some(fcr::ExecutionStatus::Valid),
+        Some(ExecutionStatus::Optimistic) => Some(fcr::ExecutionStatus::Optimistic),
+        Some(ExecutionStatus::Invalid) => Some(fcr::ExecutionStatus::Invalid),
+        None => (finalized == Some(parent)).then_some(fcr::ExecutionStatus::Valid),
+    }
+}
+
 /// The bid of block `root` of `store`, which holds Gloas blocks only.
 fn bid_of<E: Preset>(store: &Store<E>, root: &Root) -> Option<Bid> {
     let bid = &store
@@ -4727,12 +4934,15 @@ struct Waits<'a, E: Preset> {
     kept: Option<Root>,
     /// An item of the queues goes before `kept`.
     item_first: bool,
+    /// The fast confirmation rule needs its update.
+    confirm: bool,
     statuses: &'a mut Option<watch::Receiver<DaStatuses>>,
 }
 
 /// The next event of the core: the verdict of a newPayload call first, then `slot_start` if it
 /// passed, then a block of `retry`, then an accepted envelope unless an item goes first, then a
-/// data-availability wake, then an item of `queue` while it is `open`, then that envelope, then at
+/// data-availability wake, then an item of `queue` while it is `open` (with the update of the fast
+/// confirmation rule before the gossip queue), then that envelope, then at
 /// once the next tick of a store that is
 /// `behind` the wall clock. `None` once the queues are closed and empty and nothing is waiting.
 async fn next_event<'a, E: Preset>(
@@ -4760,7 +4970,7 @@ async fn next_event<'a, E: Preset>(
         () = data_changed(waits.statuses) => Some(Event::DataReady),
         // `None` once every sender is gone. That is the core's exit, not a disabled arm:
         // a closed channel that only disables its arm would leave the slot timer running.
-        event = queued(queue), if open => event,
+        event = queued(queue, waits.confirm), if open => event,
         Some(root) = ready(waits.kept) => Some(Event::Kept(root)),
         () = ready(()), if behind => Some(Event::SlotStart),
         // Wakes an idle core: polled only if there is nothing to serve.
@@ -4769,15 +4979,17 @@ async fn next_event<'a, E: Preset>(
     }
 }
 
-/// The next item of `queue`, or a data wake on its channel. `None` once every sender is gone
+/// The next item of `queue`, or a data wake on its channel. With `confirm`, [`Event::Confirm`] goes
+/// before the gossip queue, which can always have an item. `None` once every sender is gone
 /// and the queues are empty. A closed data channel is not a wake.
-async fn queued<E: Preset>(queue: &mut CoreQueue<E>) -> Option<Event<E>> {
+async fn queued<E: Preset>(queue: &mut CoreQueue<E>, confirm: bool) -> Option<Event<E>> {
     tokio::select! {
         biased;
         Some(()) = queue.data_ready.recv() => Some(Event::DataReady),
         Some(item) = queue.import.recv() => Some(Event::Item(Item::Import(item))),
         Some(item) = queue.envelope.recv() => Some(Event::Item(Item::Envelope(item))),
         Some(item) = queue.block.recv() => Some(Event::Item(Item::Gossip(item))),
+        () = ready(()), if confirm => Some(Event::Confirm),
         Some(item) = queue.gossip.recv() => Some(Event::Item(Item::Gossip(item))),
         else => None,
     }
@@ -4941,6 +5153,7 @@ impl<E: Preset> StateProvider<E> for CopyPost<'_, E> {
 mod tests {
     use super::*;
     use consensus_types::Minimal;
+    use state_transition::testing::signed_block;
     use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
     use testkit::anchor::load_anchor;
 
@@ -4957,6 +5170,54 @@ mod tests {
     #[test]
     fn the_clock_of_a_new_core_is_the_steady_one() {
         assert!(Arc::ptr_eq(&genesis_core().clock, &steady()));
+    }
+
+    /// The payload of the finalized block is VALID for the fast confirmation if the EL said so, or if that
+    /// block is the anchor of the operator. Its hash is the one of the genesis state, because the bid of
+    /// a genesis block does not name it.
+    #[test]
+    fn the_payload_of_the_anchor_is_valid_and_a_later_one_needs_the_el() {
+        let mut core = genesis_core();
+        let root = core.anchor.root();
+        let payload = core.store.block_state(root).unwrap().latest_block_hash;
+        assert!(core.finalized_optimistic);
+        assert_eq!(core.valid_finalized_payload(), Some(payload));
+        core.anchor = Anchor::new(Root::repeat_byte(0x11));
+        assert_eq!(core.valid_finalized_payload(), None);
+        core.finalized_optimistic = false;
+        assert_eq!(core.valid_finalized_payload(), Some(payload));
+    }
+
+    /// The update runs no shuffle for committees that are ready. The block comes after an empty slot, so the
+    /// rule reads the committees of that slot.
+    #[test]
+    fn the_update_takes_the_ready_committees() {
+        for is_ready in [true, false] {
+            let mut core = genesis_core().with_fast_confirmation(ConfirmMetrics::default());
+            let anchor = core.anchor.root();
+            let mut post = core.store.block_state(anchor).unwrap().clone();
+            let mut block = signed_block::<Minimal>(2, 0);
+            block.message.parent_root = anchor;
+            let bid = &mut block.message.body.signed_execution_payload_bid.message;
+            bid.parent_block_hash = post.latest_block_hash;
+            let start_of =
+                |slot: Slot| core.genesis_time * 1000 + slot * core.config.slot_duration_ms();
+            let [at_2, at_3] = [2, 3].map(start_of);
+            post.slot = 2;
+            fork_choice::on_tick(&mut core.store, at_2).unwrap();
+            fork_choice::testing::mark_payload_verified(&mut core.store, anchor);
+            on_block(&mut core.store, &CopyPost { post: &post }, &block).unwrap();
+            fork_choice::on_tick(&mut core.store, at_3).unwrap();
+            let head = store_head(&core.store).unwrap();
+            assert_eq!(head.slot, 2);
+            if is_ready {
+                core.committees
+                    .get(&post, 0, For::Head, |shuffle| shuffle());
+            }
+            let mut updates = core.slot_updates.take().unwrap();
+            core.update_confirmation(&mut updates, head, 3).unwrap();
+            assert_eq!(core.caches.shuffles(), usize::from(!is_ready));
+        }
     }
 
     /// No envelope that names the genesis block is an alert, also one that the EL calls INVALID. The same
@@ -5015,7 +5276,7 @@ mod tests {
         let mut slots = Vec::new();
         for _ in 0..=MAX_BLOCK_CHECKS_PER_PEER {
             let Some(Event::Item(Item::Gossip(GossipQueued::Item(item)))) =
-                queued(&mut items).await
+                queued(&mut items, false).await
             else {
                 panic!("a gossip item");
             };
@@ -5054,7 +5315,7 @@ mod tests {
         assert_eq!(refused, Some(SubmitError::PeerShare));
         check("b", 10).await.expect("a place of another peer");
         for _ in 0..=MAX_BLOCK_CHECKS_PER_PEER {
-            let next = queued(&mut items).await;
+            let next = queued(&mut items, false).await;
             let Some(Event::Item(Item::Gossip(GossipQueued::Item(item)))) = next else {
                 panic!("an envelope goes first");
             };
@@ -5092,7 +5353,7 @@ mod tests {
             });
         }
         for _ in 0..4 {
-            assert!(queued(&mut items).await.is_some());
+            assert!(queued(&mut items, false).await.is_some());
         }
         let ended = calls.join_all().await;
         let refused = ended.iter().filter(|e| **e == Some(SubmitError::Full));

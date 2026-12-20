@@ -109,7 +109,9 @@ use crate::canon::CanonicalChain;
 use crate::compiled_config::check_compiled_config;
 use crate::core::clock::steady;
 use crate::core::publish::{ChainViews, Publisher};
-use crate::core::{queue, ChainCore, DaMetrics, Progress, MAX_BLOCK_CHECKS_PER_PEER};
+use crate::core::{
+    queue, ChainCore, ConfirmMetrics, DaMetrics, Progress, MAX_BLOCK_CHECKS_PER_PEER,
+};
 use crate::da::fetch::{until_payload_due, CommittedBlock};
 use crate::da::source::P2pColumns;
 use crate::engine::client::{
@@ -282,6 +284,9 @@ pub async fn serve<E: Preset>(
 
     let envelopes = EnvelopeMetrics::register(metrics);
     let waiting = DaMetrics::register(metrics);
+    let confirming = settings
+        .fast_confirmation
+        .then(|| ConfirmMetrics::register(metrics));
 
     let runtime = Handle::current();
     let (core, items) = queue::<E>(CORE_QUEUE);
@@ -318,6 +323,10 @@ pub async fn serve<E: Preset>(
                     .with_lost_envelopes(lost.hook())
                     .with_publisher(publisher)
                     .map_err(std::io::Error::other)?;
+                let core = match confirming {
+                    Some(metrics) => core.with_fast_confirmation(metrics),
+                    None => core,
+                };
                 let _ = serving.send(());
                 let items = runtime.block_on(idle).map_err(std::io::Error::other)?;
                 let thread = core.spawn(items, verifier, runtime)?;

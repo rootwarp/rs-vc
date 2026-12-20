@@ -195,6 +195,36 @@ file can grow to. It reserves address space, not disk.
 - **A change of the value.** Stop cl-store first. MDBX cannot change the size while another process
   has the file open, and then cl-chain does not start. cl-store takes the size from the file.
 
+## Fast confirmation
+
+`fast_confirmation` in `[chain]`, default `false`. It chooses the safe block that the
+execution layer gets.
+
+| Value | Safe block |
+|---|---|
+| `false` | the justified block. The fast confirmation rule does not run. |
+| `true` | the confirmed block of the rule. The justified block until the first good update, while the last good one is more than one epoch old, after the last or the first slot of an epoch had no update, and while the confirmed block is not on the chain of the head. |
+
+**Leave it `false` until #1841 is done.** The update runs on the thread that imports the blocks, one time in
+each slot. With 1,664,885 validators it holds that thread for about 0.1 s in most slots, and for up to
+about 1.2 s in the first slots of an epoch that have no block yet \[est\]. #1841 measures it on the
+reference host.
+
+A slot has its update after the attestations of the slots before, and before the attestations of the slot
+are due (a quarter of the slot). Work that waits goes first. A slot that has no update is not caught up.
+In the last and in the first slot of an epoch the update moves the checkpoints of the rule. If one of them
+has no update, the rule starts again. It gives a confirmed block after the updates of the last slot of an
+epoch and of the first slots of the two epochs after it.
+
+- `chain_fast_confirmation_updates_total` and `chain_fast_confirmation_errors_total`: an update with an
+  error leaves the confirmed block as it was, and the next slot has an update again.
+- `chain_fast_confirmation_skipped_total{reason}`: `late` (the attestations were due), `missed` (the next
+  slot came first), `old_head` (the head is older than the previous epoch) and `paused` (an update took
+  the whole time that a slot has for it: no update before the last slot of the next epoch).
+- `chain_fast_confirmation_seconds`: the time of one update.
+
+The node stores the confirmed block, so a restart starts from it.
+
 ## Blocks, columns and envelopes from peers
 
 cl-chain asks peers for a block that it does not have, for the data columns that it samples, and for a

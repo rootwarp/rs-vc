@@ -51,6 +51,10 @@
 //!   ([`DEFAULT_STORE_MAP_GIB`] unless given). It takes address space and no disk. Stop cl-store
 //!   before a start with another value: MDBX cannot change it while a reader has the store open,
 //!   and then cl-chain does not start.
+//! - **`fast_confirmation`** set to `true` updates the fast confirmation rule in each slot, and its
+//!   confirmed block gives the safe block of the execution layer. `false` unless given: the safe block is
+//!   then the justified one. Leave it `false` until the update is measured on the reference host (#1841),
+//!   because it runs on the thread that imports the blocks.
 //! - **A path** is absolute and below `/`, with no `..` and no NUL.
 //! - **The UIDs** of `[callers]`, `verify_uid` and `[chain.engine] uid` are never 0, and no two of
 //!   them are the same, because cl-chain knows a service by its UID only.
@@ -201,6 +205,7 @@ struct ChainTable {
     verify_uid: u32,
     p2p_socket: Option<PathBuf>,
     store_map_gib: Option<u32>,
+    fast_confirmation: Option<bool>,
     verify_timeout_ms: Option<u64>,
     verify_wait_ms: Option<u64>,
     #[serde(default)]
@@ -235,6 +240,8 @@ pub struct ChainSettings {
     pub p2p_socket: PathBuf,
     /// The upper limit of the memory map of the store, in GiB (`store_map_gib`).
     pub store_map_gib: u32,
+    /// Whether the fast confirmation rule gives the safe block (`fast_confirmation`).
+    pub fast_confirmation: bool,
     /// The network.
     pub network: ChainNetwork,
     /// Our node ID.
@@ -352,6 +359,7 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
         data_dir,
         p2p_socket,
         store_map_gib,
+        fast_confirmation: table.fast_confirmation.unwrap_or(false),
         network,
         node_id,
         verify_socket,
@@ -829,6 +837,7 @@ mod tests {
                 s.engine_socket,
                 s.p2p_socket,
                 s.store_map_gib,
+                s.fast_confirmation,
             ))
         };
         assert_eq!(
@@ -838,12 +847,14 @@ mod tests {
                 994,
                 DEFAULT_ENGINE_SOCKET.into(),
                 DEFAULT_P2P_SOCKET.into(),
-                6144
+                6144,
+                false
             )
         );
         assert_eq!(
             node(
-                "data_dir = \"/srv/chain\"\np2p_socket = \"/srv/p2p.sock\"\nstore_map_gib = 1\n",
+                "data_dir = \"/srv/chain\"\np2p_socket = \"/srv/p2p.sock\"\nstore_map_gib = 1\n\
+                 fast_confirmation = true\n",
                 "uid = 7\nsocket = \"/srv/engine.sock\"\n"
             )
             .unwrap(),
@@ -852,7 +863,8 @@ mod tests {
                 7,
                 "/srv/engine.sock".into(),
                 "/srv/p2p.sock".into(),
-                1
+                1,
+                true
             )
         );
         let p2p = ipc::uds::SocketDir::new("cl-p2p").unwrap().socket_path();
