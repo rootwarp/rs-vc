@@ -46,6 +46,7 @@
 //!   take every slot.
 
 use std::borrow::Cow;
+use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
@@ -72,6 +73,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 use tokio::time::{Instant, Sleep};
 use tonic::transport::Channel;
+use tower::Service;
 
 use crate::network::NodeNetwork;
 use crate::node_state::NodeState;
@@ -410,16 +412,15 @@ pub fn is_bare_host(entry: &str) -> bool {
 /// Every route, each non-streaming one under `request_timeout`, with the 404 and 405 fallbacks.
 /// `/eth/v1/events` streams, so it is mounted without the timeout.
 pub fn router(state: ApiState, request_timeout: Duration) -> Router {
-    app(
+    let timed = crate::limits::apply(
         Router::new()
             .merge(crate::routes::node::routes())
             .merge(crate::routes::config::routes())
             .merge(crate::routes::beacon::routes())
             .merge(crate::routes::debug::routes()),
-        crate::sse::routes(),
-        request_timeout,
-    )
-    .with_state(state)
+        crate::limits::RequestLimits::default(),
+    );
+    app(timed, crate::sse::routes(), request_timeout).with_state(state)
 }
 
 /// `timed`, each route under `request_timeout`, then `streaming` without it, then the 404 and
@@ -680,6 +681,32 @@ fn limit_unacked(stream: &TcpStream, unacked: Duration) {
 #[cfg(not(target_os = "linux"))]
 fn limit_unacked(_: &TcpStream, _: Duration) {}
 
+/// Inserts the peer [`crate::limits::ClientId`] on each request of one connection.
+#[derive(Clone)]
+struct InsertClient {
+    inner: Router,
+    id: crate::limits::ClientId,
+}
+
+impl<B> Service<http::Request<B>> for InsertClient
+where
+    B: Send + 'static,
+    Router: Service<http::Request<B>, Response = Response, Error = Infallible>,
+{
+    type Response = Response;
+    type Error = Infallible;
+    type Future = <Router as Service<http::Request<B>>>::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Service::<http::Request<B>>::poll_ready(&mut self.inner, cx)
+    }
+
+    fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
+        request.extensions_mut().insert(self.id);
+        self.inner.call(request)
+    }
+}
+
 /// Serves `router` on `listener` under `limits` until `shutdown`. Then it stops accepting, lets
 /// the open requests finish, and returns once every connection is closed.
 ///
@@ -696,7 +723,6 @@ pub async fn serve(
 ) {
     let hosts: Arc<[String]> = limits.allowed_hosts.into();
     let app = router.layer(middleware::from_fn_with_state(hosts, check_host));
-    let service = TowerToHyperService::new(app);
     let mut builder = auto::Builder::new(TokioExecutor::new()).http1_only();
     builder
         .http1()
@@ -755,11 +781,15 @@ pub async fn serve(
             }
             continue; // `stream` drops here.
         };
-        let (builder, service) = (builder.clone(), service.clone());
+        let (builder, app) = (builder.clone(), app.clone());
         let mut draining = drain.subscribe();
         tokio::spawn(async move {
             let _slot = slot;
             let io = TokioIo::new(WriteTimeout::new(stream, write_timeout));
+            let service = TowerToHyperService::new(InsertClient {
+                inner: app,
+                id: crate::limits::ClientId(peer.ip()),
+            });
             let connection = builder.serve_connection(io, service);
             tokio::pin!(connection);
             let ended = tokio::select! {

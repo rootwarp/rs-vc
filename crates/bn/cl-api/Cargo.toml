@@ -45,6 +45,8 @@ tree_hash = { workspace = true }
 # `net`, `sync`, and `time`.
 tokio = { workspace = true }
 tonic = { workspace = true }
+# Per-connection insert of the peer ClientId in `server::serve`.
+tower = { workspace = true }
 tracing = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
