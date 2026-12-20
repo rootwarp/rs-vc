@@ -3,7 +3,7 @@
 //! `ImportService`.
 
 use crate::el::{self, Block, El, State};
-use crate::host::{me, Host, SHARED_UID, WAIT};
+use crate::host::{me, Host, WAIT};
 use crate::support::{envelope_of, proposer_set, slot_start_clock, Answer, FakeVerify};
 use blst::min_pk::SecretKey;
 use cl_chain::core::{ChainCore, Outcome};
@@ -13,7 +13,6 @@ use cl_chain::import::install::{Installer, Parts};
 use cl_chain::network::{chain_link, system_ms, ChainNetwork};
 use cl_chain::persist::budget::{Budget, DiskBudget};
 use cl_chain::persist::durable::{ElStatus, FileSet, ImportRecord, PayloadStatus};
-use cl_chain::service::NODE_CALLERS;
 use cl_chain::verify::client::BlsOutcome;
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier};
 use cl_chain::verify::key_feeds::KeyFeeds;
@@ -49,7 +48,6 @@ use pb::req_resp_service_client::ReqRespServiceClient;
 use ssz::{Decode, Encode};
 use state_transition::signatures::randao_signature_set;
 use state_transition::{state_root, SignatureSet};
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
@@ -333,39 +331,7 @@ pub fn host(network: &Net, extra: &str) -> Host {
 /// [`host`] for the key of cl-p2p that has the node ID `node_id`.
 pub fn host_of(network: &Net, node_id: U256, extra: &str) -> Host {
     let genesis = (network.yaml.clone(), network.genesis.clone());
-    Host::on(genesis, "verify", "127.0.0.1:1", |text| {
-        let (head, _) = text.split_once("[callers]").unwrap();
-        let (_, chain) = text.split_once("[chain]\n").unwrap();
-        let uid = me().0;
-        let mut methods = BTreeMap::<&str, Vec<&str>>::new();
-        let mut text = format!("{head}[callers]\n");
-        for (caller, allowed) in NODE_CALLERS {
-            text += &format!("{caller} = {uid}\n");
-            for method in allowed {
-                methods.entry(method).or_default().push(caller);
-            }
-        }
-        text += "\n[methods]\n";
-        for (method, callers) in methods {
-            text += &format!("\"{method}\" = {callers:?}\n");
-        }
-        assert!(chain.contains(SHARED_UID), "{chain}");
-        text += "\n[chain]\nmode = \"node\"\n";
-        for line in chain
-            .lines()
-            .filter(|l| !l.starts_with("reference_api_url"))
-        {
-            text += &line.replace("columns_dir", "data_dir");
-            text += "\n";
-            if line.starts_with("verify_socket") {
-                text += &line.replace("verify", "p2p").replace("/p2p/", "/verify/");
-                text += "\n";
-            }
-        }
-        let hex = |id: U256| hex::encode(id.to_be_bytes::<32>());
-        let text = text.replace(&hex(U256::from(7)), &hex(node_id));
-        text + &format!("verify_wait_ms = 30000\n\n[chain.engine]\nuid = {uid}\n{extra}")
-    })
+    Host::on(genesis, node_id, |text| text + extra)
 }
 
 /// cl-p2p with one peer. A request gets the objects that it names.
@@ -498,7 +464,7 @@ impl NetworkService for OnePeer {
 
 /// The `data_dir` of a [`host`].
 pub fn data_dir(host: &Host) -> PathBuf {
-    host.columns.clone()
+    host.data.clone()
 }
 
 /// The map size of the env at `store`, as a reader beside its writer sees it.

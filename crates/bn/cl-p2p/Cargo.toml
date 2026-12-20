@@ -128,9 +128,8 @@ ethereum_ssz = { workspace = true }
 bs58 = { workspace = true }
 # limits::outbound_semaphore_proptest; the version cl-verify-cache already uses.
 proptest = { workspace = true }
-# gossip::tests::custody_columns: cl-chain's custody column store behind the ignore-all
-# gossipsub, on a temp column env. Test-only: the binaries link no store
-# (scripts/check-m2a-deps.sh reads the normal dependencies).
+# cl-chain's own servers behind the clients of this crate, on temp column envs. Test-only: the
+# binaries link no store (scripts/check-m2a-deps.sh reads the normal dependencies).
 cl-chain = { workspace = true }
 # test-hooks: the tests' column stores open stamped (`ColumnWriter::open_seeded`).
 cl-chain-columns = { workspace = true, features = ["test-hooks"] }

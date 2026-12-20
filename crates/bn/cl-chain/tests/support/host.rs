@@ -1,8 +1,10 @@
 //! The files and the process of one cl-chain that reads its config from `$CL_CHAIN_TEST_CONFIG`.
 //! The crate that includes this module names the program: `crate::CL_CHAIN`.
 
-use cl_chain::probe::service::CHAIN_METHODS;
+use cl_chain::service::NODE_CALLERS;
+use consensus_types::primitives::U256;
 use ipc::testkit::devnet::write_network_file;
+use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -106,6 +108,9 @@ impl Drop for Owned {
 /// The key of a host where each service runs as one user, as the test user does here.
 pub const SHARED_UID: &str = "allow_shared_uid_without_caller_separation = true\n";
 
+/// How long the start of a host waits for cl-verify.
+pub const VERIFY_WAIT: &str = "verify_wait_ms = 30000\n";
+
 /// The files of one service: its config, network, runtime root, state and cl-verify's socket,
 /// on a path with no symlink and no directory that the test user can write above its own.
 pub struct Host {
@@ -113,17 +118,17 @@ pub struct Host {
     pub config: PathBuf,
     pub socket: PathBuf,
     pub verify: PathBuf,
-    /// The store's directory (made by the service).
-    pub columns: PathBuf,
+    /// The `data_dir` (made by the service).
+    pub data: PathBuf,
     _sealed: Sealed,
 }
 
 impl Host {
-    /// On the network of this `config.yaml` and `genesis.ssz`.
+    /// A node with the node ID `node_id` on the network of this `config.yaml` and `genesis.ssz`.
+    /// `edit` changes its config, which ends with the keys of `[chain.engine]`.
     pub fn on(
         (yaml, genesis): (String, Vec<u8>),
-        verify_dir: &str,
-        reference: &str,
+        node_id: U256,
         edit: impl FnOnce(String) -> String,
     ) -> Self {
         let dir = tempfile::Builder::new().tempdir_in(config_root()).unwrap();
@@ -139,29 +144,39 @@ impl Host {
         let mut text = format!(
             "network_dir = \"{}\"\nmetrics_port = 9102\nlog_level = \"debug\"\n\
              drain_timeout_ms = 5000\n\n[socket]\nroot = \"{}\"\ngroup = {gid}\n\n\
-             [callers]\ncl-p2p = {uid}\n\n[methods]\n",
+             [callers]\n",
             net.display(),
             root.join("run").display()
         );
-        for m in CHAIN_METHODS {
-            text.push_str(&format!("\"{m}\" = [\"cl-p2p\"]\n"));
+        for (caller, _) in NODE_CALLERS {
+            text += &format!("{caller} = {uid}\n");
         }
-        text.push_str(&format!(
-            "\n[chain]\nreference_api_url = \"http://{reference}\"\n\
-             node_id = \"0x{}07\"\nverify_socket = \"{}\"\nverify_uid = {uid}\n\
-             columns_dir = \"{}\"\n{SHARED_UID}",
-            "00".repeat(31),
-            root.join(verify_dir).join("cl-verify.sock").display(),
-            root.join("state/columns").display()
-        ));
+        text += "\n[methods]\n";
+        let methods: BTreeSet<&str> = NODE_CALLERS.iter().flat_map(|(_, m)| *m).copied().collect();
+        for method in methods {
+            let allowed = NODE_CALLERS.iter().filter(|(_, m)| m.contains(&method));
+            let allowed: Vec<&str> = allowed.map(|(caller, _)| *caller).collect();
+            text += &format!("\"{method}\" = {allowed:?}\n");
+        }
+        let verify = root.join("verify/cl-verify.sock");
+        let data = root.join("state/data");
+        text += &format!(
+            "\n[chain]\nmode = \"node\"\nnode_id = \"0x{}\"\nverify_socket = \"{}\"\n\
+             verify_uid = {uid}\np2p_socket = \"{}\"\ndata_dir = \"{}\"\n{SHARED_UID}\
+             {VERIFY_WAIT}\n[chain.engine]\nuid = {uid}\n",
+            hex::encode(node_id.to_be_bytes::<32>()),
+            verify.display(),
+            verify.with_file_name("cl-p2p.sock").display(),
+            data.display(),
+        );
         let text = edit(text);
         let config = root.join("cl-chain.toml");
         write_read_only(&config, &text);
         let sealed = Sealed::new(root);
         Self {
             socket: root.join("run/cl-chain/cl-chain.sock"),
-            verify: root.join(verify_dir).join("cl-verify.sock"),
-            columns: root.join("state/columns"),
+            verify,
+            data,
             config,
             _sealed: sealed,
             _dir: dir,

@@ -21,8 +21,8 @@ workspace = true
 test-support = ["testkit/test-support", "cl-p2p/testkit"]
 
 [dependencies]
-# The probe swarm, its req/resp and range requester (cl-p2p), our discv5 (cl-discv5) and probe
-# mode's Status provider (cl-chain) meet here: cl-p2p links neither discv5 nor cl-chain
+# The probe swarm, its req/resp and range requester (cl-p2p), our discv5 (cl-discv5) and the
+# network and probe mode of cl-chain meet here: cl-p2p links neither discv5 nor cl-chain
 # (scripts/check-m2a-deps.sh), and testkit, which cl-chain's tests use, links neither.
 cl-p2p = { workspace = true }
 cl-discv5 = { workspace = true }

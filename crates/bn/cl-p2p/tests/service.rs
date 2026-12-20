@@ -2,10 +2,9 @@
 //! the credential, cl-chain over its socket, its own socket and `/metrics`, and a clean stop on
 //! SIGTERM.
 //!
-//! cl-chain is the real probe service (`cl_chain::probe::service::ProbeService`) in this test
-//! process, as the test user, its reference API refusing every connection (so our Status has
-//! no sample and nothing is dialled); its new store is stamped from a fixture anchor block. cl-discv5 is
-//! a fake ([`FakeDiscovery`]): `GetLocalEnr`
+//! cl-chain is its real servers in this test process, as the test user, with no chain (so there is no
+//! Status and nothing is dialled) and an empty column store. `crates/tools/bn-e2e` runs the whole
+//! cl-chain. cl-discv5 is a fake ([`FakeDiscovery`]): `GetLocalEnr`
 //! answers a record with a chosen `cgc`, and `WatchPeers` sends its hello and fails, so cl-p2p
 //! tries again. Without it cl-p2p runs on and keeps trying.
 //! It takes our attestation subnets from `UpdateEnr`.
@@ -25,11 +24,19 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use cl_chain::core::queue;
+use cl_chain::da::custody::{Advertise, Custody, EnrCgc, EnrError};
+use cl_chain::gossip::subscriptions::{Attnets, Backbone, Subscriptions};
+use cl_chain::gossip::{Dispatch, GossipServer};
+use cl_chain::import::service::ImportServer;
 use cl_chain::network::{chain_link, system_ms, ChainNetwork};
-use cl_chain::probe::service::{Anchor, ProbePlan, ProbeService};
-use cl_chain::probe::BeaconApi;
-use cl_chain::verify::client::{KzgOutcome, KzgVerifier};
+use cl_chain::reqresp::{
+    ChainStatus, ColumnServer, ReqRespServer, ServeBudget, StatusLookup, WallClock,
+};
+use cl_chain::verify::client::{BlsOutcome, BlsVerifier};
+use cl_chain::ChainStub;
 use cl_chain_columns::testing::Seeded;
+use cl_chain_columns::ColumnWriter;
 use cl_p2p::rpc::codec::{Deadlines, RpcCodec, RpcRequest};
 use cl_p2p::testkit::FakeDiscovery;
 use consensus_types::das::{compute_subscribed_subnets, custody_columns, CUSTODY_REQUIREMENT};
@@ -40,7 +47,7 @@ use ethswarm_proto::p2p::network_service_client::NetworkServiceClient;
 use ethswarm_proto::p2p::{
     GetNodeIdentityRequest, ListNodePeersRequest, ListPeersRequest, ReportPeerRequest,
 };
-use ethswarm_proto::verify::KzgCellProof;
+use ethswarm_proto::verify::BlsSet;
 use futures::StreamExt as _;
 use ipc::testkit::devnet::{
     devnet_genesis_state, write_network_file, DEVNET_GENESIS, KURTOSIS_CONFIG,
@@ -68,12 +75,48 @@ const SECRET: [u8; 32] = [0x42; 32];
 const WAIT: Duration = Duration::from_secs(60);
 const TOPICS: &str = include_str!("../../../../ops/probe/gossip-topics.toml");
 
-/// Passes every cell.
-struct Valid;
+/// cl-verify is down.
+struct NoVerify;
 
-impl KzgVerifier for Valid {
-    async fn verify_cells(&self, _: Vec<KzgCellProof>, _: Duration) -> KzgOutcome {
-        KzgOutcome::Valid
+impl BlsVerifier for NoVerify {
+    async fn verify_sets(&self, _: Vec<BlsSet>, _: tokio::time::Instant) -> BlsOutcome {
+        BlsOutcome::NoVerdict("cl-verify is down".into())
+    }
+}
+
+/// cl-chain has no chain yet.
+struct NoStatus;
+
+impl ChainStatus for NoStatus {
+    fn status(&self) -> StatusLookup<'_> {
+        let none = tonic::Status::unavailable("no chain yet");
+        Box::pin(std::future::ready(Err(none)))
+    }
+}
+
+/// The record of the custody group count is not under test here.
+struct NoEnr;
+
+impl EnrCgc for NoEnr {
+    fn set_cgc(&mut self, _: u64) -> Result<(), EnrError> {
+        Ok(())
+    }
+}
+
+/// The attestation subnets of a node ID. Node mode of cl-chain has no [`Backbone`] yet and names no
+/// attestation subnet, so this stand-in shows nothing about the subnets that a node joins.
+#[derive(Debug)]
+struct SubnetsOf(U256);
+
+impl Backbone for SubnetsOf {
+    fn at(&self, epoch: u64) -> Option<Attnets> {
+        let bits = compute_subscribed_subnets::<Minimal>(self.0, epoch)
+            .iter()
+            .fold(0, |bits, subnet| bits | 1 << subnet);
+        Some(Attnets {
+            bits,
+            metadata_seq: 1,
+        })
     }
 }
 
@@ -89,17 +132,6 @@ fn mkdir(path: &Path, mode: u32) {
 
 fn network_yaml() -> String {
     format!("{KURTOSIS_CONFIG}MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: 4096\n")
-}
-
-/// The reference's finalized block that a new store is stamped with: a Gloas block at slot 8.
-fn anchor() -> Anchor {
-    use ssz::Encode as _;
-    use tree_hash::TreeHash as _;
-    let block = p2p_wire::testkit::gloas_block::<Minimal>(8);
-    Anchor {
-        root: block.message.tree_hash_root().0,
-        ssz: block.as_ssz_bytes(),
-    }
 }
 
 /// The node ID of [`SECRET`], as cl-p2p computes it.
@@ -324,32 +356,41 @@ impl Host {
         Owned::spawn(command)
     }
 
-    /// cl-chain's probe service for `node_id`, served on its socket until dropped.
+    /// cl-chain's servers for `node_id`, on its socket until dropped.
     fn chain(&self, node_id: U256) -> tokio::task::JoinHandle<()> {
         let config = ChainConfig::from_devnet_yaml(network_yaml().as_bytes()).unwrap();
         let net = ChainNetwork::new("cl-chain/test", config, DEVNET_GENESIS).unwrap();
-        let plan = ProbePlan {
-            link: chain_link::<Minimal>(&net, system_ms()).unwrap(),
-            node_id,
-            columns_dir: self.dir.path().join("state/columns"),
-            reference: BeaconApi::new("http://127.0.0.1:1", Duration::from_millis(200)).unwrap(),
-            kzg: Valid,
-            verify_timeout: Duration::from_secs(5),
-            cgc_set_slot: 0,
-            anchor: Some(anchor()),
-            disk_budget: Default::default(),
-        };
-        let service = ProbeService::<Minimal, Valid>::open(
-            &net,
-            plan,
-            &mut prometheus_client::registry::Registry::default(),
-        )
-        .unwrap();
+        let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let (core, items) = queue::<Minimal>(8);
+
+        let dir = self.dir.path().join("state/columns");
+        let store = Arc::new(ColumnWriter::open_seeded(dir).unwrap());
+        let advertise = Advertise::default();
+        let custody = Custody::open(Arc::clone(&store), NoEnr, node_id, advertise, 0).unwrap();
+        let clock = WallClock::new(net.params()).unwrap();
+        let columns = ColumnServer::new(store, node_id, Arc::new(clock), ServeBudget::default());
+        let columns = Arc::new(columns.following(Arc::default()));
+        let req_resp = ReqRespServer::new(link.clone(), columns).serving_status(Arc::new(NoStatus));
+
+        let subscriptions = Subscriptions::new(&net, custody.custody_columns())
+            .with_backbone(Arc::new(SubnetsOf(node_id)));
+        let schedule = *net.config().fork_schedule();
+        let dispatch = Dispatch::new(core.clone(), Arc::new(NoVerify), schedule);
+        let gossip = GossipServer::new(link.clone(), dispatch, stopped.clone())
+            .with_subscriptions(subscriptions, Arc::new(system_ms));
+        let imports = ImportServer::new(link.clone(), core, stopped);
+        let routes = ChainStub::new(link)
+            .serving(req_resp)
+            .services_of_node(imports, gossip)
+            .into_routes();
         let listener = tokio::net::UnixListener::bind(&self.chain_socket).unwrap();
-        let routes = service.routes();
         tokio::spawn(async move {
-            let _service = service;
-            let _ = ipc::stub::serve_uds(listener, routes, std::future::pending()).await;
+            let _stop = stop;
+            tokio::select! {
+                _ = ipc::stub::serve_uds(listener, routes, std::future::pending()) => {}
+                _ = items.ignore_until(std::future::pending(), "no chain yet") => {}
+            }
         })
     }
 }
@@ -439,9 +480,7 @@ async fn the_service_runs_and_stops_cleanly_on_sigterm() {
     let config = ChainConfig::from_devnet_yaml(network_yaml().as_bytes()).unwrap();
     let net = ChainNetwork::new("cl-p2p/test", config, DEVNET_GENESIS).unwrap();
     let epoch = net.epoch_at(system_ms()).unwrap();
-    let bits = compute_subscribed_subnets::<Minimal>(our_node_id(), epoch)
-        .iter()
-        .fold(0, |bits, subnet| bits | 1 << subnet);
+    let bits = SubnetsOf(our_node_id()).at(epoch).unwrap().bits;
     fake.wait_for_attnets(bits).await;
     assert!(
         std::fs::symlink_metadata(&host.p2p_socket).is_ok(),

@@ -1610,100 +1610,23 @@ async fn a_neighbour_dial_that_fails_names_the_address() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Storing custody columns.
+// Capturing custody columns.
 
-/// The probe on a custody column subnet, with cl-chain's column store
-/// (`cl_chain::probe::ColumnIngest`) behind it: every message is reported IGNORE, and its
-/// decoded sidecar goes from the capture tap to the store, as cl-p2p hands sidecars to cl-chain.
-/// The reference node and cl-verify are stubs (the storage contract is tested in cl-chain).
+/// The probe on a custody column subnet: every message is reported IGNORE, and its sidecar goes from
+/// the capture tap to the hand-off, as it was published.
 mod custody_columns {
     use super::*;
-    use cl_chain::da::custody::{Advertise, Custody, EnrCgc, EnrError};
-    use cl_chain::probe::{
-        ApiError, BlockApi, Checkpoint, ColumnContract, ColumnIngest, ColumnMetrics, GossipColumn,
-        Header, IngestLimits, QueueMetrics, RefLimits, RefView, ReferenceApi, Root,
-    };
-    use cl_chain::verify::client::{KzgOutcome, KzgVerifier};
-    use cl_chain_columns::ColumnWriter;
-    use consensus_types::primitives::U256;
-    use consensus_types::{forked, gloas, ForkSchedule};
-    use ethswarm_proto::common::Verdict;
-    use ethswarm_proto::verify::KzgCellProof;
-    use ssz::Encode as _;
-    use std::collections::HashMap;
-    use tree_hash::TreeHash as _;
+    use consensus_types::gloas;
+    use ssz::{Decode as _, Encode as _};
+    use std::collections::BTreeMap;
 
     /// A custody column of node `U256::MAX` (columns 1, 47, 87 and 102), on its own subnet.
     const COLUMN: u64 = 47;
     /// Blocks whose column each neighbour publishes.
     const PER_NEIGHBOUR: usize = 4;
 
-    /// The ENR is not under test here.
-    struct NoEnr;
-
-    impl EnrCgc for NoEnr {
-        fn set_cgc(&mut self, _: u64) -> Result<(), EnrError> {
-            Ok(())
-        }
-    }
-
-    /// cl-verify that verifies every batch.
-    struct Valid;
-
-    impl KzgVerifier for Valid {
-        async fn verify_cells(&self, _: Vec<KzgCellProof>, _: Duration) -> KzgOutcome {
-            KzgOutcome::Valid
-        }
-    }
-
-    /// A reference node that vouches for its blocks: root → (slot, SSZ).
-    struct Reference(HashMap<Root, (u64, Vec<u8>)>);
-
-    impl ReferenceApi for Reference {
-        async fn finalized_checkpoint(&self) -> Result<Checkpoint, ApiError> {
-            Err(ApiError("not used".into()))
-        }
-
-        async fn header(&self, root: Root) -> Result<Header, ApiError> {
-            let (slot, _) = self.0.get(&root).ok_or_else(|| ApiError("404".into()))?;
-            Ok(Header { root, slot: *slot })
-        }
-    }
-
-    impl BlockApi for Reference {
-        async fn block(&self, root: Root) -> Result<Vec<u8>, ApiError> {
-            let (_, ssz) = self.0.get(&root).ok_or_else(|| ApiError("404".into()))?;
-            Ok(ssz.clone())
-        }
-    }
-
-    /// Gloas from epoch 1 (slot 32), Fulu before.
-    fn schedule() -> ForkSchedule {
-        use network_config::ScheduledFork;
-        ForkSchedule::new(
-            ScheduledFork {
-                version: [0x06, 0, 0, 0],
-                epoch: 0,
-            },
-            ScheduledFork {
-                version: [0x07, 0, 0, 0],
-                epoch: 1,
-            },
-        )
-        .unwrap()
-    }
-
-    /// The Gloas block at `slot` whose bid commits to one blob: its root and SSZ.
-    fn block(slot: u64) -> (Root, Vec<u8>) {
-        let mut block = p2p_wire::testkit::gloas_block::<Mainnet>(slot);
-        let bid = &mut block.message.body.signed_execution_payload_bid.message;
-        bid.blob_kzg_commitments = vec![[0xc0; 48]].try_into().unwrap();
-        (block.message.tree_hash_root().0, block.as_ssz_bytes())
-    }
-
     /// The SSZ of column [`COLUMN`] of the block at `slot`.
     fn sidecar(slot: u64) -> Vec<u8> {
-        let (root, _) = block(slot);
         gloas::DataColumnSidecar::<Mainnet> {
             index: COLUMN,
             column: vec![vec![slot as u8; 2048].try_into().unwrap()]
@@ -1711,19 +1634,19 @@ mod custody_columns {
                 .unwrap(),
             kzg_proofs: vec![[0x0b; 48]].try_into().unwrap(),
             slot,
-            beacon_block_root: root.into(),
+            beacon_block_root: [slot as u8; 32].into(),
         }
         .as_ssz_bytes()
     }
 
     /// Three forwarding neighbours and the scripted peer on a custody column subnet, around the
     /// probe. The neighbours publish that column of twelve blocks, each message reaching the
-    /// probe through every neighbour, and every one is stored; the scripted peer then asks
+    /// probe through every neighbour, and every one is captured; the scripted peer then asks
     /// IWANT for each, now and again after more than `mcache_len` heartbeats. The probe
     /// sends no data message on the subnet (or anywhere), while the same taps see the
     /// neighbours forward to each other.
     #[tokio::test]
-    async fn storing_custody_columns_sends_no_data() {
+    async fn capturing_custody_columns_sends_no_data() {
         let probe = Probe::spawn(64).await;
         let center = &probe.center;
         let subnet = GossipTopic::new(
@@ -1733,43 +1656,7 @@ mod custody_columns {
         let name = subnet.to_string();
         assert_eq!(center.subscribe(vec![subnet]).await, 1);
 
-        // cl-chain's store, custodying column 47 from slot 0.
         let slots: Vec<u64> = (0..3 * PER_NEIGHBOUR as u64).map(|i| 40 + i).collect();
-        let reference = Reference(
-            slots
-                .iter()
-                .map(|&slot| {
-                    let (root, ssz) = block(slot);
-                    (root, (slot, ssz))
-                })
-                .collect(),
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let writer = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
-        let custody = Custody::open(
-            Arc::clone(&writer),
-            NoEnr,
-            U256::MAX,
-            Advertise::Withheld,
-            0,
-        )
-        .unwrap();
-        assert!(custody.custody_columns().contains(&COLUMN));
-        let mut registry = Registry::default();
-        let contract = ColumnContract {
-            kzg: Valid,
-            verify_timeout: Duration::from_secs(5),
-            metrics: ColumnMetrics::register(&mut registry),
-        };
-        let ingest = ColumnIngest::start(
-            RefView::<_, Mainnet>::new(reference, schedule(), RefLimits::default()),
-            custody,
-            contract,
-            Arc::clone(&writer),
-            IngestLimits::default(),
-            QueueMetrics::register(&mut registry),
-        )
-        .unwrap();
 
         let mut neighbours = Vec::new();
         for _ in 0..3 {
@@ -1799,37 +1686,25 @@ mod custody_columns {
                 ids.push(n.publish(sidecar(slot)).await);
             }
         }
-        let caps = NetworkCaps::from_blob_schedule(21, &[]);
-        let schedule = schedule();
-        let mut handed = 0;
-        eventually("every column to be stored", || {
-            while let Some(captured) = probe.capture.try_next() {
-                let decoded = forked::DataColumnSidecar::<Mainnet>::from_ssz_bytes_by_slot(
-                    &captured.data,
-                    &schedule,
-                    &caps,
+        let mut captured = BTreeMap::new();
+        eventually("every column to be captured", || {
+            while let Some(message) = probe.capture.try_next() {
+                assert_eq!(message.topic, name);
+                let slot = gloas::DataColumnSidecar::<Mainnet>::from_ssz_bytes(&message.data)
+                    .unwrap()
+                    .slot;
+                assert!(
+                    captured.insert(slot, message.data).is_none(),
+                    "twice: {slot}"
                 );
-                let Ok(forked::DataColumnSidecar::Gloas(sidecar)) = decoded else {
-                    panic!("not a Gloas sidecar: {decoded:?}");
-                };
-                let kind = GossipTopic::parse(&captured.topic).unwrap().kind;
-                let GossipKind::DataColumnSidecar { subnet_id } = kind else {
-                    panic!("not a column subnet: {kind:?}");
-                };
-                let column = GossipColumn { sidecar, subnet_id };
-                assert_eq!(ingest.on_column(column), Verdict::Ignore);
-                handed += 1;
             }
-            let stored = writer.reader().column_count().unwrap();
-            (ingest.pending() == 0 && stored == slots.len() as u64).then_some(())
+            (captured.len() == slots.len()).then_some(())
         })
         .await;
-        for &slot in &slots {
-            let stored = writer.reader().get(&block(slot).0, COLUMN).unwrap();
-            assert_eq!(stored, Some(sidecar(slot)), "slot {slot}");
-        }
+        let published: BTreeMap<_, _> = slots.iter().map(|&s| (s, sidecar(s))).collect();
+        assert!(captured == published, "not the bytes that were published");
 
-        // IWANT every stored column now, and again after more than mcache_len heartbeats, as
+        // IWANT every captured column now, and again after more than mcache_len heartbeats, as
         // run_scenarios does.
         let wanted: Vec<&[u8]> = ids.iter().map(|id| &id.0[..]).collect();
         scripted.send(&rpc::iwant(wanted.clone())).await;
@@ -1886,6 +1761,6 @@ mod custody_columns {
             delivered as u64
         );
         assert_eq!(metrics.sum("accepted_messages_per_topic"), 0);
-        assert_eq!((handed, probe.capture.dropped()), (delivered, 0));
+        assert_eq!((captured.len(), probe.capture.dropped()), (delivered, 0));
     }
 }

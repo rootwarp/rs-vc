@@ -13,7 +13,7 @@ use cl_chain::engine::client::{
     FCU_CALL_TIMEOUT, FORKCHOICE_UPDATED_TIMEOUT, MAX_UNREAD_INVALID, RETRY_GAP,
 };
 use cl_chain::engine::fcu::{custody_column_bits, ForkchoiceArgs, ForkchoiceSink};
-use cl_chain::probe::service::CHAIN_METHODS;
+use cl_chain::service::NODE_CALLERS;
 use consensus_types::das;
 use consensus_types::primitives::{Hash32, U256};
 use ethswarm_proto::engine as pb;
@@ -918,18 +918,20 @@ async fn the_forkchoice_request_carries_the_senders_wait_as_its_grpc_timeout() {
     server.stop().await;
 }
 
-/// A cl-chain config whose `[chain]` table ends with `extra`.
+/// A cl-chain config whose `[chain.engine]` table ends with `extra`.
 fn config(extra: &str) -> String {
     let mut text = "network = \"sepolia\"\nmetrics_port = 9102\n\n[socket]\ngroup = 990\n\n\
                     [callers]\ncl-p2p = 991\n\n[methods]\n"
         .to_owned();
-    for method in CHAIN_METHODS {
-        text.push_str(&format!("\"{method}\" = [\"cl-p2p\"]\n"));
+    let (p2p, methods) = NODE_CALLERS[0];
+    for method in methods {
+        text.push_str(&format!("\"{method}\" = [\"{p2p}\"]\n"));
     }
     text.push_str(
-        "\n[chain]\nreference_api_url = \"http://127.0.0.1:5052\"\n\
+        "\n[chain]\nmode = \"node\"\n\
          node_id = \"0x0000000000000000000000000000000000000000000000000000000000000007\"\n\
-         verify_socket = \"/run/ethswarm/cl-verify/cl-verify.sock\"\nverify_uid = 993\n",
+         verify_socket = \"/run/ethswarm/cl-verify/cl-verify.sock\"\nverify_uid = 993\n\n\
+         [chain.engine]\nuid = 994\n",
     );
     text.push_str(extra);
     text
@@ -948,16 +950,14 @@ fn engine_socket_defaults_to_the_node_socket() {
     let node = ipc::uds::SocketDir::new("cl-engine").unwrap().socket_path();
     assert_eq!(node, Path::new("/run/ethswarm/cl-engine/cl-engine.sock"));
     assert_eq!(engine_socket(&config("")).unwrap(), node);
-    let given = config("\n[chain.engine]\nsocket = \"/srv/engine/engine.sock\"\n");
+    let given = config("socket = \"/srv/engine/engine.sock\"\n");
     assert_eq!(
         engine_socket(&given).unwrap(),
         Path::new("/srv/engine/engine.sock")
     );
-    let with_uid = config("\n[chain.engine]\nuid = 994\n");
-    assert_eq!(engine_socket(&with_uid).unwrap(), node);
     for refused in [
-        "\n[chain.engine]\nsocket = \"engine.sock\"\n",
-        "\n[chain.engine]\nsocket = \"/srv/engine.sock\"\ngid = 994\n",
+        "socket = \"engine.sock\"\n",
+        "socket = \"/srv/engine.sock\"\ngid = 994\n",
     ] {
         assert!(engine_socket(&config(refused)).is_err(), "{refused}");
     }

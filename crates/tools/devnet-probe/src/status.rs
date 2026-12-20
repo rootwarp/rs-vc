@@ -14,7 +14,7 @@
 //!    it every ping interval, and neither side says Goodbye. A Goodbye is reported with its
 //!    reason; a Status that is not relevant gets our Goodbye 2 and fails.
 //!
-//! Our Status comes from probe mode's provider ([`OurStatus`]). The swarm carries the probe's
+//! Our Status comes from the reference API ([`OurStatus`]). The swarm carries the probe's
 //! ignore-all gossipsub on `beacon_block` at our fork digest, as the production probe does.
 
 use super::api::ProbeApi;

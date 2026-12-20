@@ -150,7 +150,7 @@ impl Devnet {
         TopicCaps::from_config::<E>(self.config(), &self.genesis().genesis_validators_root)
     }
 
-    /// The chain probe mode's Status provider builds our Status for.
+    /// The parameters of the network that tell its epochs and its fork digests.
     #[must_use]
     pub fn probe_chain(&self) -> NetworkParams {
         self.net.params()

@@ -15,9 +15,7 @@ use cl_chain::persist::budget::{
     FsSpace, FsStats, Statvfs, GIB, MIB,
 };
 use cl_chain::persist::budget::{Branch, Budget, Caps, Decision, Kind, Usage, KINDS};
-use cl_chain::probe::service::CHAIN_METHODS;
-use cl_chain::service::CHAIN_SERVICE;
-use cl_chain::service::{settings, ChainSettings, SettingsError};
+use cl_chain::service::{settings, ChainSettings, SettingsError, CHAIN_SERVICE, NODE_CALLERS};
 use cl_chain_columns::{
     BlockLink, BlockRoot, Column, ColumnReader, ColumnWriter, Error, WriterOptions, MIN_MAX_SIZE,
 };
@@ -37,13 +35,15 @@ fn config_text(budget: &str) -> String {
     let mut text = "network = \"sepolia\"\nmetrics_port = 9102\n\n[socket]\ngroup = 990\n\n\
                     [callers]\ncl-p2p = 991\n\n[methods]\n"
         .to_owned();
-    for method in CHAIN_METHODS {
-        text.push_str(&format!("\"{method}\" = [\"cl-p2p\"]\n"));
+    let (p2p, methods) = NODE_CALLERS[0];
+    for method in methods {
+        text.push_str(&format!("\"{method}\" = [\"{p2p}\"]\n"));
     }
     text.push_str(
-        "\n[chain]\nreference_api_url = \"http://127.0.0.1:5052\"\nnode_id = \"0x\
+        "\n[chain]\nmode = \"node\"\nnode_id = \"0x\
          0000000000000000000000000000000000000000000000000000000000000007\"\n\
-         verify_socket = \"/run/ethswarm/cl-verify/cl-verify.sock\"\nverify_uid = 993\n\n",
+         verify_socket = \"/run/ethswarm/cl-verify/cl-verify.sock\"\nverify_uid = 993\n\n\
+         [chain.engine]\nuid = 994\n\n",
     );
     text.push_str(budget);
     text

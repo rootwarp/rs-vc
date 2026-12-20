@@ -607,7 +607,7 @@ stops anything in Kurtosis or Docker.
 | `fetch-epoch` | one epoch by range, roots against the API | the finalized epoch before the first `--api`'s finalized epoch (or `--epoch`) fetched by BlocksByRange v2 from the `--peer`s; every slot's root equals that API's `/eth/v1/beacon/blocks/{slot}/root`, an empty slot is a 404 there, and nothing is `unconfirmed` |
 | `all` | the four | in that order, from one argument set |
 
-Our Status is probe mode's (`cl_chain::probe::StatusProvider`): the digest of the wall-clock
+Our Status (`crates/tools/devnet-probe/src/ours.rs`) has the digest of the wall-clock
 epoch from `config.yaml` and `genesis.ssz`, the finalized checkpoint and its block from the
 first `--api`. The swarm is cl-p2p's `build_swarm` over the `Minimal` preset (the config's
 `PRESET_BASE`); `status` and `fetch-epoch` add the probe's ignore-all gossipsub on

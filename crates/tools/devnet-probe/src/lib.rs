@@ -23,7 +23,7 @@
 //! Shared parts: [`devnet`] (the devnet's config, genesis and preset, and the rule that every
 //! address the probe contacts is local), [`api`] (the reference beacon API, through
 //! testkit's collector client),
-//! [`ours`] (our Status from cl-chain's probe-mode [`cl_chain::probe::StatusProvider`]),
+//! [`ours`] (our Status, from the wall clock and that API),
 //! [`swarm`] (the probe swarm from cl-p2p's `build_swarm` over the devnet's preset) and
 //! [`report`]. Everything runs in process against the given addresses; nothing here starts or
 //! talks to Kurtosis or Docker. `testing/kurtosis/README.md` ("Probe checks") has the operator

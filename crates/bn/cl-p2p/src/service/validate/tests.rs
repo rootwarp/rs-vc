@@ -1,15 +1,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 //! The column hand-off: the messages it builds, its batches, and its stream against cl-chain's
-//! own `GossipService` and against cl-chains that break the contract.
+//! own `GossipService` (with no chain) and against fake cl-chains, some of which break the contract.
 
 use super::*;
-use cl_chain::gossip::subscriptions::Subscriptions;
+use cl_chain::core::queue;
+use cl_chain::gossip::{Dispatch, GossipServer};
 use cl_chain::network::{chain_link, ChainNetwork};
-use cl_chain::probe::service::{ColumnHandOff, GossipColumnBytes, GossipServer, HandOff};
+use cl_chain::verify::client::{BlsOutcome, BlsVerifier};
 use consensus_types::Minimal;
 use ethswarm_proto::common::Hello;
 use ethswarm_proto::common::{Envelope, PayloadType};
+use ethswarm_proto::verify::BlsSet;
 use ipc::fence::FencedResult;
 use ipc::hello::stream_hello;
 use ipc::stub::StubStream;
@@ -120,14 +122,12 @@ fn a_batch_is_due_by_count_bytes_or_window() {
     assert!(batcher.take().is_none());
 }
 
-/// Records every column it takes.
-#[derive(Default)]
-struct Recorded(Mutex<Vec<(u64, u64)>>);
+/// A cl-verify that a column never needs.
+struct NoCall;
 
-impl ColumnHandOff for Recorded {
-    fn hand_over(&self, column: GossipColumnBytes<'_>) -> HandOff {
-        self.0.lock().unwrap().push((column.slot, column.subnet_id));
-        HandOff::Stored
+impl BlsVerifier for NoCall {
+    async fn verify_sets(&self, _: Vec<BlsSet>, _: Instant) -> BlsOutcome {
+        panic!("no VerifyBls call")
     }
 }
 
@@ -158,21 +158,16 @@ pub(super) async fn eventually(mut done: impl FnMut() -> bool) {
     .expect("in time");
 }
 
-/// Against cl-chain's own `Validate`: each column sidecar reaches its hand-off with its slot and
-/// subnet, and the verdicts settle through their fences.
+/// Against cl-chain's own `Validate`: it takes each column sidecar, and the verdicts settle through
+/// their fences.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_columns_reach_cl_chain_and_are_answered() {
     let net = net();
     let link = link(&net);
-    let recorded = Arc::new(Recorded::default());
     let (_stop_chain, chain_stopped) = watch::channel(false);
-    let server = GossipServer::new(
-        link.clone(),
-        Subscriptions::new(&net, vec![3]),
-        Arc::new(ipc::hello::system_ms),
-        chain_stopped,
-    )
-    .validating(Arc::clone(&recorded) as Arc<dyn ColumnHandOff>);
+    let (core, _items) = queue::<Minimal>(1);
+    let dispatch = Dispatch::new(core, Arc::new(NoCall), *net.config().fork_schedule());
+    let server = GossipServer::new(link.clone(), dispatch, chain_stopped);
     let (channel, _dir) = serve(tonic::service::Routes::new(server.into_service())).await;
     let mut registry = Registry::default();
     let metrics = HandOffMetrics::register(&mut registry);
@@ -192,7 +187,6 @@ async fn the_columns_reach_cl_chain_and_are_answered() {
         tx.send(built).await.unwrap();
     }
     eventually(|| metrics.answered() == 3).await;
-    assert_eq!(*recorded.0.lock().unwrap(), [(24, 3), (24, 67), (24, 3)]);
     assert_eq!((metrics.ignored(), metrics.unsent()), (0, 0));
     let mut text = String::new();
     prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
@@ -225,6 +219,8 @@ pub(super) struct FakeChain {
     pub link: Link,
     pub answer: Answer,
     pub streams: Arc<AtomicUsize>,
+    /// The slot and the subnet of each column that it got and that the contract layer kept.
+    pub columns: Arc<Mutex<Vec<(u64, u32)>>>,
 }
 
 /// The verdict that the last byte of `message` names. A column gets IGNORE, as in the probe.
@@ -251,6 +247,7 @@ impl GossipService for FakeChain {
         self.streams.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel(8);
         let (link, answer) = (self.link.clone(), self.answer);
+        let columns = Arc::clone(&self.columns);
         if matches!(answer, Answer::NoStream) {
             std::future::pending::<()>().await;
         }
@@ -268,6 +265,15 @@ impl GossipService for FakeChain {
             }
             while let Ok(Some(accepted)) = guarded.body().await {
                 let batch = accepted.body;
+                let dropped = |at| accepted.dropped.iter().any(|(i, _)| *i == at);
+                let kept = batch.messages.iter().enumerate();
+                let of_columns = kept
+                    .filter(|(at, m)| m.topic() == pb::Topic::DataColumnSidecar && !dropped(*at))
+                    .map(|(_, m)| m);
+                columns
+                    .lock()
+                    .unwrap()
+                    .extend(of_columns.map(|m| (m.payload.as_ref().unwrap().slot, m.subnet_id)));
                 let mut verdicts = pb::VerdictBatch {
                     verdicts: batch.messages.iter().map(named).collect(),
                     request_id: batch.request_id,
@@ -359,6 +365,28 @@ async fn against(
     (tx, metrics, stop, task, dir)
 }
 
+/// Each column arrives once with its slot and its subnet, in order, and the contract layer drops none.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_columns_arrive_with_their_slot_and_subnet() {
+    let net = net();
+    let fake = FakeChain {
+        link: link(&net),
+        answer: Answer::Late(Duration::ZERO),
+        streams: Arc::default(),
+        columns: Arc::default(),
+    };
+    let (tx, metrics, stop, task, _dir) = against(fake.clone(), HandOffLimits::default()).await;
+    let digest = net.digest_at(3).unwrap();
+    for index in [3, 67, 3] {
+        let built = column_message::<Minimal>(&captured(digest, 24, index)).unwrap();
+        tx.send(built).await.unwrap();
+    }
+    eventually(|| metrics.answered() == 3).await;
+    assert_eq!(*fake.columns.lock().unwrap(), [(24, 3), (24, 67), (24, 3)]);
+    stop.send_replace(true);
+    tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+}
+
 /// A cl-chain that holds the stream but never answers: each batch fails as IGNORE at its
 /// deadline, and once every place of the stream is held by such a batch, the stream is opened
 /// again, so the columns after it are sent. The stop ends the hand-off.
@@ -369,6 +397,7 @@ async fn a_silent_cl_chain_makes_every_batch_ignore_and_the_stream_open_again() 
         link: link(&net),
         answer: Answer::Silent,
         streams: Arc::default(),
+        columns: Arc::default(),
     };
     let limits = HandOffLimits {
         deadline: Duration::from_millis(100),
@@ -398,6 +427,7 @@ async fn late_verdicts_are_dropped_and_counted() {
         link: link(&net),
         answer: Answer::Late(Duration::from_millis(300)),
         streams: Arc::default(),
+        columns: Arc::default(),
     };
     let limits = HandOffLimits {
         deadline: Duration::from_millis(50),
@@ -428,6 +458,7 @@ async fn substituted_verdicts_fail_the_stream_and_it_opens_again() {
         link: link(&net),
         answer: Answer::Substituted,
         streams: Arc::default(),
+        columns: Arc::default(),
     };
     let limits = HandOffLimits {
         first_backoff: Duration::from_millis(10),

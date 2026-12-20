@@ -1,7 +1,7 @@
 //! `fetch-epoch`: one full finalized epoch fetched by BlocksByRange v2 from the reference CLs,
 //! every slot's root compared with the reference beacon API's.
 //!
-//! 1. Our Status from probe mode's provider ([`OurStatus`]); the reference API's finalized
+//! 1. Our Status from the reference API ([`OurStatus`]); the reference API's finalized
 //!    epoch F. The epoch fetched is F − 1 (every slot of it is finalized), or the one asked for,
 //!    which must be before F; never epoch 0, whose first slot is the genesis block.
 //! 2. Every reference CL dialed; each must become Status-valid (its Status relevant to ours)

@@ -3,20 +3,18 @@
 //!
 //! - `cl-chain` itself: an argument is a usage error (exit 64), and a config that is not at
 //!   `/etc/ethswarm/cl-chain.toml` is refused (exit 2).
-//! - `cl-chain-test` (the same code, its config from `$CL_CHAIN_TEST_CONFIG`, owned by the
-//!   test user): it serves chain.v1 on its socket behind its ACL, keeps a `WatchSubscriptions`
-//!   and a `Validate` stream open (a column batch answered IGNORE through its fences), and on
-//!   SIGTERM ends those streams, drains, removes its socket and exits 0. A
+//! - `cl-chain-test` (the same code, its config from `$CL_CHAIN_TEST_CONFIG`, owned by the test
+//!   user) in both modes: it serves chain.v1 on its socket behind its ACL, keeps a
+//!   `WatchSubscriptions` and a `Validate` stream open (a column batch answered IGNORE through its
+//!   fences), and on SIGTERM ends those streams, drains, removes its socket and exits 0. A
 //!   second start on the same state directory opens the store again, with the same custody.
-//!
 //! - `cl-chain-test` in node mode (`support/node.rs`): the install of an anchor, the restart from the
 //!   data directory, and the starts that are refused. `crates/tools/bn-e2e` runs it with the
 //!   real cl-p2p.
 //!
-//! The child gets a cl-verify socket (a tonic server of this test, as its own user) and a
-//! reference API that refuses every connection, or, for a start that opens its store, one that
-//! serves only its finalized checkpoint and that block, the anchor the new store is stamped
-//! with. Either way its Status has no sample (no header), which is `UNAVAILABLE`, never a
+//! In probe mode the child gets a cl-verify socket (a tonic server of this test, as its own user)
+//! and a reference API that serves only its finalized checkpoint and that block, the anchor the new
+//! store is stamped with. Its Status has no sample (no header), which is `UNAVAILABLE`, never a
 //! guess.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -34,6 +32,7 @@ mod support;
 
 use cl_chain::engine::fcu::custody_column_bits;
 use cl_chain::network::{chain_link, system_ms, ChainNetwork};
+use cl_chain::probe::service::CHAIN_METHODS;
 use cl_chain::service::BLOCKS_BY_ROOT;
 use cl_chain::store_dir::NODE_ID_FILE;
 use cl_chain::ChainStub;
@@ -42,8 +41,9 @@ use consensus_types::primitives::{Root, U256};
 use consensus_types::Minimal;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::ErrorCode;
-use host::{connect, ended, me, mkdir, stop, Host, Owned, SHARED_UID, WAIT};
+use host::{connect, ended, me, mkdir, stop, Host, Owned, SHARED_UID, VERIFY_WAIT, WAIT};
 use ipc::testkit::devnet::{devnet_genesis_state, DEVNET_GENESIS, KURTOSIS_CONFIG};
+use ipc::Link;
 use network_config::ChainConfig;
 use pb::gossip_service_client::GossipServiceClient;
 use pb::req_resp_service_client::ReqRespServiceClient;
@@ -58,8 +58,8 @@ use testkit::collector::testing::{FixtureServer, Reply};
 /// The program of a [`Host`].
 const CL_CHAIN: &str = env!("CARGO_BIN_EXE_cl-chain-test");
 
-/// The Kurtosis devnet's shape (Gloas from genesis, so no digest change while a test runs),
-/// with the serve range's config value.
+/// The network of [`probe_host`]: the Kurtosis devnet's shape (Gloas from genesis, so no digest
+/// change while a test runs), with the serve range's config value.
 fn network_yaml() -> String {
     format!("{KURTOSIS_CONFIG}MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: 4096\n")
 }
@@ -104,27 +104,36 @@ fn a_config_that_is_not_installed_is_refused() {
     assert!(log.contains("config refused"), "{log}");
 }
 
-impl Host {
-    fn new(extra: &str) -> Self {
-        Self::with_verify_dir("verify", extra)
-    }
+/// A cl-chain in probe mode, with the reference API at `reference` and an ACL of `methods`.
+fn probe_host(reference: &str, methods: &[&str]) -> Host {
+    let network = (network_yaml(), devnet_genesis_state(64));
+    Host::on(network, U256::from(7), |text| {
+        let (head, rest) = text.split_once("[callers]").unwrap();
+        let (_, chain) = rest.split_once("[chain]\n").unwrap();
+        let mut text = format!("{head}[callers]\ncl-p2p = {}\n\n[methods]\n", me().0);
+        for method in methods {
+            text += &format!("\"{method}\" = [\"cl-p2p\"]\n");
+        }
+        text += &format!("\n[chain]\nreference_api_url = \"http://{reference}\"\n");
+        let only_node = ["mode", "p2p_socket"];
+        for line in chain.lines() {
+            if !only_node.iter().any(|key| line.starts_with(key)) {
+                text += &line.replace("data_dir", "columns_dir");
+                text += "\n";
+            }
+        }
+        text
+    })
+}
 
-    /// A host whose cl-verify socket is in `<root>/<verify_dir>`, which is made only if it is
-    /// `verify`.
-    fn with_verify_dir(verify_dir: &str, extra: &str) -> Self {
-        Self::with_reference(verify_dir, "127.0.0.1:1", extra)
-    }
-
-    /// [`Self::with_verify_dir`], the reference API at `reference`.
-    fn with_reference(verify_dir: &str, reference: &str, extra: &str) -> Self {
-        Self::edited(verify_dir, reference, |text| text + extra)
-    }
-
-    /// [`Self::with_reference`], its config changed by `edit`.
-    fn edited(verify_dir: &str, reference: &str, edit: impl FnOnce(String) -> String) -> Self {
-        let network = (network_yaml(), devnet_genesis_state(64));
-        Self::on(network, verify_dir, reference, edit)
-    }
+/// A node whose start waits `verify_wait_ms` for cl-verify, its config changed by `edit`.
+fn waiting_host(verify_wait_ms: u32, edit: impl FnOnce(String) -> String) -> Host {
+    let network = node::Net::new();
+    Host::on((network.yaml, network.genesis), U256::from(7), |text| {
+        assert!(text.contains(VERIFY_WAIT), "{text}");
+        let wait = format!("verify_wait_ms = {verify_wait_ms}\n");
+        edit(text.replace(VERIFY_WAIT, &wait))
+    })
 }
 
 /// Opens a `Validate` stream on `channel`, sends one column sidecar on a topic of another
@@ -188,15 +197,13 @@ async fn validate_one(
 }
 
 /// One run: serves, holds a `WatchSubscriptions` and a `Validate` stream open, then stops on
-/// SIGTERM with exit 0 and no socket left. Returns the custody columns it named.
-async fn one_run(host: &Host) -> Vec<u64> {
+/// SIGTERM with exit 0 and no socket left. Returns the custody columns it named. `link` is of the
+/// network of `host`.
+async fn one_run(host: &Host, link: &Link) -> Vec<u64> {
     let mut child = host.start();
     let channel = connect(&host.socket, &child).await;
-    let hello = chain_link::<Minimal>(&network(), system_ms())
-        .unwrap()
-        .local()
-        .clone();
-    // Admitted by the ACL; no reference sample yet: UNAVAILABLE.
+    let hello = link.local();
+    // Admitted by the ACL; no chain and no reference sample yet: UNAVAILABLE.
     let status = ReqRespServiceClient::new(channel.clone())
         .get_status(pb::GetStatusRequest {})
         .await
@@ -257,21 +264,31 @@ async fn anchor_reference() -> FixtureServer {
     .await
 }
 
+/// A restart opens the same store, with the same custody.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_service_serves_and_stops_cleanly_on_sigterm() {
+async fn node_mode_serves_and_stops_cleanly_on_sigterm() {
+    let network = node::Net::new();
+    let host = node::host(&network, "");
+    let _verify = node::ClVerify::start(&host.verify, &network);
+    let first = one_run(&host, &network.link()).await;
+    assert_eq!(one_run(&host, &network.link()).await, first);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_mode_serves_and_stops_cleanly_on_sigterm() {
     let reference = anchor_reference().await;
-    let host = Host::with_reference("verify", &reference.addr.to_string(), "");
+    let host = probe_host(&reference.addr.to_string(), &CHAIN_METHODS);
     // cl-verify's socket: any chain.v1 server of our own user accepts the connection.
     let listener = tokio::net::UnixListener::bind(&host.verify).unwrap();
     let link = chain_link::<Minimal>(&network(), system_ms()).unwrap();
     tokio::spawn(ipc::stub::serve_uds(
         listener,
-        ChainStub::new(link).routes(),
+        ChainStub::new(link.clone()).routes(),
         std::future::pending(),
     ));
-    let first = one_run(&host).await;
+    let first = one_run(&host, &link).await;
     // A restart opens the same store, with the same custody.
-    let again = one_run(&host).await;
+    let again = one_run(&host, &link).await;
     assert_eq!(first, again);
 }
 
@@ -280,28 +297,26 @@ async fn the_service_serves_and_stops_cleanly_on_sigterm() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_probe_config_without_the_by_root_grant_serves() {
     let reference = anchor_reference().await;
-    let host = Host::edited("verify", &reference.addr.to_string(), |text| {
-        let grant = format!("\"{BLOCKS_BY_ROOT}\" = [\"cl-p2p\"]\n");
-        assert!(text.contains(&grant), "{text}");
-        text.replace(&grant, "")
-    });
+    let mut methods = CHAIN_METHODS.to_vec();
+    methods.retain(|method| *method != BLOCKS_BY_ROOT);
+    assert_eq!(methods.len(), CHAIN_METHODS.len() - 1);
+    let host = probe_host(&reference.addr.to_string(), &methods);
     let listener = tokio::net::UnixListener::bind(&host.verify).unwrap();
     let link = chain_link::<Minimal>(&network(), system_ms()).unwrap();
     tokio::spawn(ipc::stub::serve_uds(
         listener,
-        ChainStub::new(link).routes(),
+        ChainStub::new(link.clone()).routes(),
         std::future::pending(),
     ));
-    one_run(&host).await;
+    one_run(&host, &link).await;
 }
 
-/// cl-p2p and cl-verify with one UID: without the key that allows it, the start ends with 2. With
+/// Two services with one UID: without the key that allows it, the start ends with 2. With
 /// the key, the start goes on (here to its wait for cl-verify) and logs a warning.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_uid_for_two_services_needs_the_key_and_is_logged() {
     for (allowed, want) in [(false, 2), (true, 69)] {
-        let host = Host::edited("verify", "127.0.0.1:1", |text| {
-            let text = text + "verify_wait_ms = 500\n";
+        let host = waiting_host(500, |text| {
             assert!(text.contains(SHARED_UID), "{text}");
             if allowed {
                 text
@@ -329,7 +344,7 @@ async fn one_uid_for_two_services_needs_the_key_and_is_logged() {
 /// (`verify_wait_ms`).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_cl_verify_is_retried_by_systemd() {
-    let host = Host::new("verify_wait_ms = 500\n");
+    let host = waiting_host(500, |text| text);
     let mut child = host.start();
     let code = tokio::task::spawn_blocking(move || (child.wait(), child.log()))
         .await
@@ -341,7 +356,7 @@ async fn a_missing_cl_verify_is_retried_by_systemd() {
 /// A SIGTERM while the start still waits for cl-verify stops it at once, cleanly.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sigterm_during_the_wait_for_cl_verify_is_a_clean_stop() {
-    let host = Host::new("verify_wait_ms = 600000\n");
+    let host = waiting_host(600_000, |text| text);
     let mut child = host.start();
     let by = Instant::now() + WAIT;
     while !child.log().contains("cl-verify is not accepting yet") {
@@ -361,7 +376,9 @@ async fn a_sigterm_during_the_wait_for_cl_verify_is_a_clean_stop() {
 /// cl-verify's stop): the start waits for it, then ends with 69, so systemd starts it again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_cl_verify_directory_is_retried_by_systemd() {
-    let host = Host::with_verify_dir("absent", "verify_wait_ms = 500\n");
+    let host = waiting_host(500, |text| {
+        text.replace("/verify/cl-verify.sock", "/absent/cl-verify.sock")
+    });
     let mut child = host.start();
     let (code, log) = tokio::task::spawn_blocking(move || (child.wait(), child.log()))
         .await
@@ -373,7 +390,7 @@ async fn a_missing_cl_verify_directory_is_retried_by_systemd() {
 /// A cl-verify directory that others can write is a refusal that a restart cannot fix: 1.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_cl_verify_directory_is_a_failed_start() {
-    let host = Host::new("verify_wait_ms = 500\n");
+    let host = waiting_host(500, |text| text);
     let dir = host.verify.parent().unwrap().to_owned();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
     let mut child = host.start();
@@ -384,11 +401,11 @@ async fn an_open_cl_verify_directory_is_a_failed_start() {
     assert!(log.contains("verify socket directory"), "{log}");
 }
 
-/// A store of another node ID: its custody columns are another key's. The start refuses it
-/// with 2 and tells the operator to clear the store.
+/// A store of another node ID, in probe mode: its custody columns are another key's. The start
+/// refuses it with 2 and tells the operator to clear the store.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_store_of_another_node_id_is_refused() {
-    let host = Host::new("verify_wait_ms = 500\n");
+async fn probe_mode_refuses_a_store_of_another_node_id() {
+    let host = probe_host("127.0.0.1:1", &CHAIN_METHODS);
     // cl-verify's socket, so the start reaches the store.
     let listener = tokio::net::UnixListener::bind(&host.verify).unwrap();
     let link = chain_link::<Minimal>(&network(), system_ms()).unwrap();
@@ -397,8 +414,8 @@ async fn a_store_of_another_node_id_is_refused() {
         ChainStub::new(link).routes(),
         std::future::pending(),
     ));
-    mkdir(&host.columns, 0o700);
-    let marker = host.columns.join(NODE_ID_FILE);
+    mkdir(&host.data, 0o700);
+    let marker = host.data.join(NODE_ID_FILE);
     std::fs::write(&marker, format!("0x{}09\n", "00".repeat(31))).unwrap();
     std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut child = host.start();
@@ -966,9 +983,10 @@ async fn node_mode_keeps_a_second_process_off() {
 }
 
 /// A column store with a custody record and no file of its node ID holds the columns of an unknown node
-/// ID, so the start refuses it. With the file it starts again.
+/// ID, so the start refuses it. It refuses the store of another node ID too. With the file it starts
+/// again.
 #[tokio::test(flavor = "multi_thread")]
-async fn node_mode_refuses_a_column_store_without_its_node_id() {
+async fn node_mode_refuses_a_column_store_that_is_not_of_its_node_id() {
     let network = node::Net::new();
     let host = node::host(&network, "");
     let _verify = node::ClVerify::start(&host.verify, &network);
@@ -988,6 +1006,13 @@ async fn node_mode_refuses_a_column_store_without_its_node_id() {
     assert_eq!(code, Some(1), "{log}");
     assert!(log.contains("clear the store"), "{log}");
     assert!(!marker.exists(), "{log}");
+
+    let of_another = format!("0x{}09\n", "00".repeat(31));
+    std::fs::write(&marker, &of_another).unwrap();
+    let (code, log) = ended(&mut host.start()).await;
+    assert_eq!(code, Some(1), "{log}");
+    assert!(log.contains("clear the store"), "{log}");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), of_another);
 
     std::fs::rename(&aside, &marker).unwrap();
     let child = host.start();

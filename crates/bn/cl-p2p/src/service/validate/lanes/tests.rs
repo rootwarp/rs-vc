@@ -67,6 +67,7 @@ impl Running {
             link: link(&net),
             answer,
             streams: Arc::default(),
+            columns: Arc::default(),
         };
         let (link, streams) = (link(&net), Arc::clone(&fake.streams));
         let routes = tonic::service::Routes::new(GossipServiceServer::new(fake));
@@ -471,6 +472,7 @@ async fn only_an_accepted_message_is_forwarded() {
         link: link.clone(),
         answer: Answer::Late(Duration::ZERO),
         streams: Arc::default(),
+        columns: Arc::default(),
     };
     let routes = tonic::service::Routes::new(GossipServiceServer::new(fake));
     let (channel, _dir) = serve(routes).await;

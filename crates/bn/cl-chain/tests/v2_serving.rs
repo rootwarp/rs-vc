@@ -26,8 +26,8 @@
 //! local peer is not used: the ignore-all gossipsub and its capture tap live in cl-p2p, which
 //! already dev-depends on cl-chain, so this crate cannot depend on it back
 //! (`scripts/check-dep-cycles.sh`), and cl-p2p's
-//! `gossip::tests::custody_columns::storing_custody_columns_sends_no_data` already runs that
-//! path from a libp2p publish to this entry point.
+//! `gossip::tests::custody_columns::capturing_custody_columns_sends_no_data` runs that path from a
+//! libp2p publish to the captured bytes.
 //!
 //! **Where the answers are read.** Each query goes to cl-chain's `ReqRespService` over its
 //! socket as cl-p2p's chain.v1 client sends it (our hello in line), and the response is read

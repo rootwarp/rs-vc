@@ -1,14 +1,13 @@
 //! The reference CL's beacon API, as far as the probe reads it: the genesis, the node's identity
-//! (its peer ID and ENR), the finalized checkpoint and its header (probe mode's Status, through
-//! [`cl_chain::probe::ReferenceApi`]) and each slot's block root.
+//! (its peer ID and ENR), the finalized checkpoint and its header (for our Status) and each slot's
+//! block root.
 //!
 //! Plain `http://` to a loopback [`ReferenceApiUrl`] (`kurtosis port print <enclave> <service>
 //! http`), through the collector's client: a fresh connection per request, bounded bodies, one
 //! deadline per request. Errors name the API path, never the URL or a response value.
 
-use cl_chain::probe::{self, Checkpoint, Header};
 use consensus_types::primitives::{Root, Slot};
-use network_config::Genesis;
+use network_config::{Epoch, Genesis};
 use serde::Deserialize;
 use std::time::Duration;
 use testkit::collector::get_json_at as api_get_json;
@@ -35,6 +34,24 @@ pub struct ApiGenesis {
     pub genesis: Genesis,
     /// `genesis_fork_version`.
     pub fork_version: [u8; 4],
+}
+
+/// The head state's finalized checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checkpoint {
+    /// `epoch`.
+    pub epoch: Epoch,
+    /// `root`.
+    pub root: [u8; 32],
+}
+
+/// A block header, as far as our Status needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    /// The root of the block.
+    pub root: [u8; 32],
+    /// The slot of the block.
+    pub slot: Slot,
 }
 
 /// What `/eth/v1/node/identity` says of the node's identity.
@@ -230,25 +247,10 @@ impl ProbeApi {
     }
 }
 
-impl probe::ReferenceApi for ProbeApi {
-    async fn finalized_checkpoint(&self) -> Result<Checkpoint, probe::ApiError> {
-        self.finalized()
-            .await
-            .map_err(|e| probe::ApiError(e.to_string()))
-    }
-
-    async fn header(&self, root: [u8; 32]) -> Result<Header, probe::ApiError> {
-        ProbeApi::header(self, root)
-            .await
-            .map_err(|e| probe::ApiError(e.to_string()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fixtures::FixtureChain;
-    use cl_chain::probe::ReferenceApi as _;
     use testkit::collector::testing::Reply;
 
     const T: Duration = Duration::from_secs(5);
@@ -316,14 +318,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_status_reads_go_through_the_chain_trait() {
+    async fn the_status_reads_the_finalized_checkpoint_and_its_header() {
         let chain = FixtureChain::default();
         let server = chain.serve().await;
         let api = ProbeApi::new(server.url(""), T);
-        assert!(api.finalized_checkpoint().await.is_err());
+        assert!(api.finalized().await.is_err());
         let root = Root::repeat_byte(0xab);
         chain.finalize(3, root, 24);
-        let checkpoint = api.finalized_checkpoint().await.unwrap();
+        let checkpoint = api.finalized().await.unwrap();
         assert_eq!(checkpoint.epoch, 3);
         assert_eq!(checkpoint.root, root.0);
         let header = api.header(root.0).await.unwrap();
