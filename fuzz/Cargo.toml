@@ -11,8 +11,9 @@
 # Build: fuzz/build-m2a.sh. Gates: fuzz/run-m2a-gate.sh (the m2a-session decoders),
 # fuzz/run-gate1.sh (the probe's control, gossip and ENR decoders), fuzz/run-gate2a.sh (the
 # column sidecar and the two column requests), fuzz/run-prefilter-gate.sh (the gossip prefilter, one target for each topic),
-# fuzz/run-requests-gate.sh (cl-p2p's responders and cl-api's parameters), and
-# fuzz/run-store-gate.sh (the values of the store env and cl-chain's durable files).
+# fuzz/run-requests-gate.sh (cl-p2p's responders and cl-api's parameters),
+# fuzz/run-store-gate.sh (the values of the store env and cl-chain's durable files), and
+# fuzz/run-contracts-gate.sh (the envelopes and the requests of the IPC contracts).
 # Seeds: fuzz/gen-seeds.sh.
 # Lock: fuzz/regen-lock.sh.
 [package]
@@ -53,19 +54,34 @@ state-transition = { path = "../crates/bn/state-transition" }
 network-config = { path = "../crates/common/network-config" }
 ethereum_ssz = "0.10"
 ssz_types = "0.14"
+tree_hash = "0.12"
 futures = "0.3"
 # The timed req/resp codec runs under tokio's timer; the versions and features cl-p2p uses.
-# `test-util`: responder runs on a paused clock.
-tokio = { version = "1", features = ["rt", "time", "test-util"] }
+# `test-util`: responder and the request targets run on a paused clock. `sync`: the stop and the views
+# of the servers.
+tokio = { version = "1", features = ["rt", "sync", "time", "test-util"] }
 # The column request targets run cl-chain's request bounds. store_values runs the readers of its
 # durable files, and the decoders of the column env.
 cl-chain = { path = "../crates/bn/cl-chain" }
-cl-chain-columns = { path = "../crates/bn/cl-chain-columns" }
+# test-hooks: the column stores of the request targets. The feature only adds code.
+cl-chain-columns = { path = "../crates/bn/cl-chain-columns", features = ["test-hooks"] }
 # store_values: the readers of the store env, over cl-store's fixture chain. test-hooks puts rows
 # that no writer path leaves; the decoders are the same code without it.
 cl-store = { path = "../crates/bn/cl-store", features = ["test-hooks"] }
 store-schema = { path = "../crates/bn/store-schema", features = ["test-hooks"] }
 fork-choice = { path = "../crates/bn/fork-choice" }
+# open_envelope and the proto_<svc>_request targets: the contract layer (testkit: its fixture
+# schedule and hello) and the messages.
+ipc = { path = "../crates/bn/ipc", features = ["testkit"] }
+ethswarm-proto = { path = "../crates/bn/ethswarm-proto" }
+# A gRPC call without a socket: the request and response bodies, and the raw frames in them.
+tonic = "0.14"
+prost = "0.14"
+prost-types = "0.14"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+bytes = "1"
 tempfile = "3"
 # request_response::Codec (the timed codec's trait) and gossipsub's DataTransform; the root
 # workspace's libp2p, which cl-p2p already links with these features.
@@ -278,6 +294,27 @@ bench = false
 [[bin]]
 name = "store_values"
 path = "fuzz_targets/store_values.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "open_envelope"
+path = "fuzz_targets/open_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_chain_request"
+path = "fuzz_targets/proto_chain_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_store_request"
+path = "fuzz_targets/proto_store_request.rs"
 test = false
 doc = false
 bench = false

@@ -271,6 +271,7 @@ PARALLEL = {
         "scripts/tests/prefilter-gate.test.sh",
         "scripts/tests/requests-gate.test.sh",
         "scripts/tests/store-gate.test.sh",
+        "scripts/tests/contracts-gate.test.sh",
     },
 }
 

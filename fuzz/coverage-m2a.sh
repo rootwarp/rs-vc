@@ -29,7 +29,10 @@
 # With --gate store, each decoder of a row of the store env and of a durable file, which store_values
 # must execute.
 #
-# Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter|requests|store] [--out FILE]
+# With --gate contracts, the checks of an envelope, which open_envelope must execute, the checks of a
+# stream, which proto_chain_request must execute, and the handlers of each request target.
+#
+# Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter|requests|store|contracts] [--out FILE]
 #   (default fuzz/artifacts/<gate>-coverage.txt)
 # Exit: 0 every required line ran, 1 one did not, 2 setup error (including an environment or
 # cargo config m2a_require_clean_env refuses).
@@ -40,10 +43,10 @@ set -euo pipefail
 
 gate=m2a
 out=""
-usage="Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter|requests|store] [--out FILE]"
+usage="Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter|requests|store|contracts] [--out FILE]"
 while (($#)); do
   case $1 in
-    --gate) (($# >= 2)) && [[ $2 == m2a || $2 == prefilter || $2 == requests || $2 == store ]] || { echo "$usage"; exit 2; }; gate=$2; shift 2 ;;
+    --gate) (($# >= 2)) && [[ $2 == m2a || $2 == prefilter || $2 == requests || $2 == store || $2 == contracts ]] || { echo "$usage"; exit 2; }; gate=$2; shift 2 ;;
     --out) (($# >= 2)) || { echo "$usage"; exit 2; }; out=$2; shift 2 ;;
     *) echo "$usage"; exit 2 ;;
   esac
@@ -141,6 +144,32 @@ if [[ $gate == store ]]; then
     "custody_columns|$cols/reader.rs|let (chunks, rest) = bytes.as_chunks::<8>();|0|store_values"
     "import.log|$persist/import_log.rs|let bytes: &[u8; RECORD_LEN] = bytes.try_into().ok()?;|0|store_values"
     "anchor|$persist/base.rs|let bytes: &[u8; 40] = bytes.try_into().ok()?;|0|store_values"
+  )
+fi
+
+if [[ $gate == contracts ]]; then
+  ipc=crates/bn/ipc/src
+  bn=crates/bn
+  CHECKS=(
+    "envelope: type 0|$ipc/envelope.rs|Ok(PayloadType::Unspecified) => return Err(EnvelopeError::UnspecifiedType),|0|open_envelope"
+    "envelope: unknown type|$ipc/envelope.rs|Err(_) => return Err(EnvelopeError::UnknownType(envelope.payload_type)),|0|open_envelope"
+    "envelope: digest mismatch|$ipc/envelope.rs|let n = got.len().min(got_prefix.len());|0|open_envelope"
+    "envelope: decode|$ipc/envelope.rs|codec::decode::<E>(kind, checked.fork, checked.ssz).map_err(EnvelopeError::Decode)|0|open_envelope"
+    "FrameGuard: no hello|$ipc/frame.rs|Err(ContractError::violation(\"first frame is not hello\"))|0|proto_chain_request"
+    "SeqChecker: gap or repeat|$ipc/frame.rs|let what = if seq > expected {|0|proto_chain_request"
+    "stream: envelope dropped|$ipc/link.rs|dropped.push((i, reason));|0|proto_chain_request"
+    "fence: another generation|$ipc/fence.rs|\"request {request_id}: generation {got:#018x}, the stream's is {:#018x}\",|0|proto_chain_request"
+    "chain: Validate|$bn/cl-chain/src/gossip/server.rs|validate_place(&self.places)?,|0|proto_chain_request"
+    "chain: ImportBatch|$bn/cl-chain/src/import/service.rs|served = importer.serve(request.into_inner(), &tx) => served,|0|proto_chain_request"
+    "chain: Subscribe|$bn/cl-chain/src/events.rs|let kinds = Kinds::of(&self.link, &request.kinds)?;|0|proto_chain_request"
+    "chain: an object at the core|$bn/cl-chain/src/gossip/dispatch.rs|Ok(Err(_)) => Err(ignore(\"the chain core stopped\")),|0|proto_chain_request"
+    "chain: BlocksByRange|$bn/cl-chain/src/reqresp/blocks.rs|for root in chain.iter().rev() {|0|proto_chain_request"
+    "chain: PayloadEnvelopesByRange|$bn/cl-chain/src/reqresp/envelopes.rs|full.push((slot, root));|0|proto_chain_request"
+    "store: GetBlock|$bn/cl-store/src/server.rs|Some(Id::Named(name)) if name == \"head\" => BlockRef::Head,|0|proto_store_request"
+    "store: GetState|$bn/cl-store/src/state.rs|StateRef::Justified => justified(snap, stamp, ask),|0|proto_store_request"
+    "store: GetBlocksByRange|$bn/cl-store/src/ranges.rs|rows.push(FinalizedRow { slot, root });|0|proto_store_request"
+    "store: GetEnvelopesByRange|$bn/cl-store/src/envelopes.rs|if !answer.take(at, full, &row.ssz) {|0|proto_store_request"
+    "store: GetDataColumnsByRange|$bn/cl-store/src/ranges.rs|served.extend(got.into_iter().map(|0|proto_store_request"
   )
 fi
 

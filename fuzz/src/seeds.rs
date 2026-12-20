@@ -13,7 +13,8 @@
 //! requests among them); the gossip and ENR seeds are in [`gossip`] and [`record`], the gate-2a
 //! column seeds (sidecars over gossip and req/resp, the two column requests) in [`columns`],
 //! the `responder` requests in
-//! [`responder`], the `api_params` requests in [`params`] and the `store_values` rows in [`store`].
+//! [`responder`], the `api_params` requests in [`params`], the `store_values` rows in [`store`], and
+//! the `open_envelope` envelopes and the requests to the servers of the IPC contracts in [`proto`].
 //!
 //! Everything here is deterministic, so `tests/corpus.rs` can check the committed corpus is
 //! exactly what this module builds.
@@ -21,11 +22,13 @@
 mod columns;
 mod gossip;
 mod params;
+mod proto;
 mod record;
 mod responder;
 mod store;
 
 pub use params::API_CASES;
+pub use proto::{proto_cases, ProtoCase, ENVELOPE_CASES};
 pub use store::{valid_store_rows, STORE_CASES, STORE_ROWS};
 
 use crate::{E, GOODBYE_BIT, REQUEST_BIT, REQUEST_SELECTOR};
@@ -119,6 +122,7 @@ pub fn all(vector_blocks: &[VectorBlock]) -> Vec<Seed> {
     responder::all(&mut seeds);
     params::all(&mut seeds);
     store::all(&mut seeds);
+    proto::all(&mut seeds);
     seeds
 }
 

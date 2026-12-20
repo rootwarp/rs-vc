@@ -18,3 +18,6 @@ artifacts/*
 !artifacts/store-gate.json
 !artifacts/store-gate.log
 !artifacts/store-coverage.txt
+!artifacts/contracts-gate.json
+!artifacts/contracts-gate.log
+!artifacts/contracts-coverage.txt

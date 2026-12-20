@@ -5,7 +5,7 @@
 //! held to their pinned sha256 instead; a vector set that is there but does not load fails.
 
 use ethswarm_fuzz::seeds::{self, VECTOR_PREFIX};
-use ethswarm_fuzz::{run, ROUTES, STORE_KINDS, TARGETS};
+use ethswarm_fuzz::{proto_rpcs, proto_targets, run, ROUTES, STORE_KINDS, TARGETS};
 use p2p_wire::rpc::protocols::Protocol;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -419,6 +419,14 @@ fn the_request_targets_have_a_seed_for_each_route_and_protocol() {
     assert_eq!(selectors("responder", 0x0f), up_to(Protocol::ALL.len()));
     // The store gate: each table and each durable file.
     assert_eq!(selectors("store_values", 0x0f), up_to(STORE_KINDS));
+    // The contracts gate: each RPC of each package.
+    for target in proto_targets() {
+        assert_eq!(
+            selectors(target, 0xff),
+            up_to(proto_rpcs(target).len()),
+            "{target}"
+        );
+    }
 }
 
 #[test]

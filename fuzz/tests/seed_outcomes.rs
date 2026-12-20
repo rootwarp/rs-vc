@@ -6,12 +6,17 @@ use cl_p2p::rpc::codec::{read_response_chunks, ReadError, MAX_RESPONSE_BYTES};
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use ethswarm_fuzz::seeds::{self, Seed};
 use ethswarm_fuzz::{
-    api_params, contexts, gossip_digests, gossip_prefilter, prefilter_message, responder,
-    rpc_chunk, split_message, store_kind, store_rows, store_values, structured_record, topic_caps,
-    E, PREFILTER_TOPICS, REQUEST_SELECTOR, ROUTES, STORE_KINDS, STORE_PATCH_BIT,
+    api_params, contexts, gossip_digests, gossip_prefilter, open_envelope, prefilter_message,
+    proto_request, proto_rpcs, proto_targets, responder, rpc_chunk, split_message, store_kind,
+    store_rows, store_values, structured_record, topic_caps, E, PREFILTER_TOPICS, REQUEST_SELECTOR,
+    ROUTES, STORE_KINDS, STORE_PATCH_BIT,
 };
+use ethswarm_proto::chain::{ImportBatchResponseBody, VerdictBatch};
+use ethswarm_proto::common::Verdict;
 use futures::executor::block_on;
 use futures::io::Cursor;
+use ipc::envelope::EnvelopeError;
+use ipc::link::Counts;
 use network_config::{ChainConfig, Network};
 use p2p_wire::enr::{EnrFieldError, ForkFields};
 use p2p_wire::gossip::{
@@ -22,6 +27,7 @@ use p2p_wire::rpc::codec::{
     decode_request, decode_response_chunk, CodecError, MAX_EMPTY_FRAMES, MAX_FRAME_BODY_LEN,
 };
 use p2p_wire::rpc::protocols::{Protocol, Request, Response, ResponseChunk, ResultCode};
+use prost::Message;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -1566,5 +1572,128 @@ fn store_values_reads_each_table() {
             store_kind(at)
         );
         assert_eq!(store_values(&[at | STORE_PATCH_BIT, rows]), Some(true));
+    }
+}
+
+/// `open_envelope`: each case reaches the check that it is named for.
+#[test]
+fn open_envelope_seeds() {
+    use EnvelopeError as Error;
+    let outcome = |name: &str| open_envelope(&seed("open_envelope", name)).unwrap();
+    for (name, _, _) in seeds::ENVELOPE_CASES {
+        let result = outcome(name);
+        let expected = match name {
+            "exit-fulu" | "exit-gloas" | "exit-last-slot-before-gloas" | "exit-last-slot" => {
+                result.is_ok()
+            }
+            "exit-truncated" | "exit-trailing-byte" => matches!(result, Err(Error::Decode(_))),
+            "type-zero" => matches!(result, Err(Error::UnspecifiedType)),
+            "type-unknown" => matches!(result, Err(Error::UnknownType(20))),
+            "type-negative" => matches!(result, Err(Error::UnknownType(-1))),
+            "type-lowest" => matches!(result, Err(Error::UnknownType(i32::MIN))),
+            "type-without-a-decoder" => matches!(result, Err(Error::NoDecoder(_))),
+            _ => matches!(result, Err(Error::DigestMismatch { .. })),
+        };
+        assert!(expected, "{name}");
+        // The length that the name says.
+        if let Err(Error::DigestMismatch { got_len, .. }) = result {
+            let want = match name {
+                "digest-empty" => 0,
+                "digest-3-bytes" => 3,
+                "digest-5-bytes" => 5,
+                "digest-7-bytes" => 7,
+                _ => 4,
+            };
+            assert_eq!(got_len, want, "{name}");
+        }
+    }
+    // The type has no decoder, or four zero bytes are no object of it.
+    for payload_type in 1..20 {
+        for fork in ["fulu", "gloas"] {
+            let name = format!("type-{payload_type}-{fork}-4-bytes");
+            let result = outcome(&name);
+            let refused = matches!(result, Err(Error::Decode(_) | Error::NoDecoder(_)));
+            assert!(refused, "{name}");
+        }
+    }
+    assert!(open_envelope(&[1, 0]).is_none());
+}
+
+/// The request targets: each case has the answer that it is named for, and then each RPC still
+/// answers an empty message. No input leaves a task for the next one. The cases run twice, the second
+/// time in the other order: no input changes the answer of another.
+#[test]
+fn proto_request_seeds() {
+    let cases = seeds::proto_cases();
+    for case in cases.iter().chain(cases.iter().rev()) {
+        let what = format!("{}/{}", case.target, case.name);
+        let answer = proto_request(case.target, &seed(case.target, case.name)).unwrap();
+        assert_eq!(answer.code, case.code, "{what}: {answer:?}");
+        assert_eq!(answer.error, case.error, "{what}");
+        assert_eq!(answer.messages.len(), case.answers, "{what}");
+        assert!(answer.settled, "{what}: a task is left");
+    }
+    for target in proto_targets() {
+        for path in proto_rpcs(target) {
+            let method = path.rsplit('/').next().unwrap();
+            let input = seed(target, &format!("empty-{method}"));
+            assert!(proto_request(target, &input).unwrap().settled, "{path}");
+        }
+        assert!(proto_request(target, &[0]).is_none());
+    }
+}
+
+/// The contract layer counts a dropped envelope, and the message in it gets the verdict IGNORE.
+#[test]
+fn a_dropped_envelope_is_ignored() {
+    let answer = |name| {
+        let answer = proto_request("proto_chain_request", &seed("proto_chain_request", name));
+        let answer = answer.unwrap();
+        let verdict = answer.bodies().first().map(|body| {
+            let batch = VerdictBatch::decode(&body[..]).unwrap();
+            let verdicts: Vec<_> = batch.verdicts.iter().map(|v| v.verdict()).collect();
+            verdicts
+        });
+        (answer.counts, verdict)
+    };
+    let ignored = Some(vec![Verdict::Ignore]);
+    let unknown = Counts {
+        ignored: 1,
+        ..Counts::default()
+    };
+    assert_eq!(answer("validate-type-unknown"), (unknown, ignored.clone()));
+    let mismatch = Counts {
+        digest_mismatches: 1,
+        ..Counts::default()
+    };
+    assert_eq!(answer("validate-digest-mismatch"), (mismatch, ignored));
+    let gap = Counts {
+        contract_violations: 1,
+        ..Counts::default()
+    };
+    assert_eq!(answer("import-seq-gap"), (gap, None));
+}
+
+/// A whole object is decoded and gets to the queue of the core. A message with no time is late.
+#[test]
+fn a_whole_object_gets_to_the_core() {
+    let body = |name| {
+        let answer = proto_request("proto_chain_request", &seed("proto_chain_request", name));
+        answer.unwrap().bodies().remove(0)
+    };
+    for (name, why) in [
+        ("validate-block", "the chain core stopped"),
+        ("validate-envelope", "the chain core stopped"),
+        ("validate-exit", "the chain core stopped"),
+        ("validate-late", "the deadline passed before the validation"),
+    ] {
+        let batch = VerdictBatch::decode(&body(name)[..]).unwrap();
+        let verdict = &batch.verdicts[0];
+        assert_eq!(verdict.verdict(), Verdict::Ignore, "{name}");
+        assert!(verdict.reason.ends_with(why), "{name}: {}", verdict.reason);
+    }
+    for name in ["import-block", "import-envelope"] {
+        let answer = ImportBatchResponseBody::decode(&body(name)[..]).unwrap();
+        assert_eq!(answer.error.unwrap().detail, "no chain core", "{name}");
     }
 }

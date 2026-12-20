@@ -38,15 +38,20 @@
 //! through cl-p2p's responders) and [`api_params`] (the parameters of a Beacon API request, through
 //! cl-api's router). The store gate reads the node's own disk: [`store_values`] (a hostile row of
 //! the store env, or a hostile `import.log` or `anchor` file, through the readers of cl-store and
-//! cl-chain).
+//! cl-chain). The contracts gate fuzzes the IPC contracts: [`open_envelope()`] (an envelope on the
+//! fixture schedule) and [`proto_request`] (a gRPC request to the server of one `ethswarm.<svc>.v1`
+//! package, the targets of [`proto_targets`]).
 
 mod chunk;
 mod columns;
+mod envelope;
 mod gossip;
 mod params;
+mod proto;
 mod record;
 mod responder;
 pub mod seeds;
+mod servers;
 mod store;
 mod timed;
 mod validate;
@@ -58,12 +63,17 @@ pub use columns::{
     columns_by_range_req, columns_by_root_req, data_column_sidecar, spec_max_sidecar_size,
     spec_request_rule, CHUNK_BIT, ROOT_BIT,
 };
+pub use envelope::open_envelope;
 pub use gossip::{
     gossip_digests, gossip_first_slot, gossip_prefilter, gossip_transform, message_id,
     message_input, prefilter_beacon_block, prefilter_message, prefilter_topic, split_message,
     topic_caps, DIGEST_MASK, PREFILTER_TOPICS, SSZ_BIT,
 };
 pub use params::{api_params, api_selector, ACCEPTS, ROUTES};
+pub use proto::{
+    proto_init, proto_request, proto_rpcs, proto_targets, ProtoAnswer, PROTO_GENERATION_BIT,
+    PROTO_GIVEN_BIT, PROTO_RAW_BIT,
+};
 pub use record::{
     enr_fields, signed_record, structured_input, structured_record, RecordSpec, RecordValue,
     MAX_RECORD_LEN, STRUCTURED_BIT,
@@ -97,9 +107,9 @@ pub type E = Mainnet;
 /// `fuzz/run-gate1.sh` adds to its three control targets, then the three of gate 2a
 /// (`fuzz/run-gate2a.sh`), the nine of the prefilter
 /// gate (`fuzz/run-prefilter-gate.sh`): `prefilter_beacon_block` and [`PREFILTER_TOPICS`], the
-/// two of the requests gate (`fuzz/run-requests-gate.sh`), and the one of the store gate
-/// (`fuzz/run-store-gate.sh`).
-pub const TARGETS: [&str; 23] = [
+/// two of the requests gate (`fuzz/run-requests-gate.sh`), the one of the store gate
+/// (`fuzz/run-store-gate.sh`), and the three of the contracts gate (`fuzz/run-contracts-gate.sh`).
+pub const TARGETS: [&str; 26] = [
     "status_v2",
     "metadata_v3",
     "ping_goodbye",
@@ -123,6 +133,9 @@ pub const TARGETS: [&str; 23] = [
     "responder",
     "api_params",
     "store_values",
+    "open_envelope",
+    "proto_chain_request",
+    "proto_store_request",
 ];
 
 /// `ping_goodbye`: a first byte with this bit set selects a `Goodbye` request (the body a
@@ -166,6 +179,12 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         }
         "api_params" => {
             api_params(data);
+        }
+        "open_envelope" => {
+            open_envelope(data);
+        }
+        _ if proto::is_proto_target(name) => {
+            proto_request(name, data);
         }
         _ => return prefilter_topic(name, data),
     }
