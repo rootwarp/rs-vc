@@ -8,8 +8,10 @@ use crate::custody::CustodySubscriptions;
 use crate::gossip::tests::Neighbour;
 use crate::gossip::{Handled, TopicList};
 use crate::rpc::inbound::SharedStatus;
+use crate::rpc::limits::largest_column_sidecar;
 use crate::service::tests::{body, sepolia_owner, sepolia_swarm};
 use crate::service::{digests, swarm};
+use consensus_types::caps::NetworkCaps;
 use consensus_types::primitives::U256;
 use consensus_types::{Mainnet, Minimal};
 use ethswarm_proto::common::Verdict as V;
@@ -261,6 +263,59 @@ fn an_object_without_a_slot_gets_one_of_its_digest() {
     assert_eq!(at(slot_of_digest(&link, old, change)), Some(old));
     assert_eq!(at(slot_of_digest(&link, new, change - 1)), Some(new));
     assert_eq!(slot_of_digest(&link, [0xee; 4], change), change);
+}
+
+/// The column room holds two slots of 128 column subnets at the largest blob count.
+/// Each message comes from a different peer, so the share of one peer does not bind.
+#[test]
+fn the_column_room_holds_128_subnets_at_the_largest_blob_count() {
+    const SUBNETS: usize = 128;
+    const SLOTS: usize = 2;
+    const BLOBS: u64 = 21;
+    let sidecar = largest_column_sidecar::<Minimal>(&NetworkCaps::from_blob_schedule(BLOBS, &[]));
+    let room = Room::new(column_room::<Minimal>(SUBNETS, BLOBS));
+    let mut places = Vec::new();
+    for i in 0..(SUBNETS * SLOTS) {
+        let place = room.take(PeerId::random(), sidecar);
+        assert!(
+            place.is_some(),
+            "Column {i} of {SUBNETS} subnets at {BLOBS} blobs must fit in the column room."
+        );
+        places.push(place);
+    }
+}
+
+/// The column room follows the subnet count and the blob count. A blob count that needs more
+/// than the cap gets the cap.
+#[test]
+fn the_column_room_follows_the_subnets_and_the_blobs_up_to_the_cap() {
+    let small = column_room::<Minimal>(32, 9);
+    let large = column_room::<Minimal>(128, 21);
+    assert!(
+        large.bytes > small.bytes,
+        "128 subnets at 21 blobs need more room than 32 subnets at 9 blobs."
+    );
+    let capped = column_room::<Minimal>(128, 4_096);
+    assert_eq!(
+        capped.bytes, COLUMN_BYTES_CAP,
+        "A blob count past the cap must get the cap."
+    );
+    assert!(
+        large.bytes <= COLUMN_BYTES_CAP,
+        "The room of 128 subnets at 21 blobs must stay at or under the cap."
+    );
+}
+
+/// The blob limit of the test link is the largest blob count of its schedules.
+#[test]
+fn the_blob_limit_of_the_test_link_is_the_largest_of_its_schedules() {
+    let network = net();
+    let link = link(&network);
+    assert_eq!(
+        blob_limit(&link),
+        21,
+        "The test link must give the largest blob count of its schedules."
+    );
 }
 
 /// One peer fills its quarter of a room and no more, and another peer still has room. One message

@@ -534,9 +534,10 @@ in it, because cl-chain names them.
 - There are four lanes: blocks, payload envelopes, columns, and all others. Each lane has its own
   `Validate` stream, because cl-chain answers the batches of one stream in order. Thus votes or an
   envelope that wait do not hold up a block.
-- The lanes hold at most 12, 12, 4 and 3 MiB of messages \[est\], and one peer has a quarter of a
-  lane. With the copies of gossipsub, this is 331 of the 1,152 MiB of `MemoryMax` (the table is at
-  `rpc::by_root::MAX_COLUMN_BYTES`).
+- The lanes hold at most 12, 12, 11.8 and 3 MiB of messages \[est\], and one peer has a quarter of a
+  lane. The column room is two slots of the 128 column subnets at the blob limit of the fork, and
+  never more than the cap that keeps gossip in the memory table. With the copies of gossipsub, this
+  is 419 of the 1,152 MiB of `MemoryMax` (the table is at `rpc::by_root::MAX_COLUMN_BYTES`).
 - `p2p_gossip_handoff_total{lane,result}` counts the messages, and
   `p2p_gossip_verdicts_total{lane,verdict}` counts the verdicts. `p2p_gossip_stream_open{lane}` is 1
   while the stream is open. The log has the reason of a REJECT at most one time each minute for each

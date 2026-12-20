@@ -19,7 +19,9 @@
 use super::{hand_off, unix_ms, HandOffLimits, HandOffMetrics, Handed, QUEUE_DROPPED};
 use crate::gossip::config::MESH_N_HIGH;
 use crate::gossip::{Captured, Handled, Handler};
-use consensus_types::caps::MAX_PAYLOAD_SIZE;
+use crate::rpc::limits::largest_column_sidecar;
+use consensus_types::caps::{NetworkCaps, MAX_PAYLOAD_SIZE};
+use consensus_types::das::NUMBER_OF_COLUMNS;
 use consensus_types::gloas::{PayloadAttestationMessage, SignedExecutionPayloadEnvelope};
 use consensus_types::{forked, EthSpec};
 use ethswarm_proto::chain as pb;
@@ -83,35 +85,72 @@ impl Lane {
         }
     }
 
-    /// The room of the lane \[est\], 31 MiB for the four: the largest block and the largest envelope,
-    /// each with 2 MiB for others, two slots of the columns of 32 subnets at 21 blobs, and the
-    /// largest attester slashing with 1 MiB for votes.
+    /// The room of the lane \[est\]: the largest block and the largest envelope, each with 2 MiB
+    /// for others, the column room at its cap, and the largest attester slashing with 1 MiB for
+    /// votes. [`start`] gives the column lane [`column_room`] of the blob limit of the link.
     const fn limits(self) -> Size {
-        let (messages, mib) = match self {
-            Self::Blocks | Self::Envelopes => (64, 12),
-            Self::Columns => (512, 4),
-            Self::Votes => (8192, 3),
+        let (messages, bytes) = match self {
+            Self::Blocks | Self::Envelopes => (64, 12 << 20),
+            Self::Columns => (512, COLUMN_BYTES_CAP),
+            Self::Votes => (8192, 3 << 20),
         };
-        Size {
-            messages,
-            bytes: mib << 20,
-        }
+        Size { messages, bytes }
     }
 }
 
 const _: () = assert!(MAX_PAYLOAD_SIZE < Lane::Blocks.limits().bytes);
 const _: () = assert!(MAX_PAYLOAD_SIZE < Lane::Envelopes.limits().bytes);
 
+/// Two slots of columns.
+const COLUMN_SLOTS: usize = 2;
+
+/// The most bytes of the column room. A larger room puts [`GOSSIP_BYTES`] past the memory table
+/// of cl-p2p (`MemoryMax=1152M`, `rpc/by_root.rs`).
+const COLUMN_BYTES_CAP: usize = 12_397_829;
+
+/// The room of the column lane for `subnets` column subnets at `blobs` blobs a block.
+///
+/// The bytes are two slots of one sidecar of that blob count on each subnet, and never more than
+/// [`COLUMN_BYTES_CAP`].
+fn column_room<E: EthSpec>(subnets: usize, blobs: u64) -> Size {
+    let sidecar = largest_column_sidecar::<E>(&NetworkCaps::from_blob_schedule(blobs, &[]));
+    let bytes = COLUMN_SLOTS
+        .saturating_mul(subnets)
+        .saturating_mul(sidecar)
+        .min(COLUMN_BYTES_CAP);
+    Size {
+        messages: Lane::Columns.limits().messages,
+        bytes,
+    }
+}
+
+/// The largest blob count of the fork schedule and of the blob schedule of `link`.
+fn blob_limit(link: &Link) -> u64 {
+    let hello = link.local();
+    hello
+        .fork_schedule
+        .iter()
+        .map(|entry| entry.max_blobs_per_block)
+        .chain(
+            hello
+                .blob_schedule
+                .iter()
+                .map(|entry| entry.max_blobs_per_block),
+        )
+        .max()
+        .unwrap_or(0)
+}
+
 /// The most bytes that the gossip messages hold \[est\], a row of the table at
 /// [`MAX_COLUMN_BYTES`](crate::rpc::by_root::MAX_COLUMN_BYTES):
 ///
 /// | what | MiB |
 /// |---|---|
-/// | the messages in the rooms of the lanes | 31 |
-/// | their encoded frames | 31 |
-/// | their wire form, which gossipsub keeps until the verdict | 36.2 |
-/// | the wire form of the messages accepted in the last 6 heartbeats: the block and the envelope of a slot (12 of SSZ), and full rooms of columns and votes | 22.2 |
-/// | the copies to 12 mesh peers of the messages accepted in a second: one of `MAX_PAYLOAD_SIZE`, half a room of columns and a room of votes. gossipsub drops a copy that waits longer | 210 |
+/// | the messages in the rooms of the lanes | 38.8 |
+/// | their encoded frames | 38.8 |
+/// | their wire form, which gossipsub keeps until the verdict | 45.3 |
+/// | the wire form of the messages accepted in the last 6 heartbeats: the block and the envelope of a slot (12 of SSZ), and full rooms of columns and votes | 31.3 |
+/// | the copies to 12 mesh peers of the messages accepted in a second: one of `MAX_PAYLOAD_SIZE`, half a room of columns and a room of votes. gossipsub drops a copy that waits longer | 264.8 |
 pub const GOSSIP_BYTES: usize = {
     let (columns, votes) = (Lane::Columns.limits().bytes, Lane::Votes.limits().bytes);
     let rooms = Lane::Blocks.limits().bytes + Lane::Envelopes.limits().bytes + columns + votes;
@@ -315,7 +354,10 @@ pub fn start<E: EthSpec>(
     let mut tasks = Vec::new();
     let lanes = Lane::ALL.map(|lane| {
         let metrics = metrics[lane as usize].clone();
-        let limit = lane.limits();
+        let limit = match lane {
+            Lane::Columns => column_room::<E>(NUMBER_OF_COLUMNS as usize, blob_limit(link)),
+            _ => lane.limits(),
+        };
         // Each message in the queue has a place in the room, so the queue is never full.
         let (queue, handed) = mpsc::channel(limit.messages);
         tasks.push(tokio::spawn(hand_off(
