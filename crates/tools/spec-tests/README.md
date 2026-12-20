@@ -33,10 +33,11 @@ cargo test -p spec-tests --locked --test vectors -- comptests_gloas_fork_choice_
   `sanity`), `random` (Gloas `random` with the blocks runner of `sanity`, batch check on),
   `rewards` (Gloas `rewards`: `get_flag_index_deltas` for the source, target and head flags
   and `get_inactivity_penalty_deltas`, against each `*_deltas.ssz_snappy`), `operations`,
-  `epoch_processing` and `shuffling` (phase0 `shuffling/core`: the whole-list shuffle and the
-  per-index `compute_shuffled_index` must both equal `mapping`). The state-transition
-  runners check a `config.yaml` with one helper (`src/config.rs`). consensus-spec-tests cases also have their `manifest.yaml` checked
-  against the directory.
+  `epoch_processing`, `fork` (Gloas `fork`: `upgrade_to_gloas` on the Fulu pre-state, then
+  the Gloas post-state `hash_tree_root`) and `shuffling` (phase0 `shuffling/core`: the
+  whole-list shuffle and the per-index `compute_shuffled_index` must both equal `mapping`).
+  The state-transition runners check a `config.yaml` with one helper (`src/config.rs`).
+  consensus-spec-tests cases also have their `manifest.yaml` checked against the directory.
 - **Handler directories:** `kzg.rs`, `bls.rs` and `gossip.rs` list every handler they run and every
   one they know but do not run. Any other directory under `bls/`, `kzg/` or Gloas `networking/`
   fails the run, skip entry or not.

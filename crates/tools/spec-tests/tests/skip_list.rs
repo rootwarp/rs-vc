@@ -78,7 +78,7 @@ fn layout_runners_are_skipped_with_reasons() {
             "single_merkle_proof",
         ),
         ("merkle_proof", &["fulu"], &both, "single_merkle_proof"),
-        ("fork", &fulu_gloas, &both, "fork"),
+        ("fork", &["fulu"], &both, "fork"),
         ("transition", &fulu_gloas, &both, "core"),
         ("genesis", &["phase0"], &["minimal"], "initialization"),
         ("sync", &["fulu"], &both, "optimistic"),
@@ -123,12 +123,24 @@ fn state_transition_skips_point_at_their_milestone() {
         for (runner, handler) in [("fork", "fork"), ("transition", "core")] {
             let k = consensus("fulu", preset, runner, handler);
             assert_eq!(issue_of(&skips, &k), "none", "{k}");
+            let reason = skips.skipped_by(&k).unwrap().reason;
+            assert!(
+                reason.contains("rootwarp/rvc#1424"),
+                "{k}: the remaining skip reason names #1424: {reason}"
+            );
         }
-        // upgrade_to_gloas is not ported, and the Fulu-to-Gloas transition needs Fulu
-        // processing: neither is work of the state-transition milestone.
-        for (runner, handler) in [("fork", "fork"), ("transition", "core")] {
-            let k = consensus("gloas", preset, runner, handler);
-            assert_eq!(issue_of(&skips, &k), "none", "{k}");
+        // The Gloas fork vectors run through upgrade_to_gloas.
+        let fork = consensus("gloas", preset, "fork", "fork");
+        assert!(skips.skipped_by(&fork).is_none(), "{fork} is skipped");
+        // The Fulu-to-Gloas transition needs Fulu slot and epoch processing.
+        let transition = consensus("gloas", preset, "transition", "core");
+        assert_eq!(issue_of(&skips, &transition), "none", "{transition}");
+        let reason = skips.skipped_by(&transition).unwrap().reason;
+        for part in ["Fulu slot and epoch processing", "rootwarp/rvc#1424"] {
+            assert!(
+                reason.contains(part),
+                "{transition}: no {part:?} in {reason}"
+            );
         }
         // The whole-block runners and the rewards run.
         for (runner, handler) in [

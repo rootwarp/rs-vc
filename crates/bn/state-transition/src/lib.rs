@@ -13,6 +13,7 @@
 //!   operations and the sync aggregate.
 //! - [`accessors`]: the beacon-state accessors and the misc helpers.
 //! - [`caches`]: shuffling, beacon committees, proposer and PTC selection.
+//! - [`fork`]: the Fulu-to-Gloas upgrade (`gloas/fork.md`).
 //! - [`mutators`]: the balance helpers, the exit and consolidation churn, validator and
 //!   builder exits, builder-payment settlement and `slash_validator`.
 //! - [`signatures`]: the [`SignatureBackend`] and [`PubkeyAggregator`] seams in a
@@ -28,6 +29,7 @@
 
 pub mod accessors;
 pub mod caches;
+pub mod fork;
 pub mod mutators;
 pub mod per_block;
 pub mod per_epoch;
