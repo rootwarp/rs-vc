@@ -61,7 +61,7 @@ jobs:
         run: scripts/ci-area.sh
 
   fast-lint:
-    name: Format and clippy (fast set)
+    name: Format, source checks, clippy and rustdoc (fast set)
     needs: changes
     if: "needs.changes.outputs.level == 'fast'"
     runs-on: ubuntu-latest
@@ -90,8 +90,21 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Source and dependency checks
+        run: bash scripts/ci-source-checks.sh
+
       - name: Run clippy (all features)
         run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+
+      - name: Check rustdoc (default features)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --no-deps --lib
+
+      - name: Check rustdoc (all features)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --all-features --no-deps --lib
 
   # The tests of the changed crates and of each crate that depends on them.
   # A change to the lockfile, the toolchain or a workflow tests the workspace.
@@ -788,7 +801,7 @@ jobs:
           shellcheck scripts/devnet/00-preflight.sh scripts/devnet/01-genesis.sh scripts/devnet/02-keys.sh scripts/devnet/03-chain.sh scripts/devnet/attach-rvc.sh scripts/devnet/down.sh scripts/devnet/report.sh scripts/devnet/run.sh scripts/devnet/signer.sh scripts/devnet/soak.sh scripts/devnet/up.sh scripts/devnet/lib/common.sh
           shellcheck scripts/coverage-summary.sh scripts/docker-rustc-wrapper.sh scripts/publish-trivy-findings.sh scripts/push-images.sh
           shellcheck -x scripts/esm/migrate-crate.sh scripts/esm/check-provenance.sh
-          shellcheck scripts/check-dep-cycles.sh scripts/check-bls-features.sh scripts/ci-area.sh scripts/ci-fast-tests.sh scripts/ci-test-group.sh scripts/run-parallel.sh
+          shellcheck scripts/check-dep-cycles.sh scripts/check-bls-features.sh scripts/ci-area.sh scripts/ci-fast-tests.sh scripts/ci-source-checks.sh scripts/ci-test-group.sh scripts/run-parallel.sh
           shellcheck scripts/check-kzg-loaders.sh
           shellcheck scripts/tests/check-kzg-loaders.test.sh
           shellcheck scripts/check-state-transition-deps.sh

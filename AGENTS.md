@@ -101,7 +101,7 @@ An `ssz_static` handler runs after its container is added in `crates/common/cons
 
 `ci.yml` has two levels. `scripts/ci-area.sh` selects the level.
 
-- Fast set: each push to a pull request. It runs `cargo fmt`, clippy with all features, the Proto job, the secret scan, and the tests of the changed crates and of each crate that depends on them (`scripts/ci-fast-tests.sh`). It runs the Scripts job only when the change touches `scripts/`, `ops/`, `.github/` or `testing/kurtosis/`. A change to `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.github/` or `scripts/ci-area.sh` tests the whole workspace, and so does a path that no crate owns.
+- Fast set: each push to a pull request. It runs `cargo fmt`, `scripts/ci-source-checks.sh`, clippy with all features, rustdoc with both feature sets, the Proto job, the secret scan, and the tests of the changed crates and of each crate that depends on them (`scripts/ci-fast-tests.sh`). It runs the Scripts job only when the change touches `scripts/`, `ops/`, `.github/` or `testing/kurtosis/`. A change to `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.github/` or `scripts/ci-area.sh` tests the whole workspace, and so does a path that no crate owns.
 - Full set: a pull request with the label `full-ci`, and a push to `develop` or `main`. Add the label before the merge. Each later push to that pull request runs the full set too.
 
 The job `Full CI` is the result of the full set. It fails when a job failed or was skipped. A fast run skips it and has the result `Fast CI`. A merge needs a `Full CI` check with the conclusion `success` on the head commit. A missing check or the conclusion `skipped` is not sufficient. When you add a job to `ci.yml`, add it to the `needs` of `full-result` and of `fast-result`.

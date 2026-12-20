@@ -329,12 +329,30 @@ def test_the_fast_set_formats_lints_and_tests_the_changed_crates():
     assert (
         "cargo clippy --locked --workspace --all-features --all-targets -- -D warnings" in lint
     )
+    steps = _workflow()["jobs"]["fast-lint"]["steps"]
+    docs = [step for step in steps if "cargo doc" in step.get("run", "")]
+    assert [step["run"] for step in docs] == [
+        "cargo doc --locked --workspace --no-deps --lib",
+        "cargo doc --locked --workspace --all-features --no-deps --lib",
+    ]
+    assert all(step["env"] == {"RUSTDOCFLAGS": "-D warnings"} for step in docs)
+    assert "bash scripts/ci-source-checks.sh" in lint
     step = _workflow()["jobs"]["fast-tests"]["steps"][-1]
     assert step["run"] == "bash scripts/ci-fast-tests.sh"
     assert step["env"] == {
         "CI_BASE_SHA": "${{ github.event.pull_request.base.sha }}",
         "CI_HEAD_SHA": "${{ github.sha }}",
     }
+
+
+def test_the_full_set_runs_each_source_check_of_the_fast_set():
+    text = (ROOT / "scripts" / "ci-source-checks.sh").read_text(encoding="utf-8")
+    checks = text.split("checks=(\n", 1)[1].split("\n)", 1)[0].split()
+    assert "stamped-commits" in checks
+    jobs = _workflow()["jobs"]
+    runs = "\n".join(run for job in jobs if job != "fast-lint" for run in _runs(job))
+    for check in checks:
+        assert f"bash scripts/check-{check}.sh" in runs, check
 
 
 def test_the_gates_job_runs_each_gate_and_keeps_each_table():
