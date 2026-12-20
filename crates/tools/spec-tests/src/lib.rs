@@ -20,7 +20,8 @@
 //!   [`epoch_processing`] (`<preset>/gloas/epoch_processing` through
 //!   `state_transition::per_epoch`), [`rewards`] (`<preset>/gloas/rewards` through the delta
 //!   functions of `state_transition::per_epoch`), [`random`] (`<preset>/gloas/random` with
-//!   the blocks runner of [`sanity`]) and [`fork_choice`] (`<preset>/gloas/fork_choice`
+//!   the blocks runner of [`sanity`]), [`fork`] (`<preset>/gloas/fork` through
+//!   `state_transition::fork::upgrade_to_gloas`) and [`fork_choice`] (`<preset>/gloas/fork_choice`
 //!   through the `fork-choice` crate). Gloas minimal `comptests` `fork_choice_compliance`
 //!   uses that same step map. [`fast_confirmation`] (minimal `gloas/fast_confirmation`) adds the
 //!   checks of the fast confirmation store to it.
@@ -37,6 +38,7 @@ pub mod epoch_processing;
 pub mod fast_confirmation;
 pub mod finality;
 pub mod fixture;
+pub mod fork;
 pub mod fork_choice;
 pub mod gossip;
 pub mod kzg;

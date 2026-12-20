@@ -129,7 +129,7 @@ fork    = "fulu"
 preset  = "*"
 runner  = "fork"
 handler = "*"
-reason  = "upgrade_to_fulu takes an Electra pre-state; there is no pre-Fulu state transition (Fulu and Gloas only), so fork vectors never run"
+reason  = "upgrade_to_fulu takes an Electra pre-state; there is no pre-Fulu state transition (Fulu and Gloas only), so fork vectors never run (rootwarp/rvc#1424)"
 owner   = "ian"
 issue   = "none"
 expires = "2027-07-01"
@@ -140,7 +140,7 @@ fork    = "fulu"
 preset  = "*"
 runner  = "transition"
 handler = "*"
-reason  = "Electra-to-Fulu transition vectors replay Electra blocks; there is no pre-Fulu state transition (Fulu and Gloas only), so transition vectors never run"
+reason  = "Electra-to-Fulu transition vectors replay Electra blocks; there is no pre-Fulu state transition (Fulu and Gloas only), so transition vectors never run (rootwarp/rvc#1424)"
 owner   = "ian"
 issue   = "none"
 expires = "2027-07-01"
@@ -213,20 +213,10 @@ expires = "2027-07-01"
 
 # ---------------------------------------------------------------------------------------
 # Gloas runners outside the exit of the state-transition milestone. Every Gloas case of
-# sanity, epoch_processing, operations, finality, rewards and random runs, and so does every
-# phase0 shuffling case (crates/spec-tests/tests/skip_list.rs, skip_toml_has_no_m3_entries),
-# so no entry of those runners is left. beta.4 has no operations/randao handler.
-
-[[skip]]
-source  = "consensus-specs"
-fork    = "gloas"
-preset  = "*"
-runner  = "fork"
-handler = "*"
-reason  = "No fork runner: upgrade_to_gloas (gloas/fork.md) is not ported, because the state-transition milestone runs Gloas blocks and epochs only; no plan item names the Fulu-to-Gloas upgrade yet (tracked in rootwarp/rvc#1424)"
-owner   = "ian"
-issue   = "none"
-expires = "2027-07-01"
+# sanity, epoch_processing, operations, finality, rewards, random and fork runs, and so does
+# every phase0 shuffling case (crates/spec-tests/tests/skip_list.rs, skip_toml_has_no_m3_entries),
+# so no entry of those runners is left. beta.4 has no operations/randao handler. The Gloas
+# transition cases stay skipped: they need Fulu slot and epoch processing.
 
 [[skip]]
 source  = "consensus-specs"
@@ -234,7 +224,7 @@ fork    = "gloas"
 preset  = "*"
 runner  = "transition"
 handler = "*"
-reason  = "No transition runner: each Fulu-to-Gloas transition vector starts from a Fulu state before the fork epoch and needs Fulu slot and epoch processing (some also Fulu blocks); there is no Fulu state transition (Fulu and Gloas only); tracked in rootwarp/rvc#1424"
+reason  = "No transition runner: each Fulu-to-Gloas transition vector starts from a Fulu state before the fork epoch and needs Fulu slot and epoch processing (some also Fulu blocks); there is no Fulu state transition; tracked in rootwarp/rvc#1424"
 owner   = "ian"
 issue   = "none"
 expires = "2027-07-01"

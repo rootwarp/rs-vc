@@ -48,6 +48,15 @@ impl StateKeys {
         }
     }
 
+    /// A backend that checks only inline keys. The Fulu-to-Gloas upgrade asks for deposit
+    /// verdicts, and each deposit signature set carries its key inline.
+    pub fn inline_only() -> Self {
+        Self {
+            validators: Vec::new(),
+            builders: Vec::new(),
+        }
+    }
+
     fn key(&self, signer: &SignerRef) -> Result<BLSPubkey, BackendError> {
         let found = match signer {
             SignerRef::Validator(index) => usize::try_from(*index)

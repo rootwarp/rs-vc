@@ -5,8 +5,8 @@
 use crate::coverage::{self, CaseShape, Guard, Layout, Reads, Slot};
 use crate::plan::{plan, Case, CaseKey, Date, Disposition, Scope, SkipList, COMPTESTS_PRESETS};
 use crate::{
-    bls, epoch_processing, fast_confirmation, finality, fixture, fork_choice, kzg, networking,
-    operations, random, rewards, sanity, shuffling, ssz_generic, ssz_static,
+    bls, epoch_processing, fast_confirmation, finality, fixture, fork, fork_choice, kzg,
+    networking, operations, random, rewards, sanity, shuffling, ssz_generic, ssz_static,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -89,7 +89,7 @@ const fn consensus(
 /// the rest are scanned when extracted.
 ///
 /// `minimal` and `mainnet` must hold the trees of each runner that no skip entry may reach:
-/// `ssz_static`, `phase0/shuffling`, the Gloas state-transition runners, Gloas `fork_choice`,
+/// `ssz_static`, `phase0/shuffling`, the Gloas state-transition runners, Gloas `fork`, Gloas `fork_choice`,
 /// whose tick and block cases run, and Gloas `networking`, whose custody and gossip cases run,
 /// with each gossip handler directory that runs (`gossip::RUNNABLE`). Without these subtrees, a
 /// missing tree would pass setup and run no trial. `minimal` must also hold each Gloas
@@ -150,6 +150,7 @@ pub const SETS: [VectorSet; 7] = [
             "tests/minimal/gloas/finality",
             "tests/minimal/gloas/rewards",
             "tests/minimal/gloas/random",
+            "tests/minimal/gloas/fork",
             "tests/minimal/gloas/fork_choice",
             "tests/minimal/gloas/fast_confirmation/variables",
             "tests/minimal/gloas/fast_confirmation/basic",
@@ -188,6 +189,7 @@ pub const SETS: [VectorSet; 7] = [
             "tests/mainnet/gloas/finality",
             "tests/mainnet/gloas/rewards",
             "tests/mainnet/gloas/random",
+            "tests/mainnet/gloas/fork",
             "tests/mainnet/gloas/fork_choice",
             "tests/mainnet/gloas/networking",
             "tests/mainnet/gloas/networking/gossip_attester_slashing",
@@ -550,6 +552,7 @@ enum Kind {
     Finality,
     Rewards,
     Random,
+    Fork,
     ForkChoice,
     FastConfirmation,
 }
@@ -612,6 +615,9 @@ fn kind(case: &Case) -> Option<Kind> {
         }
         ("consensus-specs", "random") if random::supported(&k.fork, &k.preset, &k.handler) => {
             Some(Kind::Random)
+        }
+        ("consensus-specs", "fork") if fork::supported(&k.fork, &k.preset, &k.handler) => {
+            Some(Kind::Fork)
         }
         ("consensus-specs", "fork_choice")
             if fork_choice::supported(&k.fork, &k.preset, &k.handler) =>
@@ -684,6 +690,10 @@ impl Kind {
             Kind::Random => {
                 consensus_manifest(reads, case)?;
                 random::run(reads, case)
+            }
+            Kind::Fork => {
+                consensus_manifest(reads, case)?;
+                fork::run(reads, case)
             }
             Kind::ForkChoice => {
                 consensus_manifest(reads, case)?;

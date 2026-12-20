@@ -82,8 +82,8 @@ fn next_deposits<E: Preset>(state: &BeaconState<E>) -> impl Iterator<Item = &Pen
 ///
 /// The guarantee holds only for a Gloas pre-state. `upgrade_to_gloas` calls
 /// `onboard_builders_from_pending_deposits` (`gloas/fork.md` L70-119), which reads the full queue
-/// and can ask for a verdict at any position. When the slot loop gets the fork upgrade,
-/// the upgrade needs its own helper that lists the sets of the full queue.
+/// and can ask for a verdict at any position. The upgrade lists those sets with
+/// [`crate::fork::upgrade_deposit_signature_sets`].
 ///
 /// # Warning
 ///
