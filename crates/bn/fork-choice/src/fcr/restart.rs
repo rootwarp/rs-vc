@@ -1,21 +1,39 @@
-//! The fast confirmation rule after a restart of the node: the confirmed block of before the restart,
-//! and when a caller can use the rule again ([`FastConfirmation`]).
+//! The fast confirmation rule after a restart of the node, or after slots without an update: the
+//! confirmed block of before the restart, and when a caller can use the rule again
+//! ([`FastConfirmation`]).
 //!
 //! The variables of the rule are not on the disk, so the rule starts again from the finalized block.
 //! Until its first full update, and until the chain of a restored block is checked, it gives no
 //! confirmed block. The caller then uses the justified block.
+//!
+//! # A slot without an update
+//!
+//! The last and the first slot of an epoch move the checkpoints of the rule, and with them the balances.
+//! If one of these two slots has no update, the checkpoints are those of an epoch before. So the rule
+//! starts again from the finalized block. It gives a confirmed block again when the checkpoints of the
+//! current and of the previous epoch both come from such updates: one in the last slot of an epoch, and
+//! those in the first slots of the two epochs after it. An update of a node that is not synced does not
+//! count, because its votes are old.
+//!
+//! A start of the node is different, as in the spec: the checkpoints are the finalized one of the first
+//! update that is synced, and nothing has to fill them.
+//!
+//! Another slot without an update does no harm. Only the two heads move in such a slot, and the check of
+//! the confirmed chain is not due in it. The next update has an older head as the head of the slot before.
+//! The rule needs of that head only that each honest node has it at the start of the current slot. An
+//! older one came earlier, so that is true for it too.
 
 use super::safety::ExecutionStatus;
 use super::store::{
-    get_block_slot, get_fast_confirmation_store, get_node_for_root, BalanceSources,
-    FastConfirmationStore,
+    get_block_slot, get_fast_confirmation_store, get_node_for_root, is_start_slot_at_epoch,
+    BalanceSources, FastConfirmationStore,
 };
 use super::update::on_fast_confirmation;
 use crate::handlers::StateProvider;
 use crate::store::{compute_start_slot_at_epoch, get_current_slot, is_ancestor, Store};
 use crate::weights::get_head;
 use crate::Error;
-use consensus_types::primitives::Root;
+use consensus_types::primitives::{Root, Slot};
 use state_transition::caches::TransitionCaches;
 use state_transition::Preset;
 
@@ -76,10 +94,21 @@ pub fn get_restart_resilient_confirmed_root<E: Preset>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FcrState {
     /// Since the start of the node there was no full update, or the chain of a restored block is not
-    /// checked yet.
+    /// checked yet, or the checkpoints are not filled again after a slot without an update.
     Rebuilding,
     /// The confirmed block comes from an update of this run of the node.
     Ready,
+}
+
+/// The checkpoint that needs an update next, after a slot that moves them had none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refill {
+    /// The greatest unrealized one, in the last slot of an epoch.
+    Greatest,
+    /// The observed one of the current epoch, in the first slot of the next epoch.
+    Current,
+    /// The observed one of the previous epoch, in the first slot of the epoch after that.
+    Previous,
 }
 
 /// The fast confirmation rule of a node that can restart. Make it together with the fork choice store,
@@ -90,6 +119,10 @@ pub struct FastConfirmation {
     state: FcrState,
     /// The confirmed block of before the restart, until the rule took it or refused it.
     root_before_restart: Option<Root>,
+    /// The last slot that had its update, or that gets none. `None` before the first synced update.
+    settled: Option<Slot>,
+    /// `None` if the checkpoints are those of the current epoch.
+    refill: Option<Refill>,
 }
 
 impl FastConfirmation {
@@ -100,6 +133,30 @@ impl FastConfirmation {
             fcr_store: get_fast_confirmation_store(store),
             state: FcrState::Rebuilding,
             root_before_restart,
+            settled: None,
+            refill: None,
+        }
+    }
+
+    /// Each slot before `next` that had no update gets none. If one of them is the last or the first slot
+    /// of an epoch, the state is [`FcrState::Rebuilding`] until the checkpoints are filled again (see the
+    /// module docs). [`Self::on_slot`] calls this for the slots before its own.
+    ///
+    /// Before the first synced update it does nothing: that one starts from the finalized block of its time.
+    pub fn skip_to<E: Preset>(&mut self, store: &Store<E>, next: Slot) {
+        let Some(settled) = self.settled else {
+            return;
+        };
+        if next <= settled.saturating_add(1) {
+            return;
+        }
+        self.settled = Some(next - 1);
+        // An epoch that starts after `settled` and not after `next`: its first slot or the slot before
+        // it is one of the skipped slots.
+        if E::epoch_at_slot(next) > E::epoch_at_slot(settled) {
+            self.fcr_store = get_fast_confirmation_store(store);
+            self.state = FcrState::Rebuilding;
+            self.refill = Some(Refill::Greatest);
         }
     }
 
@@ -118,10 +175,11 @@ impl FastConfirmation {
     /// The first call without an error on a synced node also looks at the confirmed root of before the
     /// restart ([`get_restart_resilient_confirmed_root`]). If it takes that root, the check of its chain
     /// is owed: nothing checked it in this run. The call of the next slot runs the check, and only then
-    /// is the state [`FcrState::Ready`]. If not, it is so at once.
+    /// is the state [`FcrState::Ready`]. If not, it is so at once. After a skipped slot that moves the
+    /// checkpoints, all this waits until they are filled again ([`Self::skip_to`]).
     ///
     /// `is_synced`: the node has the chain up to the current slot. Before that, the votes and the head
-    /// are old, and the state does not change.
+    /// are old, and the state does not change. What such a call filled does not count.
     ///
     /// # Errors
     ///
@@ -135,6 +193,24 @@ impl FastConfirmation {
         execution_status: &impl Fn(Root) -> Option<ExecutionStatus>,
         is_synced: bool,
     ) -> Result<(), Error> {
+        let slot = get_current_slot(store);
+        if self.settled.is_none() {
+            self.fcr_store = get_fast_confirmation_store(store);
+        }
+        self.skip_to(store, slot);
+        if is_synced || self.settled.is_some() {
+            self.settled = Some(slot);
+        }
+        // Before the rule: the checkpoints move also if it has an error.
+        let is_first = is_start_slot_at_epoch::<E>(slot);
+        let is_last = is_start_slot_at_epoch::<E>(slot.saturating_add(1));
+        self.refill = match self.refill {
+            Some(_) if !is_synced && (is_first || is_last) => Some(Refill::Greatest),
+            Some(Refill::Greatest) if is_last => Some(Refill::Current),
+            Some(Refill::Current) if is_first => Some(Refill::Previous),
+            Some(Refill::Previous) if is_first => None,
+            other => other,
+        };
         on_fast_confirmation(
             store,
             caches,
@@ -143,7 +219,7 @@ impl FastConfirmation {
             provider,
             execution_status,
         )?;
-        if self.state == FcrState::Ready || !is_synced {
+        if self.state == FcrState::Ready || !is_synced || self.refill.is_some() {
             return Ok(());
         }
         if let Some(before_restart) = self.root_before_restart {

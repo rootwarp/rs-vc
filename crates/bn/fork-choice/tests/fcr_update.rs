@@ -602,6 +602,117 @@ fn only_a_full_update_of_a_synced_node_ends_the_rebuild() {
     assert_eq!(node.on_slot(&mut rule, 22, true), Ok(ready));
 }
 
+/// Epoch 3 starts at slot 24. Without the update of slot 23 or of slot 24 the checkpoints of epoch 3 are
+/// wrong, so the rule gives no block until it has the updates of slots 31, 32 and 40. If one of these has
+/// no update either, it waits for the next three. A skipped slot in the middle of an epoch changes nothing.
+#[test]
+fn a_skipped_slot_that_moves_the_checkpoints_starts_the_rule_again() {
+    let (node, _) = restarted(true);
+    let ready = (FcrState::Ready, Some(node.anchor.tree_hash_root()));
+    let run = |skipped: &[Slot], not_synced: &[Slot], until: Slot| {
+        let mut node = node.clone();
+        let mut rule = FastConfirmation::new(&node.store, None);
+        let slots = (18..=until).filter(|slot| !skipped.contains(slot));
+        let all: Vec<_> = slots
+            .map(|slot| {
+                let is_synced = !not_synced.contains(&slot);
+                (slot, node.on_slot(&mut rule, slot, is_synced).unwrap())
+            })
+            .collect();
+        (all, rule)
+    };
+    let cases: [(&[Slot], &[Slot], Slot); 6] = [
+        (&[23], &[], 40),
+        (&[24], &[], 40),
+        (&[22, 23, 24, 25], &[28, 36], 40),
+        (&[24, 32], &[], 48),
+        (&[24], &[31], 48),
+        (&[24], &[40], 56),
+    ];
+    for (skipped, not_synced, until) in cases {
+        for (slot, got) in run(skipped, not_synced, until + 1).0 {
+            let is_ready = slot < skipped[0] || slot >= until;
+            let want = if is_ready { ready } else { REBUILDING };
+            assert_eq!(got, want, "{skipped:?}, {not_synced:?}: slot {slot}");
+        }
+    }
+    let (with_gaps, _) = run(&[19, 20, 21, 22, 25, 30], &[], 33);
+    assert!(with_gaps.iter().all(|(_, got)| *got == ready));
+
+    // The caller can say it before the next update.
+    let (_, mut rule) = run(&[], &[], 22);
+    rule.skip_to(&node.store, 23);
+    assert_eq!(rule.state(), FcrState::Ready, "slot 22 had its update");
+    rule.skip_to(&node.store, 24);
+    assert_eq!(rule.state(), FcrState::Rebuilding);
+    assert_eq!(rule.confirmed_root(&node.store), None);
+}
+
+/// After a gap the checkpoints are the finalized one, and not those of before the gap. The rule gives a
+/// block again only when the one of the previous epoch was justified in an update after the gap too.
+#[test]
+fn a_gap_drops_the_checkpoints_of_before_it() {
+    let (mut node, chain) = restarted(true);
+    let finalized = node.store.finalized_checkpoint().clone();
+    let justified = Checkpoint {
+        epoch: 2,
+        root: root_at(&chain, 16),
+    };
+    let mut rule = FastConfirmation::new(&node.store, None);
+    node.on_slot(&mut rule, 22, true).unwrap();
+    set_unrealized_justified_checkpoint(&mut node.store, justified.clone());
+    node.on_slot(&mut rule, 23, true).unwrap();
+    let greatest = |rule: &FastConfirmation| {
+        let fcr = rule.fcr_store();
+        fcr.previous_epoch_greatest_unrealized_checkpoint().clone()
+    };
+    rule.skip_to(&node.store, 24);
+    assert_eq!(greatest(&rule), justified);
+    rule.skip_to(&node.store, 25);
+    assert_eq!(greatest(&rule), finalized);
+
+    set_justified_checkpoint(&mut node.store, justified.clone());
+    for slot in 25..=40 {
+        let (state, _) = node.on_slot(&mut rule, slot, true).unwrap();
+        let fcr = rule.fcr_store();
+        let previous = fcr.previous_epoch_observed_justified_checkpoint();
+        let is_filled = slot == 40;
+        assert_eq!(state == FcrState::Ready, is_filled, "{slot}");
+        assert_eq!(*previous == justified, is_filled, "{slot}");
+        let current = fcr.current_epoch_observed_justified_checkpoint();
+        assert_eq!(*current == justified, slot >= 32, "{slot}");
+    }
+}
+
+/// The node starts in slot 15, and it is synced in slot 17. Between them finality moves, and the prune drops
+/// the checkpoint of the start. The stored root comes back, its check reads the balances of the new
+/// finalized block, and no later update has an error.
+#[test]
+fn a_root_comes_back_after_a_finalization_that_prunes_the_old_checkpoint() {
+    let mut node = Node::new();
+    let chain = node.chain(8..=14);
+    node.vote(14, root_at(&chain, 14), false);
+    let before = root_at(&chain, 12);
+    let mut rule = FastConfirmation::new(&node.store, Some(before));
+    assert_eq!(node.on_slot(&mut rule, 15, false), Ok(REBUILDING));
+    node.finalize(1, root_at(&chain, 8), 16);
+    assert!(node.store.block(node.anchor.tree_hash_root()).is_none());
+    assert_eq!(node.on_slot(&mut rule, 16, false), Ok(REBUILDING));
+
+    assert_eq!(node.on_slot(&mut rule, 17, true), Ok(REBUILDING));
+    let fcr = rule.fcr_store();
+    assert_eq!(fcr.confirmed_root(), before);
+    let previous = fcr.previous_epoch_observed_justified_checkpoint();
+    assert_eq!(previous, node.store.finalized_checkpoint());
+    for slot in 18..=32 {
+        let got = node.on_slot(&mut rule, slot, true);
+        assert!(got.is_ok(), "{slot}: {got:?}");
+        if slot < 24 {
+            assert_eq!(got, Ok((FcrState::Ready, Some(before))), "{slot}");
+        }
+    }
+}
+
 /// The first checkpoint at or after a block is final two epochs later: for the first slot of an epoch
 /// that is the checkpoint of the same epoch.
 #[test]

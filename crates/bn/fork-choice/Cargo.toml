@@ -63,3 +63,7 @@ harness = false
 [[bench]]
 name = "fast_confirmation"
 harness = false
+
+[[bench]]
+name = "pulled_up_head_state"
+harness = false
