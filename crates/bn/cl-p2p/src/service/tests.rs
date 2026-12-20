@@ -362,6 +362,7 @@ pub(super) fn sepolia_owner(
         known: std::collections::HashMap::new(),
         health: std::sync::Arc::new(crate::chain_link::Health::new(Duration::from_secs(12), 32)),
         target_peers: 1,
+        publishes: mpsc::channel(1).1,
     };
     (owner, feed_rx)
 }

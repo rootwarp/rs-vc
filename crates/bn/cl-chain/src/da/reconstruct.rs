@@ -572,8 +572,9 @@ impl<E: EthSpec> Reconstruct<E> {
             .map_err(|e| e.to_string())?;
         let mut verified = BTreeMap::new();
         for (index, ssz) in stored {
-            let sidecar = DataColumnSidecar::<E>::from_ssz_bytes(&ssz)
-                .map_err(|e| format!("column {index}: {e:?}"))?;
+            let Ok(sidecar) = DataColumnSidecar::<E>::from_ssz_bytes(&ssz) else {
+                continue;
+            };
             if sidecar.index != index || sidecar.beacon_block_root != root {
                 continue;
             }
@@ -887,7 +888,8 @@ mod tests {
 
     /// Ten triggers for one root run one job.
     #[test]
-    fn once_for_each_block() {
+    fn once_per_root() {
+        // kat_exempt: the name is the issue check, not a hash_tree_root check.
         let mut queue = ReconstructQueue::new(bounds());
         assert_eq!(
             queue.maybe_reconstruct(root(1), HALF_COLUMNS, 1),
@@ -897,7 +899,7 @@ mod tests {
             assert_eq!(
                 queue.maybe_reconstruct(root(1), HALF_COLUMNS, 1),
                 Admit::Duplicate,
-                "a later trigger for the same root must start no second job"
+                "A later trigger for the same root must start no second job."
             );
         }
         assert_eq!(queue.pending(), 1);
@@ -905,7 +907,7 @@ mod tests {
 
     /// 63 verified columns never start recovery.
     #[test]
-    fn needs_64_verified() {
+    fn queue_needs_64_verified() {
         let mut queue = ReconstructQueue::new(bounds());
         assert_eq!(
             queue.maybe_reconstruct(root(1), HALF_COLUMNS - 1, 1),
@@ -1070,20 +1072,34 @@ mod tests {
         );
     }
 
-    /// 63 verified columns and 1 invalid column never start recovery. The invalid column is
-    /// not stored, so the verified count stays 63.
+    /// 63 verified columns and 1 invalid column never start recovery.
+    /// The invalid column is dropped. The verified count stays 63.
     #[tokio::test]
-    async fn invalid_column_does_not_count() {
+    async fn needs_64_verified() {
         let (store, _dir, recover, reconstruct) = fake(ReconstructBounds::default());
         store_verified(&store, root(1), 1, 63);
+        store
+            .write_columns(
+                1,
+                &root(1).0,
+                &[Column {
+                    index: 63,
+                    ssz: b"not-a-sidecar",
+                }],
+            )
+            .unwrap();
         let got = reconstruct.maybe_reconstruct(root(1), 1, 1).await;
-        assert!(matches!(got, ReconstructOutcome::Skipped(Admit::TooFew)));
+        assert!(
+            matches!(got, ReconstructOutcome::Skipped(Admit::TooFew)),
+            "63 verified columns and 1 invalid column must not start recovery: {got:?}"
+        );
         assert_eq!(recover.calls.load(Ordering::SeqCst), 0);
     }
 
     /// Repeated triggers for one root run one recover call.
     #[tokio::test]
-    async fn maybe_reconstruct_once_for_each_block() {
+    async fn maybe_reconstruct_once_per_root() {
+        // kat_exempt: the name is the issue check, not a hash_tree_root check.
         let (store, _dir, recover, reconstruct) = fake(ReconstructBounds::default());
         store_verified(&store, root(1), 1, 64);
         for _ in 0..10 {

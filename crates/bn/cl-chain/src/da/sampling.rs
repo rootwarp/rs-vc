@@ -39,6 +39,9 @@
 //!
 //! After a restart the fetcher reads the stored columns of each block it is told. A block whose
 //! sampling columns are all stored is Available and no request goes out.
+//!
+//! A column that reconstruction recovers from verified columns counts as verified. The fetcher
+//! stores it, and [`DaStatus`] then reads it like a column that gossip or a request stored.
 
 use consensus_types::das::{self, DasError, NUMBER_OF_CUSTODY_GROUPS};
 use consensus_types::primitives::{ColumnIndex, U256};

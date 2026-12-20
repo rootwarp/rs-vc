@@ -245,6 +245,28 @@ impl IgnoreAll<ProbeGossipsub> {
         self.inner.publish(ident, data.to_vec()).expect("published")
     }
 
+    /// Publishes `data` on `topic` when `topic` is subscribed.
+    ///
+    /// # Errors
+    ///
+    /// [`super::publish::PublishError::NotSubscribed`] when `topic` is not in the subscribed
+    /// set. [`super::publish::PublishError::Gossip`] when gossipsub refuses the publish.
+    pub fn publish(
+        &mut self,
+        topic: &GossipTopic,
+        data: &[u8],
+    ) -> Result<MessageId, super::publish::PublishError> {
+        if !self.topics.contains(&topic_hash(topic)) {
+            return Err(super::publish::PublishError::NotSubscribed(
+                topic.to_string(),
+            ));
+        }
+        let ident = gossipsub::IdentTopic::new(topic.to_string());
+        self.inner
+            .publish(ident, data.to_vec())
+            .map_err(|e| super::publish::PublishError::Gossip(e.to_string()))
+    }
+
     /// Subscribes `topics` on top of the ones subscribed so far (the custody column subnets
     /// cl-chain asks for, [`crate::custody`]); returns how many were not subscribed yet.
     ///

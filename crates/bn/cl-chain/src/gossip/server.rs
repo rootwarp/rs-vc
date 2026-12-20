@@ -22,6 +22,7 @@
 //! it ([`crate::node`]).
 
 use super::dispatch::Dispatch;
+use super::publish::{Publisher, WatchPublish};
 use super::subscriptions::{Subscriptions, WatchSubscriptions};
 use crate::network::WallMs;
 use crate::verify::client::BlsVerifier;
@@ -75,9 +76,10 @@ pub(crate) trait Judge: Send + Sync + 'static {
     ) -> impl Future<Output = Vec<Judged>> + Send;
 }
 
-/// `ethswarm.chain.v1.GossipService` with `Validate` served by a [`Dispatch`], and
-/// `WatchSubscriptions` once it has them ([`Self::with_subscriptions`]). The rest are stubs (contract
-/// checks, then `UNIMPLEMENTED`).
+/// `ethswarm.chain.v1.GossipService` with `Validate` served by a [`Dispatch`],
+/// `WatchSubscriptions` once it has them ([`Self::with_subscriptions`]), and `WatchPublish`
+/// once it has a publisher ([`Self::with_publish`]). The rest are stubs (contract checks, then
+/// `UNIMPLEMENTED`).
 pub struct GossipServer<E: Preset, V> {
     link: Link,
     dispatch: Dispatch<E, V>,
@@ -85,6 +87,7 @@ pub struct GossipServer<E: Preset, V> {
     /// A place per open `Validate` stream ([`MAX_VALIDATE_STREAMS`]).
     places: Arc<Semaphore>,
     watch: Option<WatchSubscriptions>,
+    publish: Option<WatchPublish>,
 }
 
 impl<E: Preset, V: BlsVerifier + 'static> GossipServer<E, V> {
@@ -98,6 +101,7 @@ impl<E: Preset, V: BlsVerifier + 'static> GossipServer<E, V> {
             stop,
             places: Arc::new(Semaphore::new(MAX_VALIDATE_STREAMS)),
             watch: None,
+            publish: None,
         }
     }
 
@@ -106,6 +110,14 @@ impl<E: Preset, V: BlsVerifier + 'static> GossipServer<E, V> {
     pub fn with_subscriptions(mut self, subscriptions: Subscriptions, clock: WallMs) -> Self {
         let stop = self.stop.clone();
         self.watch = Some(WatchSubscriptions::new(subscriptions, clock, stop));
+        self
+    }
+
+    /// The same server with `WatchPublish` served from `publisher`.
+    #[must_use]
+    pub fn with_publish(mut self, publisher: Publisher) -> Self {
+        let stop = self.stop.clone();
+        self.publish = Some(WatchPublish::new(publisher, stop));
         self
     }
 
@@ -131,7 +143,10 @@ impl<E: Preset, V: BlsVerifier + 'static> GossipService for GossipServer<E, V> {
         &self,
         request: Request<pb::WatchPublishRequest>,
     ) -> Result<Response<Self::WatchPublishStream>, Status> {
-        ipc::stub::server_stream(&self.link, "watch_publish", request.get_ref())
+        match &self.publish {
+            Some(watch) => watch.serve(&self.link, request.get_ref()),
+            None => ipc::stub::server_stream(&self.link, "watch_publish", request.get_ref()),
+        }
     }
 
     type WatchSubscriptionsStream = StubStream<pb::WatchSubscriptionsResponse>;
