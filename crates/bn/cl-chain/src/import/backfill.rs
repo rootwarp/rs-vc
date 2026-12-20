@@ -259,7 +259,8 @@ impl<E: Preset> Backfill<E> {
         Ok(Some(pb::BackfillProgress {
             oldest_slot: lowest.slot,
             oldest_parent_root: lowest.parent.to_vec(),
-            window_complete: backfill::complete_from(&txn)?.is_some(),
+            // Nothing is below genesis, also while the store has no row that says so.
+            window_complete: lowest.slot == 0 || backfill::complete_from(&txn)?.is_some(),
         }))
     }
 }

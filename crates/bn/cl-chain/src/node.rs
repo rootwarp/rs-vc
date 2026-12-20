@@ -619,8 +619,7 @@ fn open_chain<E: Preset, S: FnOnce(ChainCore<E>) -> std::io::Result<()> + Send +
     store_out_of_reach()?;
     let (files, loaded) = FileSet::open(data_dir).map_err(|e| failed("the file set", &e))?;
     let room = floor.tick().map_err(|e| failed("the free space", &e))?;
-    // Before cl-store gets READY of this service. Until then it finds the lowest block by itself.
-    backfill::adopt(&env).map_err(|e| failed("the oldest slot", &e))?;
+    mark_oldest(&env).map_err(|e| failed("the oldest slot", &e))?;
     let env = Arc::new(env);
     let columns = columns(&columns_dir);
     let columns = Arc::new(columns.map_err(|e| failed("the column store", &e))?);
@@ -647,6 +646,23 @@ fn open_chain<E: Preset, S: FnOnce(ChainCore<E>) -> std::io::Result<()> + Send +
         env,
         columns,
     })
+}
+
+/// Gives a store of a version before it the row of its lowest block ([`backfill::adopt`]). A store with no
+/// room for the row starts without it: each reader then finds the lowest block in the index
+/// ([`store_schema::finalized::indexed_from`]).
+fn mark_oldest(env: &WriterEnv) -> Result<(), store_schema::Error> {
+    match backfill::adopt(env) {
+        Err(error) if error.is_full() => {
+            tracing::warn!(
+                %error,
+                "no room in the store for its oldest slot: the node goes on without it, and the next \
+                 start tries again"
+            );
+            Ok(())
+        }
+        marked => marked.map(drop),
+    }
 }
 
 /// The callers of the socket, whose group is `callers`, can pass to an env: `data_dir` of mode `data_dir`
@@ -874,6 +890,76 @@ mod tests {
         std::thread::sleep(STEP_EVERY);
         step();
         assert_eq!(sent.0.lock().unwrap().len(), 2);
+    }
+
+    /// The map is full, so the row does not fit. The start goes on, and a reader still sees where the
+    /// blocks begin. A later start, with room again, writes the row.
+    #[test]
+    fn a_store_with_no_room_for_its_oldest_slot_still_starts() {
+        use consensus_types::{EthSpec, ForkSchedule};
+        use libmdbx::WriteFlags;
+        use network_config::ScheduledFork;
+        use ssz::Encode;
+        use store_schema::{finalized, stamp::Stamp, tables, txn};
+
+        let dir = tempfile::tempdir().unwrap();
+        let env = store_schema::env::test_writer(&dir.path().join(STORE_DIR)).unwrap();
+        let fork = |version| ScheduledFork { version, epoch: 0 };
+        let schedule = ForkSchedule::new(fork([6, 0, 0, 1]), fork([7, 0, 0, 1])).unwrap();
+        let slot = Minimal::slots_per_epoch();
+        let block = p2p_wire::testkit::gloas_block::<Minimal>(slot).as_ssz_bytes();
+        let txn = txn::begin(&env).unwrap();
+        let (_, root) = blocks::put::<Minimal>(&txn, &schedule, &block).unwrap();
+        let stamp = Stamp {
+            head_seq: 1,
+            head_root: root,
+            head_slot: slot,
+            finalized_root: root,
+            finalized_slot: slot,
+        };
+        txn::commit(txn, txn::Update::New(stamp)).unwrap();
+
+        // While it reads, no old page is free: each commit takes new ones, also one of a small row.
+        let reader = env.begin_ro_txn().unwrap();
+        let fill = |table, key: u64, value: Vec<u8>| -> store_schema::Result<_> {
+            let txn = txn::begin(&env)?;
+            let handle = txn.open_table(Some(table))?;
+            txn.put(&handle, key.to_be_bytes(), value, WriteFlags::UPSERT)?;
+            txn::commit(txn, txn::Update::Carry)
+        };
+        for size in [8 << 20, 1 << 20, 1 << 16] {
+            let row = |n| fill(tables::BLOCKS, size as u64 + n, vec![1; size]);
+            assert!((0..1_000).map(row).any(|wrote| wrote.is_err()));
+        }
+        let small = |n: u64| fill(tables::META, 0, n.to_be_bytes().to_vec());
+        assert!((0..1_000).map(small).any(|wrote| wrote.is_err()));
+        let error = backfill::adopt(&env).unwrap_err();
+        assert!(error.is_full(), "{error:?}");
+        mark_oldest(&env).unwrap();
+        let oldest = || {
+            let txn = env.begin_ro_txn().unwrap();
+            let from = finalized::indexed_from(&txn).unwrap();
+            (backfill::oldest_slot(&txn).unwrap(), from)
+        };
+        assert_eq!(oldest(), (None, Some(slot)));
+
+        drop(reader);
+        mark_oldest(&env).unwrap();
+        assert_eq!(oldest(), (Some(slot), Some(slot)));
+    }
+
+    /// Only a store with no room starts without the row. The index of this one says that it goes down to
+    /// slot 0, and it has no block.
+    #[test]
+    fn a_corrupt_store_does_not_start() {
+        use store_schema::{keys::FINALIZED_INDEX_FROM_KEY, tables, txn, Error};
+
+        let dir = tempfile::tempdir().unwrap();
+        let env = store_schema::env::test_writer(&dir.path().join(STORE_DIR)).unwrap();
+        let from = 0u64.to_be_bytes();
+        txn::seed_unstamped(&env, tables::META, &[(FINALIZED_INDEX_FROM_KEY, &from[..])]).unwrap();
+        let error = mark_oldest(&env).unwrap_err();
+        assert!(matches!(error, Error::Corrupt { .. }), "{error:?}");
     }
 
     /// The store of the core is closed before the end is told: the process exits after that.

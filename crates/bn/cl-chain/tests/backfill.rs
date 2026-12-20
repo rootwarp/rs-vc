@@ -31,7 +31,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use store_schema::env::{open_writer, WriterEnv, WriterOptions, MIN_MAX_SIZE};
+use store_schema::keys::{BACKFILL_COMPLETE_KEY, OLDEST_SLOT_KEY};
 use store_schema::stamp::Stamp;
+use store_schema::tables::META;
 use store_schema::txn::{self, Update};
 use store_schema::{backfill, finalized};
 use support::{export_block, fixture, Answer, FakeVerify, SetClock, QUEUE, VERIFY_TIMEOUT};
@@ -607,6 +609,28 @@ async fn the_floor_refuses_a_backfill() {
     assert!(node.floor.tick().unwrap());
     node.import(below).await.unwrap();
     assert_eq!(node.progress(), (1, true));
+}
+
+/// A store with no room for the rows has none of them. A chain from genesis still has its whole window,
+/// and one from slot 1 has not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chain_from_genesis_is_complete_without_the_rows() {
+    for (first, complete) in [(0, true), (1, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let verify = FakeVerify::new(Answer::Valid);
+        let node = Node::new(dir.path(), &chain([first])[0], verify);
+        assert_eq!(node.progress(), (first, complete));
+        let txn = node.env.raw_env().begin_rw_txn().unwrap();
+        let meta = txn.open_table(Some(META)).unwrap();
+        for key in [OLDEST_SLOT_KEY, BACKFILL_COMPLETE_KEY] {
+            txn.del(&meta, key, None).unwrap();
+        }
+        txn.commit().unwrap();
+        let rows = node.env.begin_ro_txn().unwrap();
+        assert_eq!(backfill::oldest_slot(&rows).unwrap(), None);
+        assert_eq!(backfill::complete_from(&rows).unwrap(), None);
+        assert_eq!(node.progress(), (first, complete));
+    }
 }
 
 /// Three parts of 32 blocks and fewer, each of them far below the sync threshold of the floor. The free

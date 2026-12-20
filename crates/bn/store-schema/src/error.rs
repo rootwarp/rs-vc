@@ -180,9 +180,46 @@ pub enum Error {
     },
 }
 
+impl Error {
+    /// Whether a write failed only because there is no room for it: the map is full, or the volume or
+    /// the quota of its user is. What is stored is good, and the same write can pass later.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+        match self {
+            Self::Mdbx(libmdbx::Error::MapFull) => true,
+            // MDBX gives the errno of the system as it is.
+            Self::Mdbx(libmdbx::Error::Other(errno)) => {
+                let kind = std::io::Error::from_raw_os_error(*errno).kind();
+                matches!(kind, StorageFull | QuotaExceeded)
+            }
+            _ => false,
+        }
+    }
+}
+
 fn hex(root: &Root) -> String {
     root.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// `Result` with [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_write_with_no_room_is_full() {
+        const ENOSPC: i32 = 28;
+        const EIO: i32 = 5;
+        let errno = |code| Error::Mdbx(libmdbx::Error::from_err_code(code));
+        assert!(Error::Mdbx(libmdbx::Error::MapFull).is_full());
+        assert!(errno(ENOSPC).is_full());
+        for other in
+            [errno(EIO), Error::Mdbx(libmdbx::Error::Corrupted), Error::Corrupt { table: "meta" }]
+        {
+            assert!(!other.is_full(), "{other:?}");
+        }
+    }
+}

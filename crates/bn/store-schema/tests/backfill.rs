@@ -44,6 +44,23 @@ fn anchored(anchor: &HashedBlock) -> (tempfile::TempDir, WriterEnv) {
     (dir, writer)
 }
 
+/// Stores `blocks`, oldest first, with a stamp at the last one, and no oldest-slot row.
+fn stamped(writer: &WriterEnv, blocks: &[HashedBlock]) {
+    let txn = txn::begin(writer).unwrap();
+    for block in blocks {
+        store_schema::blocks::put::<common::E>(&txn, &common::schedule(), block.ssz()).unwrap();
+    }
+    let last = blocks.last().unwrap();
+    let stamp = Stamp {
+        head_seq: 1,
+        head_root: last.root(),
+        head_slot: last.slot(),
+        finalized_root: last.root(),
+        finalized_slot: last.slot(),
+    };
+    txn::commit(txn, Update::New(stamp)).unwrap();
+}
+
 /// One transaction of `blocks`, newest first.
 fn extend(writer: &WriterEnv, blocks: &[HashedBlock], window: u64) -> Result<bool, Error> {
     let txn = txn::begin(writer)?;
@@ -210,18 +227,7 @@ fn an_env_without_the_row_starts_at_its_lowest_block() {
     let err = extend(&writer, &chain[..1], 1).unwrap_err();
     assert!(matches!(err, Error::CarryBeforeFirstStamp), "{err:?}");
     assert!(!backfill::adopt(&writer).unwrap(), "nothing is stored yet");
-    let txn = txn::begin(&writer).unwrap();
-    for block in &chain[1..] {
-        store_schema::blocks::put::<common::E>(&txn, &common::schedule(), block.ssz()).unwrap();
-    }
-    let stamp = Stamp {
-        head_seq: 1,
-        head_root: chain[2].root(),
-        head_slot: 102,
-        finalized_root: chain[2].root(),
-        finalized_slot: 102,
-    };
-    txn::commit(txn, Update::New(stamp)).unwrap();
+    stamped(&writer, &chain[1..]);
     // A reader does not need the row.
     assert_eq!(rows(&writer), (None, Some(101), None));
     let without_row = |writer: &WriterEnv| {
@@ -241,4 +247,19 @@ fn an_env_without_the_row_starts_at_its_lowest_block() {
     without_row(&writer);
     assert!(extend(&writer, &chain[..1], 1).unwrap());
     assert_eq!(rows(&writer), (Some(100), Some(100), Some(101)));
+}
+
+/// A chain from genesis has its whole window. One from slot 1 has not: its genesis block is not there.
+#[test]
+fn an_env_without_the_row_is_complete_only_from_genesis() {
+    for (first, complete) in [(0, Some(0)), (1, None)] {
+        let dir = tempfile::tempdir().unwrap();
+        let writer =
+            env::open_writer(dir.path(), WriterOptions { max_size: MIN_MAX_SIZE }).unwrap();
+        stamped(&writer, &chain([first, 2, 3]));
+        assert_eq!(rows(&writer), (None, Some(first), None));
+        assert!(backfill::adopt(&writer).unwrap());
+        assert_eq!(rows(&writer), (Some(first), Some(first), complete));
+        assert!(!backfill::adopt(&writer).unwrap(), "only once");
+    }
 }
