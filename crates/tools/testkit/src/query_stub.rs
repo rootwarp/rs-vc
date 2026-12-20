@@ -251,6 +251,14 @@ impl QueryService for Adapter {
             "query fixture: checkpoint summaries only",
         ))
     }
+    async fn note_node_validators(
+        &self,
+        _: Request<pb::NoteNodeValidatorsRequest>,
+    ) -> Result<Response<pb::NoteNodeValidatorsResponse>, Status> {
+        Err(Status::unimplemented(
+            "query fixture: checkpoint summaries only",
+        ))
+    }
     async fn submit(
         &self,
         _: Request<pb::SubmitRequest>,

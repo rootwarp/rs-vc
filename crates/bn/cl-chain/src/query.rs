@@ -3,10 +3,13 @@
 //! turn of the core, and all of it is from one turn. Only `SyncStatus.el_offline` is not from the view:
 //! it is the state of [`crate::engine::reach`] at the answer.
 //!
-//! `GetStateSummary` serves the head state only. Each other method checks the contract and answers
-//! `UNIMPLEMENTED`. While the chain has no anchor, the answer is `UNAVAILABLE`.
+//! `GetStateSummary` serves the head state only. `NoteNodeValidators` records the validator
+//! indices of this node. Each other method checks the contract and answers `UNIMPLEMENTED`.
+//! While the chain has no anchor, the answer is `UNAVAILABLE`.
 
 use crate::core::publish::{ChainView, ChainViews};
+pub use crate::node::validators::NodeValidators;
+use crate::node::validators::SharedValidators;
 use crate::persist::durable::PayloadStatus;
 use crate::ChainStub;
 use consensus_types::gloas::Checkpoint;
@@ -25,6 +28,8 @@ pub struct QueryServer {
     /// The methods that are not served. [`ChainStub`] can hold this server, so it is behind a pointer.
     stub: Arc<ChainStub>,
     views: ChainViews,
+    /// Set in node mode. Without it, `NoteNodeValidators` goes to the stub.
+    validators: Option<SharedValidators>,
 }
 
 impl QueryServer {
@@ -34,7 +39,15 @@ impl QueryServer {
         Self {
             stub: Arc::new(ChainStub::new(link)),
             views,
+            validators: None,
         }
+    }
+
+    /// The same server, which records the validator indices of this node.
+    #[must_use]
+    pub fn with_validators(mut self, validators: SharedValidators) -> Self {
+        self.validators = Some(validators);
+        self
     }
 
     /// The tonic service.
@@ -169,5 +182,16 @@ impl QueryService for QueryServer {
         request: Request<pb::SubmitRequest>,
     ) -> Result<Response<pb::SubmitResponse>, Status> {
         self.stub.submit(request).await
+    }
+
+    async fn note_node_validators(
+        &self,
+        request: Request<pb::NoteNodeValidatorsRequest>,
+    ) -> Result<Response<pb::NoteNodeValidatorsResponse>, Status> {
+        let Some(validators) = &self.validators else {
+            return self.stub.note_node_validators(request).await;
+        };
+        validators.note(request.into_inner().indices);
+        Ok(Response::new(pb::NoteNodeValidatorsResponse {}))
     }
 }

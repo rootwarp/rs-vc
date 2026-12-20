@@ -8,7 +8,7 @@
 //!   from the spec's `MAX_*` constants, checked before the SSZ decoder runs. The Gloas
 //!   `DataColumnSidecar` cap also depends on the network's blob schedule ([`caps::NetworkCaps`]).
 //! - [`das`]: the custody helpers (`get_custody_groups`, `compute_columns_for_custody_group`,
-//!   `compute_subnet_for_data_column_sidecar`).
+//!   `compute_subnet_for_data_column_sidecar`, `get_validators_custody_requirement`).
 //! - [`forked`]: fork-dispatched enums; the fork comes from the object's slot.
 //! - [`signing`]: `compute_domain`, `compute_signing_root`, `proposer_domain_at` and
 //!   signature-set descriptions.

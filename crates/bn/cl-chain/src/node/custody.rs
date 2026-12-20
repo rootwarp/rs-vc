@@ -3,10 +3,10 @@
 //! # The custody group count
 //!
 //! This record is the only source of the count. [`NodeCustody::raise`] is the only way to change it, and it
-//! only goes up: a lower count changes nothing. Now the one caller is the start of the core, with
+//! only goes up: a lower count changes nothing. The start of the core calls it with
 //! `custody_groups` of `[chain]`. The count that the validators of the node need
-//! (`get_validators_custody_requirement`, `fulu/validator.md`) comes in by the same call, when the node
-//! knows its validators. The larger of the two then counts.
+//! (`get_validators_custody_requirement`, `fulu/validator.md`) comes in by the same call.
+//! The larger of the two then counts.
 //!
 //! These follow a raise, with no restart:
 //!
@@ -70,7 +70,7 @@ impl CustodyStore for Record {
 }
 
 /// The custody of this process.
-pub(super) struct NodeCustody {
+pub(in crate::node) struct NodeCustody {
     writer: Arc<ColumnWriter>,
     node_id: U256,
     read: Custody<Record, NoEnr>,
@@ -84,7 +84,10 @@ pub(super) struct NodeCustody {
 
 impl NodeCustody {
     /// The stored custody of `node_id`, or the least one. Nothing is written.
-    pub(super) fn open(writer: Arc<ColumnWriter>, node_id: U256) -> Result<Self, CustodyError> {
+    pub(in crate::node) fn open(
+        writer: Arc<ColumnWriter>,
+        node_id: U256,
+    ) -> Result<Self, CustodyError> {
         let read = Self::of(&writer, node_id, true, 0, 0)?;
         Ok(Self {
             writer,
@@ -112,7 +115,7 @@ impl NodeCustody {
     /// Writes the custody, with at least `groups` custody groups, in one step. A count that is new in the
     /// store is set at `head`, because the blocks up to there do not have the new columns. The store must
     /// have its stamp.
-    pub(super) fn write(&self, groups: u64, head: Slot) -> Result<(), CustodyError> {
+    pub(in crate::node) fn write(&self, groups: u64, head: Slot) -> Result<(), CustodyError> {
         let written = Self::of(&self.writer, self.node_id, false, head, groups)?;
         let (before, groups) = (self.read.cgc(), written.cgc());
         if groups > before {
@@ -128,11 +131,7 @@ impl NodeCustody {
     /// call before [`Self::write`]: the caller asks again. It blocks on a write
     /// transaction of the column store, and each body of `WatchSubscriptions` waits for the same lock. Call
     /// it from `spawn_blocking`, not on a Tokio worker or the thread of the core.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "#1947 counts the validators and calls it")
-    )]
-    pub(super) fn raise(&self, groups: u64, slot: Slot) -> Result<bool, CustodyError> {
+    pub(in crate::node) fn raise(&self, groups: u64, slot: Slot) -> Result<bool, CustodyError> {
         let Some(custody) = self.written.get() else {
             return Ok(false);
         };
@@ -170,7 +169,7 @@ impl NodeCustody {
         self.forkchoice_bits.subscribe()
     }
 
-    pub(super) fn now(&self) -> &Custody<Record, NoEnr> {
+    pub(in crate::node) fn now(&self) -> &Custody<Record, NoEnr> {
         self.written.get().unwrap_or(&self.read)
     }
 }

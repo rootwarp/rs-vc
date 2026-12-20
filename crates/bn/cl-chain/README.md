@@ -44,6 +44,7 @@ cl-api = 997
 "/ethswarm.chain.v1.ImportService/ImportBatch" = ["cl-sync"]
 "/ethswarm.chain.v1.ImportService/GetChainStatus" = ["cl-sync", "cl-api"]
 "/ethswarm.chain.v1.QueryService/GetStateSummary" = ["cl-api"]
+"/ethswarm.chain.v1.QueryService/NoteNodeValidators" = ["cl-api"]
 
 [chain]
 mode = "node"
@@ -82,6 +83,11 @@ services does not change it.
 
 The count never goes down: a lower `custody_groups` changes nothing. After a start with a higher one, the
 Status claims no slot before the head of that start, because the older blocks do not have the new columns.
+
+The proposer preparation and the committee subscriptions of the Beacon API name the validators of this
+node. cl-chain takes their effective balances from the latest finalized state and raises the count to
+the larger of `custody_groups` and `get_validators_custody_requirement` (`fulu/validator.md`). A
+validator that leaves does not lower the count.
 
 Before an update, remove `cgc` from `/etc/ethswarm/cl-discv5.toml`, because cl-discv5 refuses it now. If it
 was more than 4, write that value in `custody_groups`. Update cl-p2p and cl-discv5 together.

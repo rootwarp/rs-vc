@@ -417,7 +417,8 @@ pub fn router(state: ApiState, request_timeout: Duration) -> Router {
             .merge(crate::routes::node::routes())
             .merge(crate::routes::config::routes())
             .merge(crate::routes::beacon::routes())
-            .merge(crate::routes::debug::routes()),
+            .merge(crate::routes::debug::routes())
+            .merge(crate::routes::validator::routes()),
         crate::limits::RequestLimits::default(),
     );
     app(timed, crate::sse::routes(), request_timeout).with_state(state)

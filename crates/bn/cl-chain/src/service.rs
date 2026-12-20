@@ -169,6 +169,7 @@ pub const NODE_CALLERS: [(&str, &[&str]); 4] = [
         &[
             "/ethswarm.chain.v1.ImportService/GetChainStatus",
             "/ethswarm.chain.v1.QueryService/GetStateSummary",
+            "/ethswarm.chain.v1.QueryService/NoteNodeValidators",
             SUBSCRIBE,
         ],
     ),
