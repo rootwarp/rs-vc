@@ -2175,9 +2175,49 @@ mod tests {
         let store = restored.fork_choice_store();
         for slot in 1..=40 {
             let state = store.block_state(root_at(store, slot));
-            // Slots 8 and 16 have a row.
-            assert_eq!(state.is_some(), slot >= 24 || slot % 8 == 0, "slot {slot}");
+            // A stall still prunes. The newest 3 snapshots stay, at slots 24, 32 and 40.
+            // The rebuild fills those epochs.
+            assert_eq!(state.is_some(), slot >= 24, "slot {slot}");
         }
+    }
+
+    /// Finality stays at epoch 0. Slot 32 is empty, so the checkpoint of epoch 4 is slot 31.
+    /// Votes justify epoch 4, the node restarts at slot 40, and the next import succeeds.
+    #[test]
+    fn a_stall_restart_justifies_an_empty_boundary_after_prune() {
+        let slots: Vec<u64> = (1..=31).collect();
+        let chain = drive_and(chained(&slots, false, None), |core, millis, _| {
+            (33..=40).for_each(|slot| import_voting(core, millis, slot));
+        });
+        assert_eq!(chain.live.finalized_checkpoint().epoch, 0);
+        assert_eq!(chain.live.justified_checkpoint().epoch, 4);
+        let files = FileSet::open(chain.dir.path()).unwrap();
+        let millis = Arc::new(AtomicU64::new(0));
+        clock_at(&millis, 40);
+        let mut restored = arm_with(&chain, files, Arc::clone(&millis), Arc::new(|| ())).unwrap();
+        let store = restored.fork_choice_store();
+        assert!(
+            store.block_state(root_at(store, 31)).is_some(),
+            "slot 31 has no state after the restart"
+        );
+        assert_justified(&restored, 4, 31);
+        import_voting(&mut restored, &millis, 41);
+        let _ = head(restored.fork_choice_store());
+    }
+
+    /// A block that stays in its epoch and does not move finality does not walk leaf chains.
+    #[test]
+    fn a_block_that_opens_no_epoch_does_not_walk_leaves() {
+        let chain = drive_and(chained(&[8], false, None), |core, millis, _| {
+            crate::persist::state_snapshot::LEAF_WALKS.store(0, Ordering::Relaxed);
+            import_on(core, millis, 9, 8);
+            assert_eq!(
+                crate::persist::state_snapshot::LEAF_WALKS.load(Ordering::Relaxed),
+                0,
+                "a block that opens no epoch walked leaf chains"
+            );
+        });
+        let _ = chain;
     }
 
     #[test]

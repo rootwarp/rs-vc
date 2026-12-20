@@ -13,7 +13,7 @@
 //!    so it comes before the disk: a refused block is never written.
 //! 4. **The `blocks` commit.** One MDBX transaction. Other rows of the import go in it too,
 //!    including the deposit verdicts of step 1, which a restart replays the block with, the
-//!    epoch's state snapshot when this block opens the epoch, and the states prune when finality has moved. The stamp does not move.
+//!    epoch's state snapshot when this block opens the epoch, and the states prune when finality has moved or a snapshot is stored. The stamp does not move.
 //! 5. **`record_import`.** One frame of `import.log`, fsync'd. Now the block is imported.
 //! 6. **The core's own state**: the pre-states, the committed roots, the head and its
 //!    forkchoiceUpdated. The EL never hears of a head that a restart would not find. Then the stamp

@@ -139,7 +139,7 @@ caveats below the table. **proposed**: no review has ruled on the value itself.
 | Pending items | 4,096 | `pending_items = 4096` | accepted |
 | Pending items kept for the canonical chain | 25% of the pending items (1,024) | `pending_canonical_percent = 25` | proposed |
 | Fork-choice snapshots kept | last 2 above finality, plus the finalized epoch | `fc_snapshots_kept = 2` | proposed |
-| States kept | the newest 2 epochs above finality, plus the finalized state | none, fixed | proposed |
+| States kept | the newest 3 snapshots of each live leaf, plus the finalized state | none, fixed | proposed |
 | Canonical headroom | 10% over the aggregate | `canonical_headroom_percent = 10` | proposed |
 | Reserved free floor | max(10 GiB, 5% of the volume) | `floor_min_mib = 10240`, `floor_percent = 5` | accepted |
 | Floor hysteresis | import resumes 1 GiB above the floor | `floor_hysteresis_mib = 1024` | proposed |
@@ -162,12 +162,13 @@ Caveats of the accepted values, and the estimates behind them:
   thus 8 columns at `CUSTODY_REQUIREMENT` (4 groups). That is about 352 kB per slot, so the cap
   binds after about 13.6 days. The cap is too low for the retention window of 4,096 epochs.
   That window holds finalized columns, which this budget does not bound.
-- **States, 8 GiB.** Enough for the newest-2 policy with compressed snapshots. Tight for
-  uncompressed ones: a raw Hoodi state is about 234 MB. The prune runs when finality advances,
-  so in a stall the snapshots of each epoch stay until the cap binds. The prune counts epochs
-  over all branches, not per branch head: each snapshot of the newest 2 stored epochs above
-  finality stays, whatever its branch, and a branch whose newest snapshot is older than those
-  epochs loses it.
+- **States, 8 GiB.** Enough for the newest-3 policy with compressed snapshots. Tight for
+  uncompressed ones: a raw Hoodi state is about 234 MB. The prune runs when finality advances
+  and when an import stores a snapshot, so a stall still keeps only the newest 3 snapshots of
+  each live leaf. Restore rebuilds those 3 epochs. At most 16 leaves keep snapshots, newest
+  tip first, so many small forks cannot fill the cap. A live branch whose newest snapshot is
+  older than the head still keeps its own newest 3. A branch that is no longer a leaf loses
+  them.
 - **Envelopes, 4 GiB.** A threshold at which envelopes are shed. Too low as a guaranteed history
   of about 20 hours of full payloads.
 - **Pending, 4,096 items.** Enough together with the 1 GiB byte cap. It is a bound on stored

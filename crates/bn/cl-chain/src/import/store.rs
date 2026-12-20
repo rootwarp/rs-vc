@@ -116,6 +116,11 @@ pub(crate) struct EpochSnap<'a, E: EthSpec> {
     ///
     /// Finality can move the kept epochs past that anchor. `None` keeps no extra key.
     pub trusted: Option<(u64, [u8; 32])>,
+    /// Snapshots on each fork-choice leaf, as `(epoch, state_root)`.
+    ///
+    /// The prune keeps the newest 3 of each kept leaf. An empty list keeps only the
+    /// finalized, checkpoint-floor and trusted rows.
+    pub leaves: Vec<Vec<(u64, [u8; 32])>>,
     /// Which payload envelopes a prune keeps. `None` prunes none: the store does not know the
     /// finalized block.
     pub envelopes: Option<envelopes::Retain<'a>>,
@@ -198,6 +203,11 @@ impl ImportStore {
                 metrics: envelopes::EnvelopeMetrics::default(),
             }),
         })
+    }
+
+    /// Finalized epoch of the last committed finality prune. `0` when this store has no disk.
+    pub(crate) fn pruned_through(&self) -> u64 {
+        self.disk.as_ref().map_or(0, |disk| disk.pruned_through)
     }
 
     /// The env, the durable files and the fork schedule, when this store has a disk.
@@ -360,7 +370,8 @@ impl ImportStore {
     /// transaction, or the test hook stopping it, leaves neither. The stamp stays `Update::Carry`.
     ///
     /// Finality is the fork-choice epoch in `snap`: the prune runs in this transaction when that
-    /// epoch moves, and `pruned_through` advances only after the commit. The prune keeps the
+    /// epoch moves, and also when this import stores a snapshot, so a stall still drops old
+    /// rows. `pruned_through` advances only after a finality prune commits. The prune keeps the
     /// snapshot at or before the block named by `snap.checkpoint_epoch`, which is earlier than the
     /// checkpoint epoch when that epoch is empty.
     pub(crate) fn write_block_with<E: EthSpec>(
@@ -391,17 +402,21 @@ impl ImportStore {
             deposit_verdicts::put(&txn, deposits)?;
             let mut prune_at = None;
             if let Some(snap) = snap.as_mut() {
+                let mut stored_snapshot = false;
                 if let Some(epoch) = state_snapshot::opens_epoch(
                     snap.parent_slot,
                     block.message.slot,
                     snap.slots_per_epoch,
                 ) {
                     // Stored and Ignored both keep the block. Only an encode or env error aborts.
-                    let _outcome =
+                    let outcome =
                         state_snapshot::write(&txn, epoch, snap.state, snap.branch, snap.budget)?;
+                    stored_snapshot = matches!(outcome, state_snapshot::Outcome::Stored { .. });
                 }
                 let finality_moved = snap.finalized_epoch > disk.pruned_through;
-                if finality_moved {
+                // A stall does not move finality. A new snapshot still prunes, so each live
+                // leaf keeps only its newest 3 rows. Tests that pass no leaves skip that prune.
+                if finality_moved || (stored_snapshot && !snap.leaves.is_empty()) {
                     state_snapshot::prune(
                         &txn,
                         snap.budget,
@@ -410,9 +425,12 @@ impl ImportStore {
                             checkpoint_epoch: snap.checkpoint_epoch,
                             keep_newest: KEPT_EPOCHS,
                             trusted: snap.trusted,
+                            leaves: &snap.leaves,
                         },
                     )?;
-                    prune_at = Some(snap.finalized_epoch);
+                    if finality_moved {
+                        prune_at = Some(snap.finalized_epoch);
+                    }
                 }
                 if let Some(retain) = &snap.envelopes {
                     let (schedule, budget) = (&disk.schedule, snap.budget);

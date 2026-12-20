@@ -9,14 +9,17 @@
 //! The state is not cloned. An import whose key is already stored does not compress again.
 //!
 //! The stamp of that transaction stays `Update::Carry`. Finality is whatever the caller passes
-//! to [`prune`]: the import store runs it in the same transaction when the fork-choice finalized
-//! epoch moves. The trusted checkpoint is a key [`prune`] refuses to delete. The import
-//! passes the fork-choice anchor state, so a later finality does not drop it. The durable
-//! anchor file is untouched.
+//! to [`prune`]. The import store runs [`prune`] in the same transaction when the fork-choice
+//! finalized epoch moves, and also when this import stores a snapshot, so a stall still drops
+//! snapshots past the newest 3 of each live leaf. The trusted checkpoint is a key [`prune`]
+//! refuses to delete. The import passes the fork-choice anchor state, so a later finality does
+//! not drop it. The durable anchor file is untouched.
 //!
 //! [`decode()`] reads a row back. The root of the decoded state must be the root in the key.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use libmdbx::WriteFlags;
 use ssz::{Decode, Encode};
@@ -29,11 +32,18 @@ use crate::persist::budget::{stored, Branch, Budget, Kind};
 use consensus_types::gloas::BeaconState;
 use consensus_types::EthSpec;
 
-/// How many epochs above finality a prune keeps, besides the finalized epoch itself.
+/// How many snapshots a prune keeps on each live leaf, besides the finalized epoch itself.
 ///
-/// Fixed: the `[chain.disk_budget]` table has no key for it. Every row of a kept
-/// epoch stays, so two branch heads in one of those epochs both stay.
-pub const KEPT_EPOCHS: u64 = 2;
+/// Fixed: the `[chain.disk_budget]` table has no key for it. Restore rebuilds the newest 3
+/// epochs, so a stall prune keeps those 3 snapshots. A snapshot stays when it is one of the
+/// newest [`KEPT_EPOCHS`] snapshots on a kept leaf's chain.
+pub const KEPT_EPOCHS: u64 = 3;
+
+/// How many fork-choice leaves a prune keeps snapshots for.
+///
+/// Each kept leaf holds at most [`KEPT_EPOCHS`] charged snapshots. The bound stops many small
+/// forks from filling the 8 GiB states cap. Leaves with the newest tip stay first.
+pub const KEPT_LEAVES: usize = 16;
 
 /// Why a snapshot was not stored. A budget refusal is not an error: it is [`Outcome::Ignored`].
 #[derive(Debug, thiserror::Error)]
@@ -112,8 +122,8 @@ pub enum Outcome {
 }
 
 /// Which rows [`prune`] keeps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Retain {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Retain<'a> {
     /// Epoch of the finalized checkpoint. Every row of this epoch stays.
     pub finalized_epoch: u64,
     /// Epoch of the block that checkpoint's root names.
@@ -122,10 +132,86 @@ pub struct Retain {
     /// epoch, is empty. [`prune`] keeps the newest stored epoch at or before this one, which is
     /// the snapshot at or before the finalized block.
     pub checkpoint_epoch: u64,
-    /// How many distinct epochs strictly above [`Self::finalized_epoch`] stay, newest first.
+    /// How many snapshots strictly above [`Self::finalized_epoch`] stay on each kept leaf.
     pub keep_newest: u64,
     /// An older key that stays even when its epoch would be deleted. `(epoch, state_root)`.
     pub trusted: Option<(u64, [u8; 32])>,
+    /// Snapshots on each fork-choice leaf, as `(epoch, state_root)`.
+    ///
+    /// The states key holds only the epoch and the state root. The caller matches each
+    /// snapshot to a block by that pair: the block's `state_root` is the snapshot root.
+    /// [`prune`] keeps the newest [`Self::keep_newest`] matching rows of each of the
+    /// [`KEPT_LEAVES`] leaves with the newest tip.
+    pub leaves: &'a [Vec<(u64, [u8; 32])>],
+}
+
+/// One block of the fork-choice tree: root, parent root, slot, and post-state root.
+pub(crate) type ChainBlock = ([u8; 32], [u8; 32], u64, [u8; 32]);
+
+/// Counts parent steps of [`leaf_chains`] in tests.
+#[cfg(test)]
+pub(crate) static LEAF_WALKS: AtomicUsize = AtomicUsize::new(0);
+
+/// The snapshot chain of each kept leaf of `blocks`.
+///
+/// A leaf is a block that is not the parent of another block in `blocks`. Leaves rank by tip
+/// epoch, then by root. Only the [`KEPT_LEAVES`] newest tips are walked. Each walk records
+/// `(slot / slots_per_epoch, state_root)` and stops at `finalized_epoch` or after
+/// `keep_newest` epoch-opening blocks. `slots_per_epoch` of 0 is treated as 1. A missing
+/// parent ends the walk.
+#[must_use]
+pub(crate) fn leaf_chains(
+    blocks: impl IntoIterator<Item = ChainBlock>,
+    slots_per_epoch: u64,
+    finalized_epoch: u64,
+    keep_newest: u64,
+) -> Vec<Vec<(u64, [u8; 32])>> {
+    let spe = slots_per_epoch.max(1);
+    let mut by_root = HashMap::new();
+    let mut parents = HashSet::new();
+    for (root, parent, slot, state_root) in blocks {
+        parents.insert(parent);
+        by_root.insert(root, (parent, slot, state_root));
+    }
+    let mut leaves: Vec<([u8; 32], u64)> = by_root
+        .iter()
+        .filter(|(root, _)| !parents.contains(*root))
+        .map(|(root, (_, slot, _))| (*root, slot / spe))
+        .collect();
+    leaves.sort_unstable_by(|left, right| right.1.cmp(&left.1).then(right.0.cmp(&left.0)));
+    leaves.truncate(KEPT_LEAVES);
+    leaves
+        .into_iter()
+        .map(|(leaf, _)| {
+            let mut chain = Vec::new();
+            let mut at = leaf;
+            let mut seen = HashSet::new();
+            let mut openings = 0u64;
+            while seen.insert(at) {
+                let Some(&(parent, slot, state_root)) = by_root.get(&at) else {
+                    break;
+                };
+                let epoch = slot / spe;
+                if epoch <= finalized_epoch {
+                    break;
+                }
+                #[cfg(test)]
+                LEAF_WALKS.fetch_add(1, Ordering::Relaxed);
+                chain.push((epoch, state_root));
+                let opens = by_root
+                    .get(&parent)
+                    .is_none_or(|(_, parent_slot, _)| parent_slot / spe < epoch);
+                if opens {
+                    openings = openings.saturating_add(1);
+                    if openings >= keep_newest {
+                        break;
+                    }
+                }
+                at = parent;
+            }
+            chain
+        })
+        .collect()
 }
 
 /// The epoch `block_slot` opens, or `None` when the parent is already in that epoch.
@@ -243,13 +329,14 @@ pub(crate) fn decode_ssz<E: EthSpec>(
 ///
 /// A charged row is one above `finalized_epoch` that is not the trusted key. Finalized rows, the
 /// snapshot at or before the checkpoint block, and the trusted key stay stored and leave the
-/// counter. Rows are not deleted while the cursor is open. The value bytes are dropped as each
+/// counter. Each kept leaf also keeps its newest [`Retain::keep_newest`] snapshots above
+/// finality. Rows are not deleted while the cursor is open. The value bytes are dropped as each
 /// key is read.
 ///
 /// # Errors
 ///
 /// A key is not an [`epoch_state_key`], or the env failed.
-pub fn prune(txn: &RwTxn<'_>, budget: &Budget, retain: &Retain) -> Result<(), Error> {
+pub fn prune(txn: &RwTxn<'_>, budget: &Budget, retain: &Retain<'_>) -> Result<(), Error> {
     let table = txn.open_table(Some(STATES)).map_err(db)?;
     let rows = {
         let mut found = Vec::new();
@@ -264,10 +351,10 @@ pub fn prune(txn: &RwTxn<'_>, budget: &Budget, retain: &Retain) -> Result<(), Er
         }
         found
     };
-    let keep_above = newest_above(&rows, retain);
+    let keep = kept_keys(&rows, retain);
     let floor = checkpoint_floor(&rows, retain);
     for row in &rows {
-        if keep_row(row, retain, &keep_above, floor) {
+        if keep_row(row, retain, &keep, floor) {
             continue;
         }
         let key = epoch_state_key(row.epoch, &row.root);
@@ -278,7 +365,7 @@ pub fn prune(txn: &RwTxn<'_>, budget: &Budget, retain: &Retain) -> Result<(), Er
     let mut target_bytes = 0u64;
     let mut target_items = 0u64;
     for row in &rows {
-        if keep_row(row, retain, &keep_above, floor) && charged_row(row, retain) {
+        if keep_row(row, retain, &keep, floor) && charged_row(row, retain) {
             target_bytes = target_bytes.saturating_add(row.len);
             target_items = target_items.saturating_add(1);
         }
@@ -309,20 +396,43 @@ fn compress<E: EthSpec>(state: &BeaconState<E>) -> Result<Vec<u8>, Error> {
     Ok(compressed)
 }
 
-fn newest_above(rows: &[Row], retain: &Retain) -> HashSet<u64> {
-    let mut epochs: Vec<u64> = rows
-        .iter()
-        .filter(|row| row.epoch > retain.finalized_epoch)
-        .map(|row| row.epoch)
-        .collect();
-    epochs.sort_unstable();
-    epochs.dedup();
-    let keep = usize::try_from(retain.keep_newest).unwrap_or(usize::MAX);
-    epochs.into_iter().rev().take(keep).collect()
+fn kept_keys(rows: &[Row], retain: &Retain<'_>) -> HashSet<(u64, [u8; 32])> {
+    let mut keep = HashSet::new();
+    let keep_n = usize::try_from(retain.keep_newest).unwrap_or(usize::MAX);
+    for index in ranked_leaf_indices(retain).into_iter().take(KEPT_LEAVES) {
+        let leaf = &retain.leaves[index];
+        let on_chain: HashSet<(u64, [u8; 32])> = leaf.iter().copied().collect();
+        let mut matched: Vec<&Row> = rows
+            .iter()
+            .filter(|row| {
+                row.epoch > retain.finalized_epoch && on_chain.contains(&(row.epoch, row.root))
+            })
+            .collect();
+        matched.sort_unstable_by(|a, b| b.epoch.cmp(&a.epoch).then(b.root.cmp(&a.root)));
+        for row in matched.into_iter().take(keep_n) {
+            keep.insert((row.epoch, row.root));
+        }
+    }
+    keep
+}
+
+fn ranked_leaf_indices(retain: &Retain<'_>) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..retain.leaves.len()).collect();
+    order.sort_unstable_by(|&left, &right| {
+        let tip = |index: usize| {
+            retain.leaves[index]
+                .iter()
+                .map(|(epoch, _)| *epoch)
+                .max()
+                .unwrap_or(0)
+        };
+        tip(right).cmp(&tip(left)).then(left.cmp(&right))
+    });
+    order
 }
 
 /// Newest stored epoch at or before the checkpoint block, if any row is that old.
-fn checkpoint_floor(rows: &[Row], retain: &Retain) -> Option<u64> {
+fn checkpoint_floor(rows: &[Row], retain: &Retain<'_>) -> Option<u64> {
     let at_or_before = retain.checkpoint_epoch.min(retain.finalized_epoch);
     rows.iter()
         .map(|row| row.epoch)
@@ -330,18 +440,23 @@ fn checkpoint_floor(rows: &[Row], retain: &Retain) -> Option<u64> {
         .max()
 }
 
-fn keep_row(row: &Row, retain: &Retain, above: &HashSet<u64>, floor: Option<u64>) -> bool {
+fn keep_row(
+    row: &Row,
+    retain: &Retain<'_>,
+    keep: &HashSet<(u64, [u8; 32])>,
+    floor: Option<u64>,
+) -> bool {
     row.epoch == retain.finalized_epoch
         || floor.is_some_and(|epoch| row.epoch == epoch)
-        || above.contains(&row.epoch)
+        || keep.contains(&(row.epoch, row.root))
         || is_trusted(row, retain)
 }
 
-fn charged_row(row: &Row, retain: &Retain) -> bool {
+fn charged_row(row: &Row, retain: &Retain<'_>) -> bool {
     row.epoch > retain.finalized_epoch && !is_trusted(row, retain)
 }
 
-fn is_trusted(row: &Row, retain: &Retain) -> bool {
+fn is_trusted(row: &Row, retain: &Retain<'_>) -> bool {
     retain
         .trusted
         .is_some_and(|(epoch, root)| row.epoch == epoch && row.root == root)
@@ -417,7 +532,7 @@ mod tests {
 
     #[test]
     fn kept_epochs_match_the_disk_budget() {
-        assert_eq!(KEPT_EPOCHS, 2);
+        assert_eq!(KEPT_EPOCHS, 3);
     }
 
     #[test]
@@ -539,6 +654,249 @@ mod tests {
         }
     }
 
+    /// A live branch whose newest snapshot is older than the newest 2 stored epochs
+    /// keeps that snapshot when finality advances.
+    #[test]
+    fn a_minority_branch_below_the_top_two_epochs_keeps_its_snapshot() {
+        let (_dir, env) = open_stamped(MIN_MAX_SIZE);
+        let budget = Budget::new(Caps::unlimited());
+        let written = write_epochs(&env, &budget, 0..=6, Branch::Canonical);
+        let txn = txn::begin(&env).unwrap();
+        let mut minority = state_at(40);
+        let minority = write(&txn, 4, &mut minority, Branch::Side, &budget).unwrap();
+        let Outcome::Stored {
+            state_root: minority_root,
+            charged: true,
+            ..
+        } = minority
+        else {
+            panic!("the minority snapshot was refused");
+        };
+        let canonical = chain_of(&written);
+        let minority_chain = vec![(4, minority_root)];
+        let leaves = [canonical, minority_chain];
+        prune(
+            &txn,
+            &budget,
+            &Retain {
+                finalized_epoch: 3,
+                checkpoint_epoch: 3,
+                keep_newest: KEPT_EPOCHS,
+                trusted: None,
+                leaves: &leaves,
+            },
+        )
+        .unwrap();
+        txn::commit(txn, Update::Carry).unwrap();
+        let rows = state_rows(&env);
+        assert!(
+            rows.iter().any(|row| row.0 == 4 && row.1 == minority_root),
+            "the minority snapshot of epoch 4 is gone: {rows:?}"
+        );
+        assert!(rows.iter().any(|row| row.0 == 3 && row.1 == written[3].1));
+        assert!(rows.iter().any(|row| row.0 == 5 && row.1 == written[5].1));
+        assert!(rows.iter().any(|row| row.0 == 6 && row.1 == written[6].1));
+        assert!(rows.iter().any(|row| row.0 == 4 && row.1 == written[4].1));
+        let charged: Vec<_> = rows.iter().filter(|row| row.0 > 3).copied().collect();
+        let bytes = charged.iter().map(|row| row.2).sum();
+        assert_eq!(
+            counter(&env),
+            Usage {
+                bytes,
+                items: charged.len() as u64
+            }
+        );
+    }
+
+    /// A branch that is not a fork-choice leaf loses its snapshots. The live leaf keeps its own.
+    #[test]
+    fn a_dead_branch_loses_its_snapshots() {
+        let (_dir, env) = open_stamped(MIN_MAX_SIZE);
+        let budget = Budget::new(Caps::unlimited());
+        let written = write_epochs(&env, &budget, 0..=5, Branch::Canonical);
+        let txn = txn::begin(&env).unwrap();
+        let mut dead = state_at(41);
+        let dead = write(&txn, 4, &mut dead, Branch::Side, &budget).unwrap();
+        let Outcome::Stored {
+            state_root: dead_root,
+            charged: true,
+            ..
+        } = dead
+        else {
+            panic!("the dead-branch snapshot was refused");
+        };
+        let leaves = [chain_of(&written)];
+        prune(
+            &txn,
+            &budget,
+            &Retain {
+                finalized_epoch: 2,
+                checkpoint_epoch: 2,
+                keep_newest: KEPT_EPOCHS,
+                trusted: None,
+                leaves: &leaves,
+            },
+        )
+        .unwrap();
+        txn::commit(txn, Update::Carry).unwrap();
+        let rows = state_rows(&env);
+        assert!(
+            rows.iter().all(|row| row.1 != dead_root),
+            "the dead branch snapshot stays: {rows:?}"
+        );
+        assert!(rows.iter().any(|row| row.0 == 4 && row.1 == written[4].1));
+        assert!(rows.iter().any(|row| row.0 == 5 && row.1 == written[5].1));
+        let charged: Vec<_> = rows.iter().filter(|row| row.0 > 2).copied().collect();
+        let bytes = charged.iter().map(|row| row.2).sum();
+        assert_eq!(
+            counter(&env),
+            Usage {
+                bytes,
+                items: charged.len() as u64
+            }
+        );
+    }
+
+    /// More leaves than [`KEPT_LEAVES`] keep snapshots only for the leaves with the newest tip.
+    #[test]
+    fn many_leaves_keep_only_the_newest_tips() {
+        let (_dir, env) = open_stamped(MIN_MAX_SIZE);
+        let budget = Budget::new(Caps::unlimited());
+        let txn = txn::begin(&env).unwrap();
+        let mut leaves = Vec::new();
+        let mut roots = Vec::new();
+        for tip in 1..=(KEPT_LEAVES as u64 + 1) {
+            let mut state = state_at(tip + 50);
+            let outcome = write(&txn, tip, &mut state, Branch::Side, &budget).unwrap();
+            let Outcome::Stored {
+                state_root,
+                charged: true,
+                ..
+            } = outcome
+            else {
+                panic!("leaf {tip} was refused");
+            };
+            leaves.push(vec![(tip, state_root)]);
+            roots.push((tip, state_root));
+        }
+        prune(
+            &txn,
+            &budget,
+            &Retain {
+                finalized_epoch: 0,
+                checkpoint_epoch: 0,
+                keep_newest: KEPT_EPOCHS,
+                trusted: None,
+                leaves: &leaves,
+            },
+        )
+        .unwrap();
+        txn::commit(txn, Update::Carry).unwrap();
+        let rows = state_rows(&env);
+        let oldest = roots[0];
+        assert!(
+            rows.iter().all(|row| row.1 != oldest.1),
+            "the oldest leaf stays: {rows:?}"
+        );
+        assert_eq!(rows.len(), KEPT_LEAVES);
+        for (tip, root) in roots.iter().skip(1) {
+            assert!(
+                rows.iter().any(|row| row.0 == *tip && row.1 == *root),
+                "leaf {tip} is gone"
+            );
+        }
+        let bytes = rows.iter().map(|row| row.2).sum();
+        assert_eq!(
+            counter(&env),
+            Usage {
+                bytes,
+                items: KEPT_LEAVES as u64
+            }
+        );
+    }
+
+    /// Two leaves share a parent. Each chain has the shared ancestor and its own tip.
+    #[test]
+    fn leaf_chains_walk_each_tip() {
+        let parent = [1u8; 32];
+        let left = [2u8; 32];
+        let right = [3u8; 32];
+        let chains = leaf_chains(
+            [
+                (parent, [0u8; 32], 8, [11u8; 32]),
+                (left, parent, 16, [12u8; 32]),
+                (right, parent, 16, [13u8; 32]),
+            ],
+            8,
+            0,
+            KEPT_EPOCHS,
+        );
+        assert_eq!(chains.len(), 2);
+        assert!(chains
+            .iter()
+            .any(|chain| chain == &vec![(2, [12u8; 32]), (1, [11u8; 32])]));
+        assert!(chains
+            .iter()
+            .any(|chain| chain == &vec![(2, [13u8; 32]), (1, [11u8; 32])]));
+    }
+
+    /// More leaves than [`KEPT_LEAVES`] produce at most [`KEPT_LEAVES`] chains.
+    #[test]
+    fn leaf_chains_return_at_most_the_kept_leaves() {
+        let mut blocks = Vec::new();
+        for tip in 1..=(KEPT_LEAVES as u64 + 3) {
+            let root = [u8::try_from(tip).unwrap(); 32];
+            blocks.push((root, [0u8; 32], tip * 8, root));
+        }
+        let chains = leaf_chains(blocks, 8, 0, KEPT_EPOCHS);
+        assert_eq!(chains.len(), KEPT_LEAVES);
+    }
+
+    /// A walk records only the newest kept snapshots of the leaf.
+    #[test]
+    fn a_leaf_walk_stops_after_the_kept_snapshots() {
+        let mut blocks = Vec::new();
+        let mut parent = [0u8; 32];
+        for epoch in 1..=6u64 {
+            let root = [u8::try_from(epoch).unwrap(); 32];
+            blocks.push((root, parent, epoch * 8, root));
+            parent = root;
+        }
+        LEAF_WALKS.store(0, Ordering::Relaxed);
+        let chains = leaf_chains(blocks, 8, 0, KEPT_EPOCHS);
+        assert_eq!(chains.len(), 1);
+        assert!(
+            chains[0].len() <= 3,
+            "the walk recorded {} blocks",
+            chains[0].len()
+        );
+        assert!(
+            LEAF_WALKS.load(Ordering::Relaxed) <= 3,
+            "the walk took {} parent steps",
+            LEAF_WALKS.load(Ordering::Relaxed)
+        );
+    }
+
+    /// A walk stops when it reaches `finalized_epoch`.
+    #[test]
+    fn a_leaf_walk_stops_at_the_finalized_epoch() {
+        let mut blocks = Vec::new();
+        let mut parent = [0u8; 32];
+        for epoch in 1..=6u64 {
+            let root = [u8::try_from(epoch).unwrap(); 32];
+            blocks.push((root, parent, epoch * 8, root));
+            parent = root;
+        }
+        let chains = leaf_chains(blocks, 8, 4, KEPT_EPOCHS);
+        assert_eq!(chains.len(), 1);
+        assert!(
+            chains[0].iter().all(|(epoch, _)| *epoch > 4),
+            "the walk recorded a finalized epoch: {:?}",
+            chains[0]
+        );
+        assert_eq!(chains[0].len(), 2);
+    }
+
     #[test]
     fn retention() {
         let (_dir, env) = open_stamped(MIN_MAX_SIZE);
@@ -557,6 +915,7 @@ mod tests {
                 other => panic!("re-write charged or ignored: {other:?}"),
             }
         }
+        let leaves = [chain_of(&written)];
         prune(
             &txn,
             &budget,
@@ -565,6 +924,7 @@ mod tests {
                 checkpoint_epoch: 2,
                 keep_newest: KEPT_EPOCHS,
                 trusted: None,
+                leaves: &leaves,
             },
         )
         .unwrap();
@@ -616,6 +976,14 @@ mod tests {
             panic!("trusted snapshot was refused");
         };
         assert_ne!(trusted_root, written[0].1);
+        let canonical = chain_of(&written);
+        let extra_chain = {
+            let mut chain = chain_of(&written);
+            chain.pop();
+            chain.push((4, extra_root));
+            chain
+        };
+        let leaves = [canonical, extra_chain];
         prune(
             &txn,
             &budget,
@@ -624,6 +992,7 @@ mod tests {
                 checkpoint_epoch: 2,
                 keep_newest: KEPT_EPOCHS,
                 trusted: Some((0, trusted_root)),
+                leaves: &leaves,
             },
         )
         .unwrap();
@@ -660,6 +1029,7 @@ mod tests {
         let budget = Budget::new(Caps::unlimited());
         let written = write_epochs(&env, &budget, 0..=4, Branch::Canonical);
         let txn = txn::begin(&env).unwrap();
+        let leaves = [chain_of(&written)];
         prune(
             &txn,
             &budget,
@@ -668,6 +1038,7 @@ mod tests {
                 checkpoint_epoch: 1,
                 keep_newest: KEPT_EPOCHS,
                 trusted: None,
+                leaves: &leaves,
             },
         )
         .unwrap();
@@ -687,6 +1058,7 @@ mod tests {
         let budget = Budget::new(Caps::unlimited());
         let written = write_epochs(&env, &budget, [0, 1, 3, 4].into_iter(), Branch::Canonical);
         let txn = txn::begin(&env).unwrap();
+        let leaves = [chain_of(&written)];
         prune(
             &txn,
             &budget,
@@ -695,6 +1067,7 @@ mod tests {
                 checkpoint_epoch: 1,
                 keep_newest: KEPT_EPOCHS,
                 trusted: None,
+                leaves: &leaves,
             },
         )
         .unwrap();
@@ -704,6 +1077,47 @@ mod tests {
         assert!(rows.iter().any(|row| row.0 == 1 && row.1 == written[1].1));
         let bytes = rows.iter().filter(|row| row.0 > 2).map(|row| row.2).sum();
         assert_eq!(counter(&env), Usage { bytes, items: 2 });
+    }
+
+    /// Finality stays at epoch 0. Each stored snapshot still prunes the leaf to its newest 3.
+    #[test]
+    fn a_stall_prunes_to_the_newest_two_snapshots_of_the_leaf() {
+        let (dir, env) = open_stamped(MIN_MAX_SIZE);
+        let budget = Arc::new(Budget::new(Caps::unlimited()));
+        let files = FileSet::open(dir.path()).unwrap().0;
+        let mut store = ImportStore::new(Arc::clone(&env), files, testing::schedule()).unwrap();
+        let mut chain = Vec::new();
+        for epoch in 1..=4u64 {
+            let slot = epoch * Spec::slots_per_epoch();
+            let (block, _, _) = testing::gloas_block(slot, &[]);
+            let mut post = state_at(epoch);
+            let state_root = hashed(&mut post).unwrap();
+            chain.push((epoch, state_root));
+            store
+                .write_block_with(
+                    &block,
+                    block.message.tree_hash_root(),
+                    &[],
+                    Some(EpochSnap {
+                        state: &mut post,
+                        parent_slot: Some(slot - Spec::slots_per_epoch()),
+                        slots_per_epoch: Spec::slots_per_epoch(),
+                        branch: Branch::Canonical,
+                        budget: &budget,
+                        finalized_epoch: 0,
+                        checkpoint_epoch: 0,
+                        fc: None,
+                        trusted: None,
+                        envelopes: None,
+                        leaves: vec![chain.clone()],
+                    }),
+                )
+                .unwrap();
+        }
+        let rows = state_rows(&env);
+        assert_eq!(epochs_of(&rows), set_of(&[2, 3, 4]));
+        let bytes = rows.iter().map(|row| row.2).sum();
+        assert_eq!(counter(&env), Usage { bytes, items: 3 });
     }
 
     #[test]
@@ -1149,6 +1563,7 @@ mod tests {
             fc: None,
             trusted: None,
             envelopes: None,
+            leaves: Vec::new(),
         }
     }
 
@@ -1233,6 +1648,10 @@ mod tests {
         };
         assert_eq!(rows.len(), 1);
         rows.into_iter().next().unwrap()
+    }
+
+    fn chain_of(written: &[(u64, [u8; 32], u64)]) -> Vec<(u64, [u8; 32])> {
+        written.iter().map(|row| (row.0, row.1)).collect()
     }
 
     fn epochs_of(rows: &[(u64, [u8; 32], u64)]) -> BTreeSet<u64> {
