@@ -22,6 +22,7 @@ use cl_verify::kzg::TrustedSetupConfig;
 use cl_verify::server::{
     serve_uds_draining, Limits, ServerConfig, VerifyServer, DEFAULT_SNAPSHOT_INTERVAL,
 };
+use consensus_types::das::compute_subscribed_subnets;
 use consensus_types::gloas::DataColumnSidecar;
 use consensus_types::primitives::{Root, U256};
 use consensus_types::Minimal;
@@ -176,9 +177,21 @@ impl Net {
         }
     }
 
+    fn network(&self) -> ChainNetwork {
+        ChainNetwork::new("test", self.config(), self.times()).unwrap()
+    }
+
     pub fn link(&self) -> Link {
-        let net = ChainNetwork::new("test", self.config(), self.times()).unwrap();
-        chain_link::<Minimal>(&net, system_ms()).unwrap()
+        chain_link::<Minimal>(&self.network(), system_ms()).unwrap()
+    }
+
+    /// The attestation subnets that the node `node_id` has now, ascending.
+    pub fn attnets(&self, node_id: U256) -> Vec<u32> {
+        let epoch = self.network().epoch_at(system_ms()).unwrap();
+        let subnets = compute_subscribed_subnets::<Minimal>(node_id, epoch);
+        let mut subnets = subnets.map(|subnet| u32::try_from(subnet).unwrap());
+        subnets.sort_unstable();
+        subnets.to_vec()
     }
 
     pub fn anchor_root(&self) -> Root {
@@ -212,10 +225,21 @@ impl Net {
 
     /// [`Self::signed_child`] with one blob, whose field elements are zero ([`zero_column`]).
     pub fn signed_child_with_blob(&self, n: u8) -> (Block, State) {
-        let (mut block, _) = self.child(n);
+        self.signed_on_with_blob(&self.anchor, &self.state, 1, n)
+    }
+
+    /// [`Self::signed_on`] with one blob, whose field elements are zero ([`zero_column`]).
+    pub fn signed_on_with_blob(
+        &self,
+        parent: &Block,
+        pre: &State,
+        slot: u64,
+        n: u8,
+    ) -> (Block, State) {
+        let (mut block, _) = el::empty_child(&self.config(), parent, pre, slot, n);
         let bid = &mut block.message.body.signed_execution_payload_bid.message;
         bid.blob_kzg_commitments = vec![INFINITY].try_into().unwrap();
-        self.signed(block, &self.state)
+        self.signed(block, pre)
     }
 
     /// The signed block at slot 2 on the payload of `parent`, whose post-state is `pre`.
@@ -757,8 +781,17 @@ pub async fn subscriptions(
         .unwrap()
         .into_inner();
     stream.message().await.unwrap().expect("a hello");
-    match stream.message().await.unwrap().unwrap().frame {
-        Some(pb::watch_subscriptions_response::Frame::Body(body)) => (stream, body),
+    let body = next_subscriptions(&mut stream).await;
+    (stream, body)
+}
+
+/// The next body of a `WatchSubscriptions` stream after its hello.
+pub async fn next_subscriptions(
+    stream: &mut tonic::Streaming<pb::WatchSubscriptionsResponse>,
+) -> pb::WatchSubscriptionsResponseBody {
+    let frame = tokio::time::timeout(WAIT, stream.message()).await;
+    match frame.expect("a body in time").unwrap().unwrap().frame {
+        Some(pb::watch_subscriptions_response::Frame::Body(body)) => body,
         other => panic!("a body, got {other:?}"),
     }
 }

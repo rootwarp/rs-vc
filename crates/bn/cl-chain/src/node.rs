@@ -48,8 +48,10 @@
 //!   envelope, and no anchor is installed.
 //! - The key feeds to cl-verify.
 //! - The gossip of cl-p2p ([`crate::gossip`]): `Validate`, which imports a block after its ACCEPT, and
-//!   `WatchSubscriptions`, with the custody columns of the node ID and the fork digests. Its
-//!   signatures have streams of their own to cl-verify, so a late one closes no stream of an import.
+//!   `WatchSubscriptions`, with the custody columns and the attestation subnets of the node ID and the fork
+//!   digests. The subnets come when the node has an anchor, with the MetaData `seq_number`. Both are in
+//!   the custody record, so a restart does not take the number back. Its signatures have
+//!   streams of their own to cl-verify, so a late one closes no stream of an import.
 //! - The req/resp of cl-p2p ([`crate::reqresp`]): our Status from the head of the core
 //!   ([`ViewStatus`]), and the stored blocks, payload envelopes and custody columns. The columns are of the
 //!   chain of that head, and `earliest_available_slot` is the first slot from which each one is there.
@@ -89,8 +91,6 @@
 //!
 //! - Gossip brings the custody columns only. The other sampling columns come by root.
 //! - A peer that sends a block that is not valid is only logged, and not asked again for that block.
-//! - `WatchSubscriptions` names no attestation subnet. They go with a MetaData `seq_number` that a
-//!   restart must not take back.
 //! - A block that gossip accepted, and whose import ended without a verdict on it, is not imported
 //!   again. A later copy is IGNORE, so it comes from cl-sync.
 //! - `BootstrapStream`, `ImportBatch`, `GetChainStatus`, `Subscribe`, `Validate`,
@@ -100,6 +100,7 @@
 //! - `SyncStatus.el_offline` is always false: engine.v1 does not say it.
 
 mod columns;
+mod custody;
 
 pub use columns::COLUMNS_DIR;
 
@@ -139,6 +140,7 @@ use crate::ChainStub;
 use columns::{Claim, Columns, Follower, Pruner, Source};
 use consensus_types::primitives::{Root, Slot};
 use consensus_types::{ForkName, Mainnet, Minimal};
+use custody::StoreBackbone;
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use ipc::hello::Preset as PresetBase;
 use ipc::uds::{Ownership, PeerCheckedConnector};
@@ -319,7 +321,7 @@ pub async fn serve<E: Preset>(
                     .with_floor(floor)
                     .with_verify_timeout(verify_timeout)
                     .with_engine(payloads)
-                    .with_forkchoice_sink(heads, columns.custody().forkchoice_custody_bits())
+                    .with_forkchoice_sink(heads, columns.custody.now().forkchoice_custody_bits())
                     .with_column_fetch(columns.fetch.clone())
                     .with_lost_envelopes(lost.hook())
                     .with_publisher(publisher)
@@ -443,8 +445,10 @@ pub async fn serve<E: Preset>(
     let dispatch = Dispatch::new(core.clone(), Arc::new(judge), schedule)
         .with_parent_fetch(parents.clone())
         .with_columns(kzg, columns.fetch.clone());
+    let subscriptions = Subscriptions::new(net, columns.custody.now().custody_columns());
+    let backbone = StoreBackbone::<E>::new(Arc::clone(&columns.custody));
     let gossip = GossipServer::new(link.clone(), dispatch, stopped.clone()).with_subscriptions(
-        Subscriptions::new(net, columns.custody().custody_columns()),
+        subscriptions.with_backbone(Arc::new(backbone)),
         Arc::new(system_ms),
     );
     let imports = ImportServer::new(link.clone(), core, stopped.clone());

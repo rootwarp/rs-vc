@@ -34,7 +34,7 @@
 //! `cl-chain` binary through `svc_runtime::run_with`, `devnet-probe serve` on a socket of its
 //! own), behind [`chain_acl`].
 
-use crate::da::custody::{subnets_of, Advertise, Custody};
+use crate::da::custody::{Advertise, Custody};
 use crate::events::{ChainEvents, EventsServer};
 use crate::gossip::server::{serve_stream, validate_place};
 use crate::gossip::subscriptions::WatchSubscriptions;
@@ -53,7 +53,6 @@ use crate::verify::client::KzgVerifier;
 use crate::{finalized_index, ChainStub};
 use cl_chain_columns::{ColumnReader, ColumnWriter, WriterOptions};
 use consensus_types::caps::NetworkCaps;
-use consensus_types::das::compute_subscribed_subnets;
 use consensus_types::primitives::U256;
 use consensus_types::{forked, EthSpec};
 use ethswarm_proto::chain as pb;
@@ -172,8 +171,6 @@ pub struct ProbeService<E: EthSpec, V> {
     columns: Arc<ColumnServer>,
     status: Arc<StatusProvider<BeaconApi>>,
     custody: Vec<u64>,
-    /// The node ID of the custody columns and of the attestation subnets.
-    node_id: U256,
     cgc: u64,
     caps: NetworkCaps,
     net: ProbeNetwork,
@@ -286,7 +283,6 @@ impl<E: EthSpec, V: KzgVerifier + 'static> ProbeService<E, V> {
             columns,
             status,
             custody: columns_of,
-            node_id: plan.node_id,
             cgc,
             caps: NetworkCaps::from_config(net.config()),
             net: net.clone(),
@@ -356,7 +352,6 @@ impl<E: EthSpec, V: KzgVerifier + 'static> ProbeService<E, V> {
     pub fn subscriptions(&self) -> Subscriptions {
         Subscriptions::new(&self.net, self.custody.clone()).with_backbone(Arc::new(StoreBackbone {
             ingest: Arc::downgrade(&self.ingest),
-            node_id: self.node_id,
         }))
     }
 
@@ -558,7 +553,6 @@ impl StreamStop {
 /// record. It holds the store weakly, as [`StoreHandOff`] does.
 struct StoreBackbone<E: EthSpec, V> {
     ingest: Weak<Ingest<E, V>>,
-    node_id: U256,
 }
 
 impl<E: EthSpec, V> std::fmt::Debug for StoreBackbone<E, V> {
@@ -570,28 +564,7 @@ impl<E: EthSpec, V> std::fmt::Debug for StoreBackbone<E, V> {
 impl<E: EthSpec, V: KzgVerifier + 'static> Backbone for StoreBackbone<E, V> {
     fn at(&self, epoch: Epoch) -> Option<Attnets> {
         let ingest = self.ingest.upgrade()?;
-        let custody = ingest.custody();
-        let before = custody.record();
-        let bits = compute_subscribed_subnets::<E>(self.node_id, epoch)
-            .iter()
-            .fold(0, |bits, subnet| bits | 1 << subnet);
-        let record = custody.set_attnets(bits).unwrap_or_else(|e| {
-            tracing::warn!(error = %e, epoch, "the new attestation subnets are not stored: the old ones stay");
-            before
-        });
-        if record != before {
-            tracing::info!(
-                epoch,
-                attnets = ?subnets_of(record.attnets),
-                before = ?subnets_of(before.attnets),
-                metadata_seq = record.metadata_seq,
-                "the attestation subnets changed"
-            );
-        }
-        Some(Attnets {
-            bits: record.attnets,
-            metadata_seq: record.metadata_seq,
-        })
+        Some(ingest.custody().rotate_attnets::<E>(epoch).into())
     }
 }
 

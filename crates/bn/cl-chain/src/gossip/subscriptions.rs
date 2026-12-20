@@ -8,6 +8,7 @@
 use super::server::stopping;
 use crate::da::custody::subnets_of;
 use crate::network::{ChainNetwork, WallMs};
+use cl_chain_columns::CustodyRecord;
 use ethswarm_proto::chain as pb;
 use ipc::frame::OutFrame;
 use ipc::hello::stream_hello;
@@ -45,11 +46,21 @@ pub struct Attnets {
     pub metadata_seq: u64,
 }
 
+impl From<CustodyRecord> for Attnets {
+    fn from(record: CustodyRecord) -> Self {
+        Self {
+            bits: record.attnets,
+            metadata_seq: record.metadata_seq,
+        }
+    }
+}
+
 /// The attestation backbone of the node (`phase0/p2p-interface.md`, "Attestation subnet
 /// subscription").
 pub trait Backbone: std::fmt::Debug + Send + Sync + 'static {
     /// Our subnets at `epoch`, stored before they are given; `None` once the service has
-    /// stopped. It can block on the store.
+    /// stopped. Before the store takes a write (node mode without an anchor), they are the stored
+    /// ones: none in a new store, or those of an older period. It can block on the store.
     fn at(&self, epoch: Epoch) -> Option<Attnets>;
 }
 

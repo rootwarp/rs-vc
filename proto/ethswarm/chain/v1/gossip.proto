@@ -126,7 +126,9 @@ message WatchSubscriptionsResponse {
 message WatchSubscriptionsResponseBody {
   // compute_subscribed_subnets(node_id, epoch) (phase0/p2p-interface.md) at the epoch of the wall
   // clock: each below 64, at most once. cl-p2p subscribes exactly these and tells peers the same
-  // set, in MetaData and (through discv5.v1 UpdateEnr) in the ENR.
+  // set, in MetaData and (through discv5.v1 UpdateEnr) in the ENR. Until cl-chain has an anchor it
+  // stores no change, so these are the stored subnets: none in a new store, or those of the epoch
+  // when they were stored.
   repeated uint32 attnets = 1;
   repeated uint32 syncnets = 2;
   repeated uint64 custody_columns = 3;
@@ -134,7 +136,8 @@ message WatchSubscriptionsResponseBody {
   repeated bytes fork_digests = 4;
   // MetaData seq_number of attnets and of the custody group count. cl-chain stores it with them
   // before it sends the body, and increments it by 1 for each change, also one that it finds after
-  // a restart. 0 with attnets empty: a server from before this field.
+  // a restart. 0 with attnets empty: cl-chain has a new store and no anchor yet, or it is a server
+  // from before this field.
   uint64 metadata_seq = 5;
 }
 

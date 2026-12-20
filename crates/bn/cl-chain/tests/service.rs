@@ -460,9 +460,17 @@ async fn node_mode_installs_an_anchor_and_restarts_on_it() {
     let ignored = tokio::time::timeout(Duration::from_secs(10), import).await;
     let want = (0, Some(ErrorCode::ResourceUnavailable));
     assert_eq!(ignored.expect("an answer"), want);
+    let (mut open, told) = node::subscriptions(&channel, &network).await;
+    assert!(told.attnets.is_empty() && told.metadata_seq == 0);
+    let attnets = || network.attnets(U256::from(7));
+    let before = attnets();
     let status = node::bootstrap(&channel, &network, &network.anchor)
         .await
         .unwrap();
+    let told = node::next_subscriptions(&mut open).await;
+    // An epoch can begin meanwhile, and the node can rotate with it.
+    assert!([before, attnets()].contains(&told.attnets), "{told:?}");
+    assert_eq!(told.metadata_seq, 1);
     let root = network.anchor_root();
     assert_eq!((status.head_slot, &status.head_root), (0, &root.0.to_vec()));
     verify.holds(validators).await;
@@ -477,6 +485,11 @@ async fn node_mode_installs_an_anchor_and_restarts_on_it() {
     let child = host.start();
     let channel = connect(&host.socket, &child).await;
     verify.holds(validators).await;
+    // The number goes up only with other subnets.
+    let (_open, kept) = node::subscriptions(&channel, &network).await;
+    assert!([told.attnets.clone(), attnets()].contains(&kept.attnets));
+    let rotated = kept.attnets != told.attnets;
+    assert_eq!(kept.metadata_seq, 1 + u64::from(rotated));
     let again = node::bootstrap(&channel, &network, &network.anchor).await;
     assert_eq!(again.unwrap(), status);
     let refused = node::bootstrap(&channel, &network, &network.other_anchor()).await;
@@ -707,7 +720,6 @@ async fn node_mode_imports_the_blocks_that_gossip_accepts() {
     assert_eq!(told.custody_columns.len(), 4);
     let digest = network.link().local().current_fork_digest;
     assert_eq!(told.fork_digests, vec![digest]);
-    assert!(told.attnets.is_empty() && told.metadata_seq == 0);
 
     let (block, post) = network.signed_child(7);
     let mut gossip = node::Validate::open(&channel, &network).await;

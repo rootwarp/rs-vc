@@ -95,6 +95,7 @@ impl ChainStatus for NoStatus {
 }
 
 /// The record of the custody group count is not under test here.
+#[derive(Debug)]
 struct NoEnr;
 
 impl EnrCgc for NoEnr {
@@ -103,20 +104,13 @@ impl EnrCgc for NoEnr {
     }
 }
 
-/// The attestation subnets of a node ID. Node mode of cl-chain has no [`Backbone`] yet and names no
-/// attestation subnet, so this stand-in shows nothing about the subnets that a node joins.
+/// The attestation subnets of the custody record, as node mode of cl-chain names them.
 #[derive(Debug)]
-struct SubnetsOf(U256);
+struct Subnets(Custody<Arc<ColumnWriter>, NoEnr>);
 
-impl Backbone for SubnetsOf {
+impl Backbone for Subnets {
     fn at(&self, epoch: u64) -> Option<Attnets> {
-        let bits = compute_subscribed_subnets::<Minimal>(self.0, epoch)
-            .iter()
-            .fold(0, |bits, subnet| bits | 1 << subnet);
-        Some(Attnets {
-            bits,
-            metadata_seq: 1,
-        })
+        Some(self.0.rotate_attnets::<Minimal>(epoch).into())
     }
 }
 
@@ -374,7 +368,7 @@ impl Host {
         let req_resp = ReqRespServer::new(link.clone(), columns).serving_status(Arc::new(NoStatus));
 
         let subscriptions = Subscriptions::new(&net, custody.custody_columns())
-            .with_backbone(Arc::new(SubnetsOf(node_id)));
+            .with_backbone(Arc::new(Subnets(custody)));
         let schedule = *net.config().fork_schedule();
         let dispatch = Dispatch::new(core.clone(), Arc::new(NoVerify), schedule);
         let gossip = GossipServer::new(link.clone(), dispatch, stopped.clone())
@@ -480,7 +474,9 @@ async fn the_service_runs_and_stops_cleanly_on_sigterm() {
     let config = ChainConfig::from_devnet_yaml(network_yaml().as_bytes()).unwrap();
     let net = ChainNetwork::new("cl-p2p/test", config, DEVNET_GENESIS).unwrap();
     let epoch = net.epoch_at(system_ms()).unwrap();
-    let bits = SubnetsOf(our_node_id()).at(epoch).unwrap().bits;
+    let bits = compute_subscribed_subnets::<Minimal>(our_node_id(), epoch)
+        .iter()
+        .fold(0u64, |bits, subnet| bits | 1 << subnet);
     fake.wait_for_attnets(bits).await;
     assert!(
         std::fs::symlink_metadata(&host.p2p_socket).is_ok(),
@@ -502,6 +498,7 @@ async fn the_service_runs_and_stops_cleanly_on_sigterm() {
     assert!(child.log().contains(&identity.peer_id), "our peer ID");
     let metadata = identity.metadata.as_ref().unwrap();
     assert_eq!(metadata.attnets, bits.to_le_bytes());
+    assert_eq!(metadata.seq_number, 1);
     assert_eq!(metadata.custody_group_count, CUSTODY_REQUIREMENT);
     let [listening] = &identity.p2p_addresses[..] else {
         panic!("{:?}", identity.p2p_addresses);

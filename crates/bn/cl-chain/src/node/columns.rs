@@ -8,7 +8,8 @@
 //! The env is of one node ID, because the custody columns follow it. A start with another node ID is
 //! refused. The env takes no write before its first stamp, and the stamp needs a block. So the custody
 //! record goes to the disk with the finalized block of the chain, when the core starts
-//! ([`Columns::arm`]). Before that the node has the custody of the stored record, or the least one.
+//! ([`Columns::arm`]). Before that the node has the custody of the stored record, or the least one
+//! ([`NodeCustody`]).
 //!
 //! The columns and the other kinds of `[chain.disk_budget]` share one account, so the metrics show all
 //! of them. A cap is decided on the rows of the env that a write goes to, so `total_mib` holds for the
@@ -48,9 +49,9 @@
 //! ([`crate::reqresp`]). While the chain of the head is not followed yet, it covers the head only. The
 //! pruner writes the slot into the store when finality passes it.
 
+use super::custody::NodeCustody;
 use crate::canon::{Canonical, CanonicalChain, ChainView, MAX_CANON_BLOCKS};
 use crate::core::publish::ChainViews;
-use crate::da::custody::{Advertise, Custody, CustodyStore, NoEnr};
 use crate::da::fetch::{ColumnFetch, Fetcher, GossipWait, Inputs, Window};
 use crate::da::sampling::sampling_columns;
 use crate::da::source::P2pColumns;
@@ -59,9 +60,7 @@ use crate::persist::durable::PayloadStatus;
 use crate::reqresp::{ColumnServer, ServeClock, ServedColumns, WallClock};
 use crate::store_dir::{claim_node_id, open_store_dir, stamp_from_anchor, Anchor};
 use crate::verify::client::KzgClient;
-use cl_chain_columns::{
-    BlockRoot, ColumnWriter, CustodyRecord, Error as ColumnError, WriterOptions,
-};
+use cl_chain_columns::{BlockRoot, ColumnWriter, WriterOptions};
 use consensus_types::primitives::{Epoch, Root, Slot, U256};
 use consensus_types::ForkSchedule;
 use state_transition::Preset;
@@ -83,19 +82,6 @@ const ENV_DIR: &str = "env";
 
 pub(super) type Failure = Box<dyn std::error::Error + Send + Sync>;
 
-/// The custody record of a store that can have no stamp yet: it is read, and not written.
-struct Stored(Arc<ColumnWriter>);
-
-impl CustodyStore for Stored {
-    fn load(&self) -> Result<Option<CustodyRecord>, ColumnError> {
-        self.0.load()
-    }
-
-    fn save(&self, _: &CustodyRecord) -> Result<(), ColumnError> {
-        Ok(())
-    }
-}
-
 /// Where the columns come from, and what the fetch follows.
 pub(super) struct Source {
     pub peers: P2pColumns<Channel>,
@@ -112,8 +98,7 @@ pub(super) struct Source {
 pub(super) struct Columns {
     pub writer: Arc<ColumnWriter>,
     pub fetch: ColumnFetch,
-    custody: Custody<Stored, NoEnr>,
-    node_id: U256,
+    pub custody: Arc<NodeCustody>,
     /// What the store has above its finalized slot.
     used: Usage,
 }
@@ -135,9 +120,8 @@ impl Columns {
         let writer = Arc::new(writer);
         let has_custody = writer.reader().custody()?.is_some();
         claim_node_id(dir, node_id, has_custody)?;
-        let store = Stored(Arc::clone(&writer));
-        let custody = Custody::open(store, NoEnr, node_id, Advertise::Custody, 0)?;
-        let sampling = sampling_columns(node_id, custody.cgc())?;
+        let custody = Arc::new(NodeCustody::open(Arc::clone(&writer), node_id)?);
+        let sampling = sampling_columns(node_id, custody.now().cgc())?;
         let inputs = Inputs {
             // The custody does not change while the node runs.
             sampling: watch::channel(sampling.into_iter().collect()).1,
@@ -150,15 +134,9 @@ impl Columns {
         Ok(Self {
             fetch: fetcher.with_window(source.window).spawn(),
             custody,
-            node_id,
             used: budget.used(Kind::Columns),
             writer,
         })
-    }
-
-    /// The custody of this process.
-    pub(super) fn custody(&self) -> &Custody<impl CustodyStore, NoEnr> {
-        &self.custody
     }
 
     /// Stamps a new store with the finalized block of `env`, and writes the custody. The core of `env`
@@ -180,8 +158,7 @@ impl Columns {
         };
         let writer = &self.writer;
         let stamp = stamp_from_anchor::<E>(writer, schedule, Some(&anchor))?;
-        let (store, slot) = (Arc::clone(writer), stamp.finalized_slot);
-        Custody::open(store, NoEnr, self.node_id, Advertise::Custody, slot)?;
+        self.custody.write(stamp.finalized_slot)?;
         writer.budget().set(Kind::Columns, self.used);
         Ok(())
     }

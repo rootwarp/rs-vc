@@ -14,7 +14,8 @@
 //!   re-signs the record, one `seq` bump).
 //! - **The attestation backbone.** The record also has the attestation subnets that peers are
 //!   told (`attnets`). [`Custody::set_attnets`] stores new ones together with the next
-//!   `seq_number`, so the pair survives a restart.
+//!   `seq_number`, so the pair survives a restart. [`Custody::rotate_attnets`] takes them from the
+//!   node ID.
 //! - **Subscriptions.** [`Custody::subscriptions`] is the `WatchSubscriptions` body that tells
 //!   cl-p2p which column subnets to join: the columns of exactly the node's custody groups
 //!   (`get_custody_groups`, `compute_columns_for_custody_group`).
@@ -32,7 +33,8 @@
 use crate::engine::fcu::{custody_column_bits, CUSTODY_COLUMN_BYTES};
 use cl_chain_columns::{ColumnWriter, CustodyRecord};
 use consensus_types::das::{self, CUSTODY_REQUIREMENT, NUMBER_OF_CUSTODY_GROUPS};
-use consensus_types::primitives::{ColumnIndex, Slot, U256};
+use consensus_types::primitives::{ColumnIndex, Epoch, Slot, U256};
+use consensus_types::EthSpec;
 use ethswarm_proto::chain as pb;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -289,6 +291,30 @@ impl<S: CustodyStore, E> Custody<S, E> {
             *record = next;
         }
         Ok(*record)
+    }
+
+    /// Tells peers the attestation subnets that the node ID has at `epoch` (`compute_subscribed_subnets`),
+    /// as [`Self::set_attnets`] does. Returns the record that is in effect. If the store does not take the
+    /// new subnets, the ones of before stay.
+    pub fn rotate_attnets<P: EthSpec>(&self, epoch: Epoch) -> CustodyRecord {
+        let before = self.record();
+        let bits = das::compute_subscribed_subnets::<P>(self.node_id, epoch)
+            .iter()
+            .fold(0, |bits, subnet| bits | 1 << subnet);
+        let record = self.set_attnets(bits).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, epoch, "the new attestation subnets are not stored: the old ones stay");
+            before
+        });
+        if record != before {
+            tracing::info!(
+                epoch,
+                attnets = ?subnets_of(record.attnets),
+                before = ?subnets_of(before.attnets),
+                metadata_seq = record.metadata_seq,
+                "the attestation subnets changed"
+            );
+        }
+        record
     }
 }
 

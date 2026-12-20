@@ -24,8 +24,9 @@ use std::time::Duration;
 const CL_CHAIN: &str = env!("CARGO_BIN_EXE_bn-e2e-cl-chain");
 
 /// The real cl-p2p with `validate_gossip` uses the verdicts of the node: a valid block and its envelope
-/// go on to another peer, and a block with a bad signature is a REJECT. While cl-chain is away, nothing
-/// goes on. After its restart, a block on the head of before does.
+/// go on to another peer, and so does a custody column, which the node then has in its store. A block with a
+/// bad signature is a REJECT. While cl-chain is away, nothing goes on. After its restart, a block on the head
+/// of before does.
 ///
 /// This test waits on the wall clock, which AGENTS.md does not allow for other tests. The clock of cl-chain
 /// is the one of another process, so paused tokio time does not reach it. A block is valid only in its slot,
@@ -49,9 +50,11 @@ async fn node_mode_judges_the_gossip_of_cl_p2p() {
     let p2p = p2p::ClP2p::start(&host, &key).await;
     let stream = |open: u8| format!("p2p_gossip_stream_open{{lane=\"blocks\"}} {open}");
     assert!(p2p.shows(&stream(1), WAIT).await);
-    let mut gossip = p2p::Gossip::start(&network, p2p.addr());
+    let (_, told) = node::subscriptions(&channel, &network).await;
+    let mut gossip = p2p::Gossip::start(&network, p2p.addr(), told.custody_columns[0]);
     let anchor = (network.anchor.clone(), network.state.clone());
-    let tip = gossip.forwards(&channel, &anchor).await;
+    let tip = gossip.stores_a_column(&channel, &anchor).await;
+    let tip = gossip.forwards(&channel, &tip).await;
 
     let rejected = "p2p_gossip_verdicts_total{lane=\"blocks\",verdict=\"reject\"} 1";
     let mut shown = false;

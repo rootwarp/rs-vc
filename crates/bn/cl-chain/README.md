@@ -4,6 +4,18 @@ The `ethswarm.chain.v1` service: the single writer of the store env. The crate d
 (`src/lib.rs`) describe what it serves today; this file records values that need a review
 outside the code.
 
+## From probe mode to node mode
+
+1. Stop the service.
+2. Set `mode = "node"` in `[chain]`, and replace the keys of probe mode and the method ACL with those of
+   node mode (`src/service.rs` has the config).
+3. Start the service, and install an anchor.
+
+Node mode does not take over the MetaData `seq_number` of the probe, also if the data directory is the
+same. It starts at 0, as with a new data directory, and is 1 after the anchor. A peer that holds a higher
+number for this node ID ignores the new `attnets` until the number is above it. The number goes up by one
+for each change of the subnets. A new node key prevents this, because it gives a new node ID.
+
 ## Non-finality disk budget
 
 How much unfinalized data cl-chain keeps while finality stalls, and the free space it never

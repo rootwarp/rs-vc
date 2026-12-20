@@ -2,7 +2,7 @@
 
 use crate::el::{self, Block, Envelope, State};
 use crate::host::{me, mkdir, Host, WAIT};
-use crate::node::{scrape, status, Net};
+use crate::node::{columns_served, scrape, status, zero_column, Net};
 use cl_p2p::gossip::config::{max_message_size, message_id};
 use cl_p2p::gossip::WireTransform;
 use cl_p2p::service::config::P2pSettings;
@@ -210,7 +210,7 @@ pub async fn is_head(channel: &Channel, block: &Block, time: Duration) -> bool {
     false
 }
 
-/// A gossipsub peer on the topics of the blocks and the envelopes.
+/// A gossipsub peer on the topics of a [`Gossip`].
 struct Peer {
     publish: mpsc::UnboundedSender<(IdentTopic, Vec<u8>)>,
     got: mpsc::UnboundedReceiver<Vec<u8>>,
@@ -289,17 +289,24 @@ impl Peer {
 /// cl-p2p forwards it.
 pub struct Gossip<'a> {
     network: &'a Net,
-    topics: [IdentTopic; 2],
+    /// Those of [`KINDS`], then the one of [`Self::column`].
+    topics: Vec<IdentTopic>,
+    column: u64,
     from: Peer,
     to: Peer,
 }
 
 impl<'a> Gossip<'a> {
-    pub fn start(network: &'a Net, addr: &Multiaddr) -> Self {
+    /// `column` is a custody column of the node.
+    pub fn start(network: &'a Net, addr: &Multiaddr, column: u64) -> Self {
         let digest = network.link().fork_digest_at_slot(0).unwrap();
-        let topics = KINDS.map(|kind| IdentTopic::new(GossipTopic::new(digest, kind).to_string()));
+        let subnet = GossipKind::DataColumnSidecar { subnet_id: column };
+        let kinds = KINDS.into_iter().chain([subnet]);
+        let topic = |kind| IdentTopic::new(GossipTopic::new(digest, kind).to_string());
+        let topics: Vec<_> = kinds.map(topic).collect();
         Self {
             network,
+            column,
             from: Peer::start(&topics, addr),
             to: Peer::start(&topics, addr),
             topics,
@@ -309,8 +316,7 @@ impl<'a> Gossip<'a> {
     /// A block of the next slot on `tip`, and its post-state.
     pub fn next_block(&self, tip: &(Block, State)) -> (Block, State) {
         let slot = self.network.next_slot();
-        let n = 20 + u8::try_from(slot).unwrap();
-        self.network.signed_on(&tip.0, &tip.1, slot, n)
+        self.network.signed_on(&tip.0, &tip.1, slot, payload(slot))
     }
 
     /// Whether `block`, published at the start of its slot, reaches the other peer.
@@ -339,4 +345,46 @@ impl<'a> Gossip<'a> {
         }
         panic!("no block and envelope went on in {TRIES} slots");
     }
+
+    /// A block on `tip` with a blob, with the post-state. The block and its column both reached the other
+    /// peer, and the node serves the column from its store.
+    pub async fn stores_a_column(
+        &mut self,
+        channel: &Channel,
+        tip: &(Block, State),
+    ) -> (Block, State) {
+        for _ in 0..TRIES {
+            let slot = self.network.next_slot();
+            let n = payload(slot);
+            let (block, post) = (self.network).signed_on_with_blob(&tip.0, &tip.1, slot, n);
+            if !self.passes_on(&block).await || !is_head(channel, &block, STEP).await {
+                continue;
+            }
+            let column = zero_column(&block, self.column);
+            if self.sends(KINDS.len(), column.as_ssz_bytes()).await {
+                self.is_served(channel, &block).await;
+                return (block, post);
+            }
+        }
+        panic!("no block and column went on in {TRIES} slots");
+    }
+
+    /// Waits until the node serves the column of `block`.
+    async fn is_served(&self, channel: &Channel, block: &Block) {
+        let (by, root) = (Instant::now() + WAIT, el::root(block));
+        let want = Ok(vec![(block.message.slot, root.to_vec())]);
+        loop {
+            let [_, rows] = columns_served(channel, self.network, root, &[self.column]).await;
+            if rows == want {
+                return;
+            }
+            assert!(Instant::now() < by, "the column is not served: {rows:?}");
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// The number of the payload of a block at `slot`.
+fn payload(slot: u64) -> u8 {
+    20 + u8::try_from(slot).unwrap()
 }

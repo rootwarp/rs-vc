@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
-use crate::network::testkit::{devnet, epoch_ms};
+use crate::network::testkit::devnet;
 use crate::verify::client::KzgOutcome;
 use consensus_types::Minimal;
 use ethswarm_proto::verify::KzgCellProof;
@@ -35,55 +35,6 @@ fn watch_request(link: &Link) -> Request<pb::WatchSubscriptionsRequest> {
     Request::new(pb::WatchSubscriptionsRequest {
         hello: Some(link.local()),
     })
-}
-
-/// The attestation subnets of our node ID come with the MetaData `seq_number`, which goes up by one
-/// for each change that peers can see: at a rotation (here at epoch 2, with the fork digest), after
-/// a restart in the same period not at all, and once for the periods that the node missed.
-#[tokio::test]
-async fn the_attestation_subnets_rotate_once_per_period_also_across_restarts() {
-    // Offset 254: the node rotates at epoch 2, 258, 514, ...
-    let node_id = (U256::MAX << 8) | U256::from(254u64);
-    let dir = tempfile::tempdir().unwrap();
-    let net = devnet();
-    let open = || {
-        let plan = ProbePlan {
-            node_id,
-            ..plan(dir.path(), 0)
-        };
-        ProbeService::<Minimal, Valid>::open(&net, plan, &mut Registry::default()).unwrap()
-    };
-    let told = |service: &ProbeService<Minimal, Valid>, epoch| {
-        let body = service.subscriptions().body_at(epoch_ms(epoch)).unwrap();
-        let current = net.digest_at(epoch).unwrap().to_vec();
-        assert_eq!(body.fork_digests[0], current, "epoch {epoch}");
-        let want = compute_subscribed_subnets::<Minimal>(node_id, epoch);
-        let got: Vec<u64> = body.attnets.iter().map(|&n| n.into()).collect();
-        let mut want = want.to_vec();
-        want.sort_unstable();
-        assert_eq!(got, want, "epoch {epoch}");
-        (body.attnets, body.metadata_seq)
-    };
-    let service = open();
-    let (first, seq) = told(&service, 0);
-    assert_eq!(seq, 1, "from no subnet to the first two");
-    assert_eq!(told(&service, 1), (first.clone(), 1));
-    assert_ne!(net.digest_at(1), net.digest_at(2));
-    let (second, seq) = told(&service, 2);
-    assert_ne!(second, first);
-    assert_eq!(seq, 2);
-    assert_eq!(told(&service, 257), (second.clone(), 2));
-    drop(service);
-
-    let service = open();
-    assert_eq!(told(&service, 100), (second.clone(), 2), "the same period");
-    // Three rotations were missed: peers see one change.
-    let (later, seq) = told(&service, 2 + 3 * 256);
-    assert_ne!(later, second);
-    assert_eq!(seq, 3);
-    let stopped = service.subscriptions();
-    drop(service);
-    assert_eq!(stopped.body_at(epoch_ms(0)), None, "no store, no body");
 }
 
 fn plan(dir: &Path, cgc_set_slot: u64) -> ProbePlan<Valid> {
