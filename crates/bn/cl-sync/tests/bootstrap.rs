@@ -19,7 +19,7 @@ use cl_sync::checkpoint::fetch::{
     root_hex, Anchor, FileRecord, ANCHOR_FILE, BLOCK_FILE, STATE_FILE,
 };
 use cl_sync::settings::Checkpoint;
-use cl_sync::sync_loop::{not_started, SyncLoop, Waits, NO_RANGE_SYNC};
+use cl_sync::sync_loop::{not_started, SyncLoop, Waits};
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use consensus_types::primitives::Root;
 use consensus_types::Minimal;
@@ -268,6 +268,7 @@ async fn the_loop_gives_a_new_chain_its_anchor() {
     let (progress, mut reports) = watch::channel(not_started());
     let sync = SyncLoop {
         chain: server.transport.clone(),
+        p2p: server.transport.clone(),
         link,
         config: pinned_export().unwrap().config,
         genesis: support::GENESIS,
@@ -284,7 +285,8 @@ async fn the_loop_gives_a_new_chain_its_anchor() {
         progress,
     };
     let anchored = reports.wait_for(|report| match report {
-        Ok(progress) => progress.reason == NO_RANGE_SYNC,
+        // Then it asks for the peers, and the server has no cl-p2p.
+        Ok(progress) => progress.reason.starts_with("cl-p2p: "),
         Err(_) => false,
     });
     let anchored = tokio::select! {

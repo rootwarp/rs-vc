@@ -1,7 +1,8 @@
 //! The `cl-sync` process: checkpoint, range and backfill sync, as a service.
 //!
-//! Beside its server runs [`crate::sync_loop`], which gives cl-chain an anchor if cl-chain has none.
-//! **There is no range sync and no backfill in this version** (#1778).
+//! Beside its server runs [`crate::sync_loop`], which gives cl-chain an anchor if cl-chain has none, and
+//! then the blocks up to the finalized checkpoint of the peers.
+//! **There is no sync to the head and no backfill in this version** (#1778).
 //!
 //! The unit passes no argument. The binary reads `/etc/ethswarm/cl-sync.toml` ([`CONFIG_PATH`])
 //! through the owner walk ([`svc_runtime::Config::load_root_owned`]: root owns the file and its
@@ -216,15 +217,20 @@ pub async fn serve(service: Service, mut hooks: Hooks) -> Result<(), RuntimeErro
     }
     tracing::info!(
         chain_socket = %settings.chain_socket.display(),
+        p2p_socket = %settings.p2p_socket.display(),
         data_dir = %settings.data_dir.display(),
         ws_checkpoint = checkpoint.as_ref().map(|c| c.ws.to_string()),
-        "syncing cl-chain: the anchor only, with no range sync and no backfill"
+        "syncing cl-chain: the anchor and the finalized blocks, with no sync to the head and no backfill"
     );
-    let connector = PeerCheckedConnector::new(&settings.chain_socket, settings.chain_uid);
+    // The authority routes nothing: the connector picks the socket.
+    let connect = |socket: &Path, uid| {
+        let connector = PeerCheckedConnector::new(socket, uid);
+        Endpoint::from_static("http://localhost").connect_with_connector_lazy(connector)
+    };
     let (progress, reports) = watch::channel(not_started());
     let sync = SyncLoop {
-        // The authority routes nothing: the connector picks the socket.
-        chain: Endpoint::from_static("http://localhost").connect_with_connector_lazy(connector),
+        chain: connect(&settings.chain_socket, settings.chain_uid),
+        p2p: connect(&settings.p2p_socket, settings.p2p_uid),
         link,
         config: config.chain.clone(),
         genesis,

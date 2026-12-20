@@ -6,6 +6,7 @@
 //! - [`budget`]: the bytes that it can hold.
 //! - [`p2p`]: the client of `ethswarm.p2p.v1`.
 //! - [`download`](mod@download): the loop that joins them.
+//! - `finalized`: a run of the download that gives each batch to cl-chain.
 //!
 //! # Who has what
 //!
@@ -35,11 +36,12 @@
 //! the range, blocks that link from the anchor are accepted. A fault is one `ReportPeer`
 //! ([`p2p::PENALTY_DELTA`] or [`p2p::DISCONNECT_DELTA`]). An `INVALID` error chunk is a fault,
 //! one penalty. A timeout, any other error chunk, a non-block, and our byte limit are retries.
-//! Only a checked batch is sent on. cl-chain is not called from here.
+//! Only a checked batch is sent on.
 
 pub mod batch;
 pub mod budget;
 pub mod download;
+pub(crate) mod finalized;
 pub mod p2p;
 pub mod peers;
 pub mod scheduler;

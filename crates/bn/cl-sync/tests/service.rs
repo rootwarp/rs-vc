@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use cl_sync::checkpoint::fetch::LOCK_FILE;
 use cl_sync::server::{METHODS, NO_BACKFILL};
 use cl_sync::service::{serve, Service, ANCHOR_DIR, CONFIG_PATH, TEST_CONFIG_ENV};
-use cl_sync::sync_loop::{NO_CHECKPOINT, NO_RANGE_SYNC};
+use cl_sync::sync_loop::NO_CHECKPOINT;
 use ethswarm_proto::chain as chain_pb;
 use ethswarm_proto::chain::import_service_server::{ImportService, ImportServiceServer};
 use ethswarm_proto::common::ErrorCode;
@@ -345,7 +345,8 @@ async fn it_tells_what_the_sync_does() {
     };
     for (status, slots, reason) in [
         (None, (0, 0), NO_CHECKPOINT),
-        (Some(anchored), (9, 7), NO_RANGE_SYNC),
+        // Nothing listens on the socket of cl-p2p.
+        (Some(anchored), (9, 7), "cl-p2p: "),
     ] {
         let host = Host::new(me().0, "");
         chain(&host, status);
@@ -354,7 +355,7 @@ async fn it_tells_what_the_sync_does() {
         let progress = host.progress(&child).await;
         assert_eq!(progress.state(), SyncState::Stalled, "{reason}");
         assert_eq!((progress.head_slot, progress.anchor_slot), slots);
-        assert_eq!(progress.reason, reason);
+        assert!(progress.reason.starts_with(reason), "{}", progress.reason);
         let log = stop(&host, child);
         assert!(log.contains(reason), "{log}");
     }

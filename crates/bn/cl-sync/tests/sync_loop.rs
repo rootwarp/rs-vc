@@ -5,9 +5,7 @@
 use cl_sync::checkpoint::config::Config;
 use cl_sync::checkpoint::fetch::{ANCHOR_FILE, BLOCK_FILE, LOCK_FILE, RUN_LOG_FILE, STATE_FILE};
 use cl_sync::settings::Checkpoint;
-use cl_sync::sync_loop::{
-    not_started, stalled, Report, SyncLoop, Waits, NO_CHECKPOINT, NO_RANGE_SYNC,
-};
+use cl_sync::sync_loop::{not_started, stalled, Report, SyncLoop, Waits, NO_CHECKPOINT};
 use consensus_types::Minimal;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::ErrorCode;
@@ -144,6 +142,7 @@ async fn run_at<F: Future<Output = Report>>(
     let (progress, reports) = watch::channel(not_started());
     let sync = SyncLoop {
         chain: chain.transport.clone(),
+        p2p: chain.transport.clone(),
         link: v1_link(),
         config: pinned_export().unwrap().config,
         genesis,
@@ -199,10 +198,12 @@ async fn a_chain_with_an_anchor_gets_no_other() {
         head_slot: last.head_slot,
         backfill_slot: 7,
         anchor_slot: 7,
-        reason: NO_RANGE_SYNC.into(),
+        reason: last.reason.clone(),
         ..Default::default()
     };
     assert_eq!(last, want);
+    // The server has no cl-p2p.
+    assert!(last.reason.starts_with("cl-p2p: "), "{}", last.reason);
     assert_eq!(chain.anchors.load(SeqCst), 0);
     assert!(!anchor_dir(dir.path()).join(RUN_LOG_FILE).exists());
     for file in files {

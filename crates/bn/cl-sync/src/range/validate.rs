@@ -16,11 +16,16 @@ pub enum RangeFault {
     WrongContext,
     /// cl-p2p refused the answer (`ERROR_CODE_INVALID`). One penalty, from here only.
     Invalid,
+    /// cl-chain proved that a block breaks a rule of the spec.
+    InvalidBlock,
 }
 impl RangeFault {
     #[must_use]
     pub fn disconnect(self) -> bool {
-        matches!(self, Self::WrongParent | Self::Duplicate)
+        matches!(
+            self,
+            Self::WrongParent | Self::Duplicate | Self::InvalidBlock
+        )
     }
     #[must_use]
     pub fn delta(self) -> i32 {
@@ -40,6 +45,7 @@ impl RangeFault {
             Self::Duplicate => "duplicate",
             Self::WrongContext => "wrong_context",
             Self::Invalid => "invalid",
+            Self::InvalidBlock => "invalid_block",
         }
     }
 }
@@ -52,6 +58,8 @@ impl fmt::Display for RangeFault {
 pub enum CheckError {
     Fault(RangeFault),
     NotABlock,
+    /// cl-p2p names another slot than the block has. cl-chain takes no such envelope.
+    OtherSlot,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Checked {
@@ -84,6 +92,9 @@ where
         };
         if envelope.fork_digest.as_slice() != digest.as_slice() {
             return Err(CheckError::Fault(RangeFault::WrongContext));
+        }
+        if envelope.slot != slot {
+            return Err(CheckError::OtherSlot);
         }
         if slot < start || slot - start >= count {
             return Err(CheckError::Fault(RangeFault::OutOfRange));
@@ -175,6 +186,12 @@ mod tests {
         let mut junk = first;
         junk.ssz = vec![0; 64];
         assert_eq!(check(START, 1, None, &[junk]), Err(CheckError::NotABlock));
+    }
+    #[test]
+    fn the_envelope_has_the_slot_of_its_block() {
+        let (mut block, _) = gloas(START, ANCHOR);
+        block.slot += 1;
+        assert_eq!(check(START, 2, None, &[block]), Err(CheckError::OtherSlot));
     }
     #[test]
     fn the_fork_is_the_fork_of_the_slot_in_the_block() {

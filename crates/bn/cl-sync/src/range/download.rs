@@ -325,6 +325,9 @@ pub(crate) fn judge<E: EthSpec>(
     Ok(checked.unwrap_or_else(|why| match why {
         CheckError::Fault(fault) => Verdict::Fault(fault),
         CheckError::NotABlock => Verdict::Failed("an answer is not a block".into()),
+        CheckError::OtherSlot => {
+            Verdict::Failed("a block of another slot than its envelope".into())
+        }
     }))
 }
 

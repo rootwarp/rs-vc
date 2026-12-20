@@ -6,6 +6,7 @@
 
 use super::plan::Batch;
 use crate::backfill::Error;
+use crate::import::ImportStream;
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use ethswarm_proto::common::{self, Envelope, ErrorCode, PayloadType};
 use ethswarm_proto::p2p::network_service_client::NetworkServiceClient;
@@ -25,11 +26,10 @@ use tonic::client::GrpcService;
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::{Body, Bytes, StdError};
 
-/// How many import bodies may be waiting on one stream. Backfill sends one and waits.
+/// How many sidecars may be waiting on the verify stream. Backfill sends one and waits.
 const IN_FLIGHT: usize = 1;
 const P2P_MESSAGE_BYTES: usize = MAX_PAYLOAD_SIZE + 64 * 1024;
 const VERIFY_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
-const IMPORT_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const COLUMN_ANSWER_BYTES: usize = 64 << 20;
 
 /// Sidecars of one range request. `invalid` drops them: the peer ended with `INVALID`.
@@ -65,11 +65,7 @@ pub(crate) struct Services<T> {
     verify_tx: mpsc::Sender<VerifyKzgRequest>,
     verify_in: Inbound<tonic::Streaming<VerifyKzgResponse>>,
     verify_out: Outstanding,
-    import_tx: mpsc::Sender<chain::ImportBatchRequest>,
-    import_in: Inbound<tonic::Streaming<chain::ImportBatchResponse>>,
-    import_out: Outstanding,
-    /// `Envelope.seq` on the import stream, from 1.
-    next_seq: u64,
+    imports: ImportStream,
 }
 
 impl<T> Services<T>
@@ -84,17 +80,14 @@ where
             .max_decoding_message_size(P2P_MESSAGE_BYTES)
             .max_encoding_message_size(P2P_MESSAGE_BYTES);
         let (verify_tx, verify_in, verify_out) = open_verify(transport.clone(), link).await?;
-        let (import_tx, import_in, import_out) = open_import(transport, link).await?;
+        let imports = ImportStream::open(transport, link).await;
         Ok(Self {
             link: link.clone(),
             p2p,
             verify_tx,
             verify_in,
             verify_out,
-            import_tx,
-            import_in,
-            import_out,
-            next_seq: 1,
+            imports: imports.map_err(|err| call("cl-chain", err))?,
         })
     }
 
@@ -239,44 +232,13 @@ where
 
     /// One `ImportBatch` of custody sidecars, `backfill` set, no blocks.
     pub(crate) async fn import(&mut self, columns: Vec<Envelope>) -> Result<Imported, Error> {
-        let columns = columns
-            .into_iter()
-            .map(|mut column| {
-                column.seq = self.next_seq;
-                self.next_seq = self.next_seq.saturating_add(1);
-                column
-            })
-            .collect();
-        let (_tag, body) = self
-            .import_out
-            .issue(|tag| {
-                let body = chain::ImportBatchRequestBody {
-                    batch_id: tag.request_id.to_le_bytes().to_vec(),
-                    data_columns: columns,
-                    backfill: true,
-                    request_id: tag.request_id,
-                    generation: tag.generation.get(),
-                    ..Default::default()
-                };
-                let hashes = vec![message_hash(&body)];
-                (body, hashes)
-            })
-            .map_err(|err| call("cl-chain", err))?;
-        self.import_tx
-            .send(chain::ImportBatchRequest::body(body))
-            .await
-            .map_err(|_| call("cl-chain", gone("cl-chain")))?;
-        let Some(response) = self
-            .import_in
-            .body()
-            .await
-            .map_err(|err| call("cl-chain", err))?
-        else {
-            return Err(call("cl-chain", gone("cl-chain")));
+        let batch = chain::ImportBatchRequestBody {
+            data_columns: columns,
+            backfill: true,
+            ..Default::default()
         };
-        self.import_out
-            .settle_body(&response)
-            .map_err(|err| call("cl-chain", fence(err)))?;
+        let response = self.imports.send(batch).await;
+        let response = response.map_err(|err| call("cl-chain", err))?;
         imported(response.error.as_ref()).map_err(|err| call("cl-chain", err))
     }
 
@@ -332,41 +294,6 @@ where
     link.negotiate(&hello)
         .map_err(|err| call("cl-verify", err))?;
     let generation = Generation::from_hello(&hello).map_err(|err| call("cl-verify", err))?;
-    Ok((tx, inbound, Outstanding::new(generation, IN_FLIGHT)))
-}
-
-async fn open_import<T>(
-    transport: T,
-    link: &Link,
-) -> Result<
-    (
-        mpsc::Sender<chain::ImportBatchRequest>,
-        Inbound<tonic::Streaming<chain::ImportBatchResponse>>,
-        Outstanding,
-    ),
-    Error,
->
-where
-    T: GrpcService<tonic::body::Body> + Clone,
-    T::Error: Into<StdError>,
-    T::ResponseBody: Body<Data = Bytes> + Send + 'static,
-    <T::ResponseBody as Body>::Error: Into<StdError> + Send,
-{
-    let (tx, rx) = mpsc::channel(2);
-    let response = chain::import_service_client::ImportServiceClient::new(transport)
-        .max_decoding_message_size(IMPORT_MESSAGE_BYTES)
-        .max_encoding_message_size(IMPORT_MESSAGE_BYTES)
-        .import_batch(ReceiverStream::new(rx))
-        .await
-        .map_err(|status| call("cl-chain", ContractError::from_status(&status)))?;
-    let mut inbound = Inbound::from_server(response.into_inner());
-    tx.send(chain::ImportBatchRequest::hello(link.local()))
-        .await
-        .map_err(|_| call("cl-chain", gone("cl-chain")))?;
-    let hello = inbound.hello().await.map_err(|err| call("cl-chain", err))?;
-    link.negotiate(&hello)
-        .map_err(|err| call("cl-chain", err))?;
-    let generation = Generation::from_hello(&hello).map_err(|err| call("cl-chain", err))?;
     Ok((tx, inbound, Outstanding::new(generation, IN_FLIGHT)))
 }
 
