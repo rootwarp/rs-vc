@@ -22,6 +22,7 @@
 //! - [`codec`]: both halves of the `ssz_snappy` codec, with the deadlines inside it.
 //! - [`columns`]: where column answers come from ([`columns::ColumnSource`]): cl-chain's
 //!   `ReqRespService` ([`columns::ChainColumns`]).
+//! - [`columns_range`]: our own `DataColumnSidecarsByRange` v1 requests.
 //! - [`store_columns`]: that source in a service with a cl-store
 //!   ([`store_columns::StoreColumns`]): cl-store's finalized columns, then cl-chain's.
 //! - [`outbound`]: one exchange on a swarm, for the m2a session.
@@ -30,6 +31,7 @@
 //!   through responders ([`inbound::Control`]). [`inbound::Control::ask_blocks`] asks a peer for
 //!   blocks by root. [`inbound::Control::ask_envelopes`] asks for execution payload envelopes
 //!   by root. [`inbound::Control::ask_envelopes_range`] asks for them by range.
+//!   [`inbound::Control::ask_columns_range`] asks for custody columns by range.
 //! - [`by_root`]: the pool, the peer and the per-chunk checks of our column and block requests
 //!   ([`by_root::BlocksAsk`]).
 //! - [`envelopes`]: our own `ExecutionPayloadEnvelopesByRoot` v1 requests.
@@ -70,6 +72,7 @@ pub mod by_root;
 pub mod chain_status;
 pub mod codec;
 pub mod columns;
+pub mod columns_range;
 pub mod envelopes;
 pub mod envelopes_range;
 pub mod envelopes_range_ask;

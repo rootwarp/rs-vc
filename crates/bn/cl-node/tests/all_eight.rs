@@ -229,6 +229,7 @@ fn write_config(execution_client: &str) {
                 "ListPeers",
                 "RequestBlocksByRange",
                 "RequestPayloadEnvelopesByRange",
+                "RequestDataColumnsByRange",
                 "ReportPeer",
             ],
             &["cl-sync"],

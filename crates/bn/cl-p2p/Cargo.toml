@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "cl-p2p: the ethswarm.p2p.v1 service (RequestDataColumnsByRoot, RequestBlocksByRoot, RequestBlocksByRange, RequestPayloadEnvelopesByRoot, RequestPayloadEnvelopesByRange, ListPeers, ReportPeer, ConfirmDataColumns, DisconnectPeer, GetNodeIdentity and ListNodePeers; every other RPC is a stub that answers UNIMPLEMENTED), the outbound req/resp codec and the pinned-peer m2a-session."
+description = "cl-p2p: the ethswarm.p2p.v1 service (RequestDataColumnsByRoot, RequestDataColumnsByRange, RequestBlocksByRoot, RequestBlocksByRange, RequestPayloadEnvelopesByRoot, RequestPayloadEnvelopesByRange, ListPeers, ReportPeer, ConfirmDataColumns, DisconnectPeer, GetNodeIdentity and ListNodePeers; every other RPC is a stub that answers UNIMPLEMENTED), the outbound req/resp codec and the pinned-peer m2a-session."
 # build.rs embeds what the m2a fuzz gate must hold for the decoders it is built from.
 build = "build.rs"
 
