@@ -61,8 +61,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::{
-    assert_unchanged, clock_at, export_block, fixture, import_one, proposer_set, proposer_set_in,
-    slot_start, Answer, FakeVerify, Fixture, PayloadVerified, QUEUE, VERIFY_TIMEOUT,
+    assert_unchanged, clock_at, export_block, fixture, freeze, import_one, proposer_set,
+    proposer_set_in, slot_start, Answer, FakeVerify, Fixture, PayloadVerified, QUEUE,
+    VERIFY_TIMEOUT,
 };
 use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
 use testkit::anchor::load_anchor;
@@ -1192,6 +1193,109 @@ async fn a_deadline_before_the_walk_is_ignored_and_not_kept() {
         committed(&block),
         "the block must be able to come again"
     );
+}
+
+/// The import deadline can pass during a walk. The walk checks it at each epoch
+/// boundary. If the deadline has passed, the import is IGNORE. The core keeps the
+/// states that the walk reached. The core does not keep the refusal. A later import
+/// starts from the kept state.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_at_an_epoch_boundary_of_the_walk_is_ignored_and_keeps_the_state() {
+    let f = fixture();
+    let wall = Wall::of(&f);
+    let anchor = anchor_state(&f);
+    // The walk goes from slot 0 to slot 19. It keeps the states at slots 7 and 15.
+    let slot = window() + 4;
+    let first_end = epoch_slots() - 1;
+    let second_end = 2 * epoch_slots() - 1;
+    let (block, _) = moved(&f.block, &anchor, slot, &f.config);
+    let block_root = block.message.tree_hash_root();
+    let core = f.core.with_clock(wall.at(slot));
+    let verify = FakeVerify::new(Answer::Valid);
+    // The clock stays still until the walk hook moves it to the deadline.
+    let frozen = freeze();
+    let handle = Handle::current();
+    let walk: Arc<Mutex<Vec<(u64, usize)>>> = Arc::default();
+    let hook = {
+        let (walk, fake) = (Arc::clone(&walk), Arc::clone(&verify));
+        move |at| {
+            walk.lock().unwrap().push((at, fake.called().len()));
+            if at == first_end {
+                handle.block_on(tokio::time::advance(VERIFY_TIMEOUT));
+            }
+        }
+    };
+    let (sender, queue) = queue::<Minimal>(QUEUE);
+    let answer = sender
+        .import(block.clone())
+        .expect("the import queue must have room");
+    drop(sender);
+    let writer = core
+        .with_walk_hook(hook)
+        .spawn(queue, Arc::clone(&verify), Handle::current())
+        .unwrap();
+    let served = answer.await.expect("the core must answer");
+    let core = tokio::task::spawn_blocking(move || writer.join())
+        .await
+        .unwrap()
+        .expect("the writer thread must not panic");
+    drop(frozen);
+    assert!(
+        matches!(&served.outcome, Outcome::Ignored(why) if why.contains("no time left")),
+        "a walk out of time must be IGNORE: {:?}",
+        served.outcome
+    );
+    assert_eq!(
+        verify.calls(),
+        vec![vec![early_set(&anchor, &block, &f.config)]],
+        "only the proposer set before the walk must go to cl-verify"
+    );
+    assert_eq!(
+        *walk.lock().unwrap(),
+        vec![(0, 1), (first_end, 1)],
+        "the walk must stop at the first epoch boundary"
+    );
+    assert_unchanged(&core, f.anchor, block_root);
+    assert!(
+        !core.is_refused(&block_root),
+        "the core must not keep the refusal of a walk out of time"
+    );
+    let mut kept = core
+        .advanced_state(&f.anchor.block_root, 1)
+        .expect("the walk must keep the state at slot 7")
+        .clone();
+    assert_eq!(kept.slot, first_end);
+    let mut expected = advanced(&anchor, first_end, &f.config);
+    assert_eq!(
+        state_root(&mut kept).unwrap(),
+        state_root(&mut expected).unwrap(),
+        "the kept state must be the anchor state after process_slots"
+    );
+    assert!(
+        core.advanced_state(&f.anchor.block_root, 2).is_none(),
+        "the walk must not keep a state after the stop"
+    );
+
+    // The stopped walk keeps its charge. The block comes again in the next clock slot.
+    let core = core.with_clock(wall.at(slot + 1));
+    let verify = FakeVerify::new(Answer::Valid);
+    let watched = import_watched(
+        core,
+        block.clone(),
+        Arc::clone(&verify),
+        &verify,
+        &Waiting::default(),
+        None,
+    )
+    .await;
+    assert_eq!(watched.outcome, Some(committed(&block)));
+    assert_eq!(
+        watched.slots(),
+        vec![first_end, second_end, slot - 1],
+        "the walk must start from the kept state at slot 7"
+    );
+    assert_eq!(verify.calls().len(), 2);
+    assert_eq!(watched.core.head(), head_of(&block));
 }
 
 #[tokio::test]
