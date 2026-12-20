@@ -21,7 +21,7 @@ g() { git -C "$fx" -c user.name=t -c user.email=t@example.invalid -c commit.gpgs
 
 fx="$tmp/repo"
 mkdir -p "$fx/fuzz/src" "$fx/fuzz/fuzz_targets" "$fx/fuzz/corpus-slow" "$fx/scripts"
-for t in store_values column_contract; do
+for t in store_values data_column_sidecar columns_by_range_req columns_by_root_req; do
   mkdir -p "$fx/fuzz/corpus/$t"
   printf 'seed-%s' "$t" > "$fx/fuzz/corpus/$t/valid"
 done
@@ -69,7 +69,7 @@ expect 0 "store_values" "a clean full run" gate_run -- "$runner"
 [[ $(field "$file" "[(t['target'], gate['limits']['max_len'][t['target']]) for t in gate['targets']]") == "[('store_values', 65536)]" ]] \
   && ok "the one target, with its -max_len" || bad "targets" "$(field "$file" gate)"
 expect 0 "store gate OK: 1 targets" "the checker takes the file" gate_run -- "$checker" "$file"
-expect 1 "want gate2b-fuzz" "the gate-2b checker refuses it" gate_run -- "$fx/fuzz/check-gate2b.sh" "$file"
+expect 1 "want gate2a-fuzz" "the gate-2a checker refuses it" gate_run -- "$fx/fuzz/check-gate2a.sh" "$file"
 gate_run -- "$runner" --seconds 3 --out "$tmp/smoke.json" > /dev/null
 expect 1 "a smoke run is not a gate" "the checker refuses a smoke run" gate_run -- "$checker" "$tmp/smoke.json"
 for t in store_values; do

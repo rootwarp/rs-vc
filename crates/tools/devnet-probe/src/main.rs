@@ -7,22 +7,16 @@
 //!              [--api URL]... [--peer MULTIADDR]... [--enr ENR]... [--bootnode ENR]...
 //!              [--discv5-listen IP:PORT] [--discover-secs N] [--connect-secs N]
 //!              [--status-secs N] [--hold-secs N] [--ping-secs N] [--fetch-secs N] [--epoch N]
-//! devnet-probe serve (--network-dir DIR | --config PATH [--genesis PATH]) --api URL...
-//!              --peer MULTIADDR... --columns-dir DIR --socket-dir DIR --verify-socket PATH
-//!              [--verify-uid UID] [--listen MULTIADDR]... [--serve-secs N]
-//!              [--answer-prefix-v4 BITS] [--answer-prefix-v6 BITS]
 //! devnet-probe answers (--network-dir DIR | --config PATH [--genesis PATH])
-//!              --probe MULTIADDR --columns-dir DIR --node-id 0x<64 hex> [--behind-slots N]
+//!              --node MULTIADDR --columns-dir DIR --node-id 0x<64 hex> [--behind-slots N]
 //! devnet-probe --help
 //! ```
 //!
 //! Each check prints one `PASS` or `FAIL` line per thing it judged and a summary line, and the
 //! run ends with one `verdict:` line (`devnet_probe::report`). The checks are in
 //! `devnet_probe`: `discover`, `connect`, `status` and `fetch-epoch`; `all` runs the
-//! four in that order. `serve` (`devnet_probe::serve`) runs on its own: it stores our custody
-//! columns from gossip and serves them, then checks its answers against its store. `answers`
-//! (`devnet_probe::answers`) asks a probe that runs as its units for its custody columns, as
-//! a peer would, and judges the answers against the store it serves from. A `setup` check runs first: the config parses, and the genesis (from the
+//! four in that order. `answers` (`devnet_probe::answers`) runs on its own: it asks a node that runs for
+//! its custody columns, as a peer would, and judges the answers against the store of that node. A `setup` check runs first: the config parses, and the genesis (from the
 //! genesis state and every `--api`) is one, and for the checks that dial, every `--api`'s node
 //! is one of the `--peer`s.
 //!
@@ -41,12 +35,8 @@
 //! with [`EXIT_NO_LOG_WRITER`](svc_runtime::telemetry::EXIT_NO_LOG_WRITER) (71), writing
 //! nothing.
 
-use cl_chain::probe::BeaconApi;
-use cl_chain::verify::client::KzgClient;
 use cl_discv5::enr::{Enr, EnrFields};
-use cl_p2p::gossip::capture_tap;
 use cl_p2p::m2a_session::PinnedPeer;
-use cl_p2p::rpc::answer_bucket::AnswerPrefixes;
 use consensus_types::primitives::U256;
 use consensus_types::{EthSpec, Mainnet, Minimal};
 use devnet_probe::answers::{self, AnswersPlan};
@@ -57,7 +47,6 @@ use devnet_probe::discover::{self, DiscoverPlan};
 use devnet_probe::fetch::{self, FetchPlan};
 use devnet_probe::ours::{Clock, DEFAULT_REFRESH_INTERVAL};
 use devnet_probe::report::{verdict, Check, Outcome};
-use devnet_probe::serve::{self, ServePlan};
 use devnet_probe::status::{self, StatusPlan};
 use libp2p::{Multiaddr, PeerId};
 use network_config::{Epoch, Genesis};
@@ -79,12 +68,8 @@ usage: devnet-probe <discover|connect|status|fetch-epoch|all>
                     [--discv5-listen IP:PORT] [--discover-secs N] [--connect-secs N]
                     [--status-secs N] [--hold-secs N] [--ping-secs N] [--fetch-secs N]
                     [--epoch N]
-       devnet-probe serve (--network-dir DIR | --config PATH [--genesis PATH]) --api URL...
-                    --peer MULTIADDR... --columns-dir DIR --socket-dir DIR
-                    --verify-socket PATH [--verify-uid UID] [--listen MULTIADDR]...
-                    [--serve-secs N] [--answer-prefix-v4 BITS] [--answer-prefix-v6 BITS]
        devnet-probe answers (--network-dir DIR | --config PATH [--genesis PATH])
-                    --probe MULTIADDR --columns-dir DIR --node-id 0x<64 hex>
+                    --node MULTIADDR --columns-dir DIR --node-id 0x<64 hex>
                     [--behind-slots N]
        devnet-probe --help";
 const HELP: &str = "\
@@ -103,12 +88,7 @@ only.
   fetch-epoch   a finalized epoch by BlocksByRange v2 from the --peers; every slot's root
                 must equal the first --api's /eth/v1/beacon/blocks/{slot}/root (404: empty)
   all           the four, in that order
-  serve         store our custody columns from the --peers' gossip (the first --api vouches
-                for each block root, cl-verify at --verify-socket checks the cells) and serve
-                them by DataColumnSidecarsByRange/ByRoot for --serve-secs, cl-p2p asking
-                cl-chain over cl-chain's socket under --socket-dir; then ask ourselves for
-                them as a peer would: every answer must be what the store holds
-  answers       ask a probe that runs as its units (--probe) for its custody columns of
+  answers       ask a node that runs (--node) for its custody columns of
                 --node-id, as a peer would, by range from its Status's earliest_available_slot
                 to --behind-slots before the clock, and by root: every answer must be what its
                 store (--columns-dir, opened read-only) holds
@@ -132,24 +112,11 @@ only.
   --ping-secs N          our Ping cadence while holding (default 15)
   --fetch-secs N         how long fetch-epoch's range fetch may take (default 120)
   --epoch N              the epoch fetch-epoch fetches (default: finalized epoch - 1)
-  --columns-dir DIR      serve: the column store, created; it must not exist yet (every run
-                         serves under a fresh node key, which its custody columns follow),
-                         on a path without symlinks no other user can change
-  --socket-dir DIR       serve: the socket root, an absolute path without symlinks writable
-                         only by us; cl-chain's socket is DIR/cl-chain/cl-chain.sock
-  --verify-socket PATH   serve: cl-verify's socket (cl-verify --socket PATH --peer-uid <our UID>
-                         --network-dir <the devnet's DIR>), waited for up to 30 s to accept
-  --verify-uid UID       serve: the UID cl-verify runs as (default: ours)
-  --listen MULTIADDR     serve: where the probe swarm listens, repeatable
-                         (default /ip4/0.0.0.0/tcp/9000)
-  --serve-secs N         serve: how long it serves before it checks its answers (default 300);
-                         cut short to end before the next fork digest, which it does not cross
-  --answer-prefix-v4 BITS  serve: the IPv4 prefix whose peers share 2 column answer places,
-                         1 to 32 (default 24; 32 on a devnet, whose CLs share one /24)
-  --answer-prefix-v6 BITS  serve: the same for IPv6, 1 to 128 (default 48)
-  --probe MULTIADDR      answers: the probe's libp2p address, /ip4|ip6/<addr>/tcp/<port>,
+  --node MULTIADDR       answers: the libp2p address of the node, /ip4|ip6/<addr>/tcp/<port>,
                          no peer ID (Noise proves it)
-  --node-id 0x<64 hex>   answers: the probe's node ID, whose custody columns it serves
+  --columns-dir DIR      answers: the column env of the node, columns/env in the data_dir of its
+                         cl-chain, opened read-only
+  --node-id 0x<64 hex>   answers: the node ID, whose custody columns it serves
   --behind-slots N       answers: the range ends N slots before the clock (default 2 epochs)
 
 Every -secs flag takes 1 to 86400.
@@ -176,7 +143,6 @@ enum Command {
     Status,
     FetchEpoch,
     All,
-    Serve,
     Answers,
 }
 
@@ -188,19 +154,18 @@ impl Command {
             "status" => Self::Status,
             "fetch-epoch" => Self::FetchEpoch,
             "all" => Self::All,
-            "serve" => Self::Serve,
             "answers" => Self::Answers,
             _ => return None,
         })
     }
 
     fn runs(self, check: Self) -> bool {
-        self == check || (self == Self::All && ![Self::Serve, Self::Answers].contains(&check))
+        self == check || (self == Self::All && check != Self::Answers)
     }
 
     /// Whether it dials the `--peer`s.
     fn dials(self) -> bool {
-        [Self::Connect, Self::Status, Self::FetchEpoch, Self::Serve]
+        [Self::Connect, Self::Status, Self::FetchEpoch]
             .into_iter()
             .any(|c| self.runs(c))
     }
@@ -230,14 +195,14 @@ struct Args {
     ping: Duration,
     fetch: Duration,
     epoch: Option<Epoch>,
-    serve: ServeArgs,
     answers: AnswersArgs,
 }
 
-/// The flags of `answers` alone (it shares `--columns-dir` with `serve`).
+/// The flags of `answers` alone.
 #[derive(Debug, Default, PartialEq)]
 struct AnswersArgs {
-    probe: Option<Multiaddr>,
+    node: Option<Multiaddr>,
+    columns_dir: Option<PathBuf>,
     node_id: Option<U256>,
     behind_slots: Option<u64>,
 }
@@ -246,36 +211,36 @@ impl Args {
     /// The plan of `answers`, once its flags are all there.
     fn answers_plan(&self) -> Option<AnswersPlan> {
         Some(AnswersPlan {
-            probe: self.answers.probe.clone()?,
-            columns_dir: self.serve.columns_dir.clone()?,
+            node: self.answers.node.clone()?,
+            columns_dir: self.answers.columns_dir.clone()?,
             node_id: self.answers.node_id?,
             behind_slots: self.answers.behind_slots,
         })
     }
 }
 
-/// The probe address of `answers`: `/ip4|ip6/<a local addr>/tcp/<port>`, without a peer ID.
-fn parse_probe(text: &str) -> Result<Multiaddr, String> {
+/// The node address of `answers`: `/ip4|ip6/<a local addr>/tcp/<port>`, without a peer ID.
+fn parse_node(text: &str) -> Result<Multiaddr, String> {
     use libp2p::multiaddr::Protocol;
     let addr: Multiaddr = text
         .parse()
-        .map_err(|_| "--probe: not a multiaddr".to_owned())?;
+        .map_err(|_| "--node: not a multiaddr".to_owned())?;
     let mut parts = addr.iter();
     let ip = match parts.next() {
         Some(Protocol::Ip4(ip)) => IpAddr::V4(ip),
         Some(Protocol::Ip6(ip)) => IpAddr::V6(ip),
-        _ => return Err("--probe: want /ip4|ip6/<addr>/tcp/<port>".into()),
+        _ => return Err("--node: want /ip4|ip6/<addr>/tcp/<port>".into()),
     };
     match (parts.next(), parts.next()) {
         (Some(Protocol::Tcp(_)), None) => {}
         (Some(Protocol::Tcp(_)), Some(Protocol::P2p(_))) => {
-            return Err("--probe: no peer ID: Noise proves whichever peer listens there".into())
+            return Err("--node: no peer ID: Noise proves whichever peer listens there".into())
         }
-        _ => return Err("--probe: want /ip4|ip6/<addr>/tcp/<port>".into()),
+        _ => return Err("--node: want /ip4|ip6/<addr>/tcp/<port>".into()),
     }
     if !is_devnet_ip(ip) {
         return Err(format!(
-            "--probe: {addr} is not a local address (loopback, private, link-local, CGNAT, \
+            "--node: {addr} is not a local address (loopback, private, link-local, CGNAT, \
              IPv6 unique-local): the probe talks to a local devnet only"
         ));
     }
@@ -294,20 +259,6 @@ fn parse_node_id(text: &str) -> Result<U256, String> {
         *byte = u8::from_str_radix(&hex[2 * n..2 * n + 2], 16).map_err(|_| bad())?;
     }
     Ok(U256::from_be_bytes(bytes))
-}
-
-/// The flags of `serve` alone.
-#[derive(Debug, Clone, PartialEq)]
-struct ServeArgs {
-    columns_dir: Option<PathBuf>,
-    socket_dir: Option<PathBuf>,
-    verify_socket: Option<PathBuf>,
-    verify_uid: Option<u32>,
-    listen: Vec<Multiaddr>,
-    serve_for: Duration,
-    answer_prefixes: AnswerPrefixes,
-    /// How long `serve` waits for `--verify-socket` to accept ([`serve::VERIFY_SOCKET_WAIT`]).
-    verify_wait: Duration,
 }
 
 /// The error for an argument the probe does not take: only a flag's key is named, never a
@@ -335,15 +286,6 @@ fn seconds(flag: &str, value: &str) -> Result<Duration, String> {
         Some(0) => Err(format!("{flag} must be at least 1")),
         Some(s) if s > MAX_SECONDS => Err(format!("{flag} must be at most {MAX_SECONDS}")),
         Some(s) => Ok(Duration::from_secs(s)),
-    }
-}
-
-/// A prefix length of 1 to `max` bits.
-fn prefix_bits(flag: &str, value: &str, max: u8) -> Result<u8, String> {
-    let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
-    match digits.then(|| value.parse::<u8>().ok()).flatten() {
-        Some(bits) if (1..=max).contains(&bits) => Ok(bits),
-        _ => Err(format!("{flag}: want 1 to {max} bits")),
     }
 }
 
@@ -382,7 +324,7 @@ fn parse(argv: &[String]) -> Result<Parsed, String> {
     let command = match argv.first() {
         None => return Err("no command".into()),
         Some(c) => Command::parse(c).ok_or_else(|| {
-            "unknown command (want discover, connect, status, fetch-epoch, all, serve or answers)"
+            "unknown command (want discover, connect, status, fetch-epoch, all or answers)"
                 .to_owned()
         })?,
     };
@@ -403,16 +345,6 @@ fn parse(argv: &[String]) -> Result<Parsed, String> {
         ping: status::DEFAULT_PING_INTERVAL,
         fetch: fetch::DEFAULT_FETCH_TIMEOUT,
         epoch: None,
-        serve: ServeArgs {
-            columns_dir: None,
-            socket_dir: None,
-            verify_socket: None,
-            verify_uid: None,
-            listen: Vec::new(),
-            serve_for: serve::DEFAULT_SERVE,
-            answer_prefixes: AnswerPrefixes::default(),
-            verify_wait: serve::VERIFY_SOCKET_WAIT,
-        },
         answers: AnswersArgs::default(),
     };
     let mut it = argv[1..].iter();
@@ -447,32 +379,8 @@ fn parse(argv: &[String]) -> Result<Parsed, String> {
             "--hold-secs" => args.hold = seconds(flag, value?)?,
             "--ping-secs" => args.ping = seconds(flag, value?)?,
             "--fetch-secs" => args.fetch = seconds(flag, value?)?,
-            "--serve-secs" => args.serve.serve_for = seconds(flag, value?)?,
-            "--answer-prefix-v4" => {
-                args.serve.answer_prefixes.ipv4 = prefix_bits(flag, value?, 32)?;
-            }
-            "--answer-prefix-v6" => {
-                args.serve.answer_prefixes.ipv6 = prefix_bits(flag, value?, 128)?;
-            }
-            "--columns-dir" => args.serve.columns_dir = Some(PathBuf::from(value?)),
-            "--socket-dir" => args.serve.socket_dir = Some(PathBuf::from(value?)),
-            "--verify-socket" => args.serve.verify_socket = Some(PathBuf::from(value?)),
-            "--verify-uid" => {
-                let v = value?;
-                let uid = v
-                    .bytes()
-                    .all(|b| b.is_ascii_digit())
-                    .then(|| v.parse().ok())
-                    .flatten()
-                    .ok_or("--verify-uid: not a UID")?;
-                args.serve.verify_uid = Some(uid);
-            }
-            "--listen" => args.serve.listen.push(
-                value?
-                    .parse()
-                    .map_err(|_| "--listen: not a multiaddr".to_owned())?,
-            ),
-            "--probe" => args.answers.probe = Some(parse_probe(value?)?),
+            "--columns-dir" => args.answers.columns_dir = Some(PathBuf::from(value?)),
+            "--node" => args.answers.node = Some(parse_node(value?)?),
             "--node-id" => args.answers.node_id = Some(parse_node_id(value?)?),
             "--behind-slots" => {
                 let v = value?;
@@ -529,20 +437,9 @@ fn parse(argv: &[String]) -> Result<Parsed, String> {
         return Err("status and fetch-epoch need the reference --api".into());
     }
     if cmd == Command::Answers {
-        let only_the_store = ServeArgs {
-            columns_dir: None,
-            ..args.serve.clone()
-        };
-        if only_the_store != ServeArgs::unset() {
-            return Err(
-                "--socket-dir, --verify-socket, --verify-uid, --listen, --serve-secs and \
-                 --answer-prefix-v4/v6 are serve's only"
-                    .into(),
-            );
-        }
         for (missing, flag) in [
-            (args.answers.probe.is_none(), "--probe"),
-            (args.serve.columns_dir.is_none(), "--columns-dir"),
+            (args.answers.node.is_none(), "--node"),
+            (args.answers.columns_dir.is_none(), "--columns-dir"),
             (args.answers.node_id.is_none(), "--node-id"),
         ] {
             if missing {
@@ -552,103 +449,9 @@ fn parse(argv: &[String]) -> Result<Parsed, String> {
         return Ok(Parsed::Run(Box::new(args)));
     }
     if args.answers != AnswersArgs::default() {
-        return Err("--probe, --node-id and --behind-slots are answers' only".into());
-    }
-    if cmd == Command::Serve {
-        let s = &args.serve;
-        if args.apis.is_empty() || args.peers.is_empty() {
-            return Err("serve needs the reference --api and the --peers to gossip with".into());
-        }
-        if s.columns_dir.is_none() || s.socket_dir.is_none() || s.verify_socket.is_none() {
-            return Err("serve needs --columns-dir, --socket-dir and --verify-socket".into());
-        }
-    } else if args.serve != ServeArgs::unset() {
-        return Err(
-            "--columns-dir, --socket-dir, --verify-socket, --verify-uid, --listen, \
-                    --serve-secs and --answer-prefix-v4/v6 are serve's only"
-                .into(),
-        );
+        return Err("--node, --columns-dir, --node-id and --behind-slots are answers' only".into());
     }
     Ok(Parsed::Run(Box::new(args)))
-}
-
-impl ServeArgs {
-    /// No `serve` flag given.
-    fn unset() -> Self {
-        Self {
-            columns_dir: None,
-            socket_dir: None,
-            verify_socket: None,
-            verify_uid: None,
-            listen: Vec::new(),
-            serve_for: serve::DEFAULT_SERVE,
-            answer_prefixes: AnswerPrefixes::default(),
-            verify_wait: serve::VERIFY_SOCKET_WAIT,
-        }
-    }
-}
-
-/// The default listen address of `serve`: cl-p2p's.
-fn default_listen() -> Multiaddr {
-    "/ip4/0.0.0.0/tcp/9000".parse().expect("a multiaddr")
-}
-
-/// The `serve` check: cl-verify at `--verify-socket` for the KZG checks, the first `--api` as
-/// the reference.
-async fn serve_check<E: EthSpec>(args: &Args, devnet: &Devnet) -> Check {
-    let s = &args.serve;
-    let (Some(columns_dir), Some(socket_root), Some(verify_socket)) =
-        (&s.columns_dir, &s.socket_dir, &s.verify_socket)
-    else {
-        return Check::failed(serve::NAME, "serve needs its directories and cl-verify");
-    };
-    let url = &args.apis[0];
-    if !url.base_path().is_empty() {
-        return Check::failed(serve::NAME, "the reference --api must have no base path");
-    }
-    let reference =
-        match BeaconApi::new(&format!("http://{}", url.authority()), DEFAULT_API_TIMEOUT) {
-            Ok(api) => api,
-            Err(e) => return Check::failed(serve::NAME, e.to_string()),
-        };
-    let uid = s
-        .verify_uid
-        .unwrap_or_else(|| ipc::uds::Ownership::current().uid);
-    if let Err(e) = serve::check_verify_socket_dir(verify_socket, uid) {
-        return Check::failed(serve::NAME, e);
-    }
-    let channel = match serve::connect_verify(verify_socket, uid, s.verify_wait).await {
-        Ok(channel) => channel,
-        Err(e) => {
-            return Check::failed(
-                serve::NAME,
-                format!(
-                    "cl-verify at {}: {}",
-                    verify_socket.display(),
-                    serve::error_chain(&e)
-                ),
-            )
-        }
-    };
-    // The clock of the run: every deadline of `serve` starts here. The verify.v1 hello is
-    // computed again at each stream open, so it follows each digest change.
-    let now = system_ms();
-    let kzg = serve::verify_client(devnet, channel);
-    let plan = ServePlan {
-        listen: if s.listen.is_empty() {
-            vec![default_listen()]
-        } else {
-            s.listen.clone()
-        },
-        peers: args.peers.clone(),
-        serve_for: s.serve_for,
-        columns_dir: columns_dir.clone(),
-        socket_root: socket_root.clone(),
-        verify_timeout: serve::DEFAULT_VERIFY_TIMEOUT,
-        answer_prefixes: s.answer_prefixes,
-    };
-    let tap = capture_tap(serve::TAP_CAPACITY);
-    serve::serve::<E, KzgClient>(devnet, reference, kzg, &plan, tap, now).await
 }
 
 /// Unix milliseconds of the system clock.
@@ -803,15 +606,12 @@ async fn checks<E: EthSpec>(args: &Args, devnet: &Devnet, out: &mut dyn Write) -
         }
         emit(check, out);
     }
-    if args.command == Command::Serve {
-        emit(serve_check::<E>(args, devnet).await, out);
-    }
     if args.command == Command::Answers {
         let check = match args.answers_plan() {
             Some(plan) => answers::answers::<E>(devnet, &plan, system_ms()).await,
             None => Check::failed(
                 answers::NAME,
-                "answers needs --probe, --columns-dir and --node-id",
+                "answers needs --node, --columns-dir and --node-id",
             ),
         };
         emit(check, out);
@@ -1230,104 +1030,7 @@ mod tests {
         format!("{}/p2p/{}", p.addr, p.peer_id)
     }
 
-    /// `serve`'s command line: its own flags, required together, and taken by no other
-    /// command; `all` never runs it.
-    #[test]
-    fn serve_arguments() {
-        let base = [
-            "serve",
-            "--network-dir",
-            "/net",
-            "--api",
-            "http://127.0.0.1:5052",
-            "--peer",
-            PEER,
-        ];
-        let serving = [
-            "--columns-dir",
-            "/state/columns",
-            "--socket-dir",
-            "/run/probe",
-            "--verify-socket",
-            "/run/verify.sock",
-        ];
-        let full: Vec<&str> = base
-            .iter()
-            .chain(&serving)
-            .chain(&[
-                "--verify-uid",
-                "990",
-                "--listen",
-                "/ip4/127.0.0.1/tcp/9100",
-                "--listen",
-                "/ip6/::1/tcp/9100",
-                "--serve-secs",
-                "30",
-                "--answer-prefix-v4",
-                "32",
-                "--answer-prefix-v6",
-                "128",
-            ])
-            .copied()
-            .collect();
-        let Parsed::Run(a) = parse(&args(&full)).unwrap() else {
-            panic!()
-        };
-        assert_eq!(a.command, Command::Serve);
-        assert!(a.command.dials(), "every --api's node must be a --peer");
-        assert_eq!(a.serve.columns_dir, Some(PathBuf::from("/state/columns")));
-        assert_eq!(a.serve.socket_dir, Some(PathBuf::from("/run/probe")));
-        assert_eq!(
-            a.serve.verify_socket,
-            Some(PathBuf::from("/run/verify.sock"))
-        );
-        assert_eq!(a.serve.verify_uid, Some(990));
-        assert_eq!(a.serve.listen.len(), 2);
-        assert_eq!(a.serve.serve_for, Duration::from_secs(30));
-        assert_eq!(
-            a.serve.answer_prefixes,
-            AnswerPrefixes {
-                ipv4: 32,
-                ipv6: 128
-            }
-        );
-        let defaults: Vec<&str> = base.iter().chain(&serving).copied().collect();
-        let Parsed::Run(a) = parse(&args(&defaults)).unwrap() else {
-            panic!()
-        };
-        assert_eq!(a.serve.serve_for, serve::DEFAULT_SERVE);
-        assert!(a.serve.listen.is_empty());
-        assert_eq!(a.serve.answer_prefixes, AnswerPrefixes::default());
-        assert_eq!(default_listen().to_string(), "/ip4/0.0.0.0/tcp/9000");
-        let err = parse(&args(&base)).unwrap_err();
-        assert!(
-            err.contains("--columns-dir, --socket-dir and --verify-socket"),
-            "{err}"
-        );
-        let no_peer: Vec<&str> = base[..5].iter().chain(&serving).copied().collect();
-        assert!(parse(&args(&no_peer)).unwrap_err().contains("--peers"));
-        for (flag, value) in [
-            ("--verify-uid", "x"),
-            ("--listen", "nonsense"),
-            ("--serve-secs", "0"),
-            ("--answer-prefix-v4", "0"),
-            ("--answer-prefix-v4", "33"),
-            ("--answer-prefix-v6", "129"),
-            ("--answer-prefix-v6", "x"),
-        ] {
-            let mut bad = defaults.clone();
-            bad.extend([flag, value]);
-            assert!(parse(&args(&bad)).unwrap_err().contains(flag), "{flag}");
-        }
-        let mut connect = vec!["connect", "--network-dir", "/net", "--peer", PEER];
-        connect.extend(&serving);
-        assert!(parse(&args(&connect)).unwrap_err().contains("serve's only"));
-        assert!(!Command::All.runs(Command::Serve));
-        assert!(Command::All.runs(Command::FetchEpoch));
-    }
-
-    /// `answers` takes the probe's address, its store and its node ID, and nothing of serve's
-    /// own but the store.
+    /// `answers` takes the address of the node, its store and its node ID, and no other command does.
     #[test]
     fn answers_arguments() {
         let node_id = format!("0x{}07", "00".repeat(31));
@@ -1335,10 +1038,10 @@ mod tests {
             "answers",
             "--network-dir",
             "/net",
-            "--probe",
+            "--node",
             "/ip4/127.0.0.1/tcp/9000",
             "--columns-dir",
-            "/var/lib/ethswarm-chain/columns",
+            "/var/lib/ethswarm-chain/columns/env",
             "--node-id",
             node_id.as_str(),
             "--behind-slots",
@@ -1351,10 +1054,10 @@ mod tests {
         assert!(!a.command.dials(), "no reference CL is dialled");
         assert!(!Command::All.runs(Command::Answers));
         let plan = a.answers_plan().unwrap();
-        assert_eq!(plan.probe.to_string(), "/ip4/127.0.0.1/tcp/9000");
+        assert_eq!(plan.node.to_string(), "/ip4/127.0.0.1/tcp/9000");
         assert_eq!(
             plan.columns_dir,
-            PathBuf::from("/var/lib/ethswarm-chain/columns")
+            PathBuf::from("/var/lib/ethswarm-chain/columns/env")
         );
         assert_eq!(plan.node_id, consensus_types::primitives::U256::from(7u64));
         assert_eq!(plan.behind_slots, Some(4));
@@ -1362,16 +1065,16 @@ mod tests {
             panic!()
         };
         assert_eq!(a.answers_plan().unwrap().behind_slots, None);
-        for (n, want) in [(3, "--probe"), (5, "--columns-dir"), (7, "--node-id")] {
+        for (n, want) in [(3, "--node"), (5, "--columns-dir"), (7, "--node-id")] {
             let mut short = full[..9].to_vec();
             short.drain(n..n + 2);
             let err = parse(&args(&short)).unwrap_err();
             assert!(err.contains(want), "{want}: {err}");
         }
         for (flag, value, want) in [
-            ("--probe", "/ip4/8.8.8.8/tcp/9000", "local"),
-            ("--probe", PEER, "peer ID"),
-            ("--probe", "nonsense", "--probe"),
+            ("--node", "/ip4/8.8.8.8/tcp/9000", "local"),
+            ("--node", PEER, "peer ID"),
+            ("--node", "nonsense", "--node:"),
             ("--node-id", "0x07", "--node-id"),
             ("--behind-slots", "x", "--behind-slots"),
         ] {
@@ -1383,100 +1086,19 @@ mod tests {
             let err = parse(&args(&bad)).unwrap_err();
             assert!(err.contains(want), "{flag} {value}: {err}");
         }
-        // Serve's other flags, and answers' own elsewhere, are refused.
-        let mut socket = full.to_vec();
-        socket.extend(["--socket-dir", "/run/probe"]);
-        assert!(parse(&args(&socket)).unwrap_err().contains("serve's only"));
+        assert!(Command::All.runs(Command::FetchEpoch));
         let connect = [
             "connect",
             "--network-dir",
             "/net",
             "--peer",
             PEER,
-            "--probe",
+            "--node",
             "/ip4/127.0.0.1/tcp/9000",
         ];
         assert!(parse(&args(&connect))
             .unwrap_err()
             .contains("answers' only"));
-    }
-
-    /// `serve` refuses a reference with a base path, and a cl-verify it cannot reach, before
-    /// anything is opened.
-    #[test]
-    fn serve_needs_its_reference_and_cl_verify() {
-        let rt = runtime();
-        let devnet = fixtures::devnet();
-        let tmp = tempfile::tempdir().unwrap();
-        // Named without symlinks, as the store's path must be (macOS's `/var` is one).
-        let dir = std::fs::canonicalize(tmp.path()).unwrap();
-        let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
-        let argv = |api: &str| {
-            args(&[
-                "serve",
-                "--config",
-                "/c.yaml",
-                "--api",
-                api,
-                "--peer",
-                PEER,
-                "--columns-dir",
-                &path("columns"),
-                "--socket-dir",
-                &path("run"),
-                "--verify-socket",
-                &path("verify.sock"),
-            ])
-        };
-        let check = |api: &str| {
-            let Parsed::Run(mut a) = parse(&argv(api)).unwrap() else {
-                panic!()
-            };
-            assert_eq!(a.serve.verify_wait, serve::VERIFY_SOCKET_WAIT);
-            // A cl-verify that is not there is not waited for here.
-            a.serve.verify_wait = Duration::ZERO;
-            rt.block_on(serve_check::<Minimal>(&a, &devnet))
-        };
-        let based = check("http://127.0.0.1:5052/base");
-        assert!(
-            based.lines()[0].detail.contains("no base path"),
-            "{:?}",
-            based.lines()
-        );
-        let unreachable = check("http://127.0.0.1:5052");
-        assert!(!unreachable.passed());
-        assert!(
-            unreachable.lines()[0].detail.contains("cl-verify at"),
-            "{:?}",
-            unreachable.lines()
-        );
-        assert!(!dir.join("columns").exists(), "nothing opened");
-        // With cl-verify there, serve starts: this config has no serve range, so it ends there.
-        // cl-verify binds its socket only after serve starts: serve waits for it.
-        let socket = dir.join("verify.sock");
-        let (served, _listener) = rt.block_on(async {
-            let listener = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                tokio::net::UnixListener::bind(socket).unwrap()
-            });
-            let served = tokio::time::timeout(Duration::from_secs(30), async {
-                let Parsed::Run(a) = parse(&argv("http://127.0.0.1:5052")).unwrap() else {
-                    panic!()
-                };
-                serve_check::<Minimal>(&a, &devnet).await
-            })
-            .await
-            .unwrap();
-            (served, listener.await.unwrap())
-        });
-        assert!(!served.passed());
-        assert!(
-            served.lines()[0]
-                .detail
-                .contains("MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS"),
-            "{:?}",
-            served.lines()
-        );
     }
 
     #[test]

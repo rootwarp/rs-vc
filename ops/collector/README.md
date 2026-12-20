@@ -10,7 +10,7 @@ and bytes per slot with `collector rates`.
 
 The systemd template `ethswarm-collector@.service` runs one instance per network,
 `ethswarm-collector@hoodi` and `ethswarm-collector@sepolia`, with the same hardening as the
-probe units; each may only reach loopback (`IPAddressAllow=localhost`): its node's beacon API
+units of `cl-node units`; each may only reach loopback (`IPAddressAllow=localhost`): its node's beacon API
 and chronyd on `127.0.0.1:323`. Each instance runs as its own system user,
 `ethswarm-collector-<network>`, so neither can read or write the other's captures (one shared
 user could, even through `/proc/<pid>/root`, which `ProtectProc=invisible` hides only from

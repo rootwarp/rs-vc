@@ -422,7 +422,7 @@ impl IgnoreAll<ProbeGossipsub> {
     ///
     /// They stay: gossipsub can replace the parameters of a topic but not remove them. So it holds
     /// those of every topic that the process has ever subscribed, and counters of them for each
-    /// peer it knows: at most 197 topics for each fork and BPO digest of the schedule.
+    /// peer it knows: at most 200 topics for each fork and BPO digest of the schedule.
     fn leave(&mut self, topic: &TopicHash) -> bool {
         let ident = gossipsub::IdentTopic::new(topic.as_str());
         if let Some(retired) = self.inner.get_topic_params(&ident).map(retired_params) {

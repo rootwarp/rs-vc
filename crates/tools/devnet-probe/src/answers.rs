@@ -1,13 +1,12 @@
-//! `answers`: asks a running probe (the `cl-p2p` unit, `testing/kurtosis/run-units.sh`) for its
-//! custody columns by `DataColumnSidecarsByRange` v1 and `DataColumnSidecarsByRoot` v1, as any
-//! peer would, and judges every answer against the column store that it serves from
-//! ([`crate::serve::judge_answers`], the checks of `serve`'s own self-check).
+//! `answers`: asks a running node (its cl-p2p) for its custody columns by
+//! `DataColumnSidecarsByRange` v1 and `DataColumnSidecarsByRoot` v1, as any peer would, and judges
+//! every answer against the column store that it serves from ([`crate::serve::judge_answers`]).
 //!
-//! The store is cl-chain's (`columns_dir`), opened read-only while the units run. The probe
-//! keeps storing meanwhile, so the range ends [`DEFAULT_BEHIND_EPOCHS`] epochs before the wall
-//! clock (`--behind-slots`): the columns of those blocks have arrived. The range starts at the
-//! `earliest_available_slot` of the probe's Status. The custody columns are the ones of
-//! `node_id` for `CUSTODY_REQUIREMENT` groups, which the probe advertises.
+//! The store is cl-chain's (`columns_dir`: `columns/env` in its `data_dir`), opened read-only while the
+//! node runs. The node keeps storing meanwhile, so the range ends [`DEFAULT_BEHIND_EPOCHS`] epochs before
+//! the wall clock (`--behind-slots`): the columns of those blocks have arrived. The range starts at the
+//! `earliest_available_slot` of the Status of the node. The custody columns are the ones of
+//! `node_id` for `CUSTODY_REQUIREMENT` groups, which the node advertises.
 
 use crate::devnet::Devnet;
 use crate::report::Check;
@@ -28,11 +27,11 @@ pub const DEFAULT_BEHIND_EPOCHS: u64 = 2;
 /// What `answers` asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnswersPlan {
-    /// The probe's libp2p address, without a peer ID (Noise proves whichever it is).
-    pub probe: Multiaddr,
-    /// The probe's column store.
+    /// The libp2p address of the node, without a peer ID (Noise proves whichever it is).
+    pub node: Multiaddr,
+    /// The column env of the node.
     pub columns_dir: PathBuf,
-    /// The probe's node ID: its custody columns.
+    /// The node ID: its custody columns.
     pub node_id: U256,
     /// How many slots before the wall clock the range ends; `None`:
     /// [`DEFAULT_BEHIND_EPOCHS`] epochs.
@@ -63,7 +62,7 @@ pub async fn answers_with<E: EthSpec>(
         Ok(custody) => custody,
         Err(e) => return Check::failed(NAME, format!("the custody columns: {e}")),
     };
-    let Some(now_slot) = devnet.probe_network().slot_at(now_ms) else {
+    let Some(now_slot) = devnet.slot_at(now_ms) else {
         return Check::failed(NAME, "the clock is before genesis");
     };
     let behind = plan
@@ -78,20 +77,20 @@ pub async fn answers_with<E: EthSpec>(
         Ok(requester) => requester,
         Err(e) => return Check::failed(NAME, e),
     };
-    let peer = match requester.connect_any(plan.probe.clone()).await {
+    let peer = match requester.connect_any(plan.node.clone()).await {
         Ok(peer) => peer,
-        Err(e) => return Check::failed(NAME, format!("the probe at {}: {e}", plan.probe)),
+        Err(e) => return Check::failed(NAME, format!("the node at {}: {e}", plan.node)),
     };
     let earliest = match requester.status(peer, digest).await {
         Ok(theirs) => {
             check.pass(format!(
-                "the probe {peer} at {}: its Status advertises earliest_available_slot {}",
-                plan.probe, theirs.earliest_available_slot
+                "the node {peer} at {}: its Status advertises earliest_available_slot {}",
+                plan.node, theirs.earliest_available_slot
             ));
             theirs.earliest_available_slot
         }
         Err(e) => {
-            check.fail(format!("the probe's Status: {e}"));
+            check.fail(format!("its Status: {e}"));
             return check;
         }
     };

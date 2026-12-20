@@ -873,7 +873,6 @@ dependencies = [
 name = "cl-chain"
 version = "0.9.0"
 dependencies = [
- "bytes",
  "cl-chain-columns",
  "consensus-types",
  "crypto-bls",
@@ -883,10 +882,6 @@ dependencies = [
  "fork-choice",
  "gossip-validation",
  "hex",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
  "ipc",
  "libmdbx",
  "network-config",
@@ -1807,11 +1802,9 @@ dependencies = [
  "consensus-types",
  "enr",
  "ethereum_ssz",
- "ethswarm-proto",
  "fork-choice",
  "futures",
  "gossip-validation",
- "ipc",
  "libfuzzer-sys",
  "libp2p",
  "network-config",
@@ -1824,9 +1817,7 @@ dependencies = [
  "store-schema",
  "tempfile",
  "tokio",
- "tonic",
  "tower",
- "tree_hash",
 ]
 
 [[package]]

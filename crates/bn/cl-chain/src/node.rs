@@ -132,7 +132,7 @@ use crate::query::QueryServer;
 use crate::reqresp::{
     BlockStore, ColumnServer, ColumnStore, ReqRespServer, ServeBudget, ViewStatus, WallClock,
 };
-use crate::service::{ChainSettings, Mode, ServeError, STORE_CLOSE};
+use crate::service::{ChainSettings, ServeError, STORE_CLOSE};
 use crate::store_dir::open_own_dir;
 use crate::verify::client::BlsClient;
 use crate::verify::key_feeds::KeyFeeds;
@@ -208,8 +208,7 @@ type CoreEnd = watch::Receiver<End>;
 ///
 /// # Errors
 ///
-/// The settings are of probe mode ([`ServeError::Config`]), the clock is before genesis
-/// ([`ServeError::Unavailable`]), the data directory does not open or its chain does not restore
+/// The clock is before genesis ([`ServeError::Unavailable`]), the data directory does not open or its chain does not restore
 /// ([`ServeError::Failed`]), the core stopped early or does not stop ([`ServeError::Software`]), or
 /// the runtime stopped on an error.
 pub async fn serve<E: Preset>(
@@ -218,18 +217,10 @@ pub async fn serve<E: Preset>(
     verify: Channel,
     mut hooks: Hooks,
 ) -> Result<(), ServeError> {
-    let Mode::Node {
-        data_dir,
-        engine_uid,
-        p2p_socket,
-        store_map_gib,
-    } = &settings.mode
-    else {
-        return Err(ServeError::Config("the settings are of probe mode".into()));
-    };
+    let (data_dir, engine_uid) = (&settings.data_dir, settings.engine_uid);
     let net = &settings.network;
     let options = WriterOptions {
-        max_size: usize::try_from(u64::from(*store_map_gib) * GIB)
+        max_size: usize::try_from(u64::from(settings.store_map_gib) * GIB)
             .map_err(|e| ServeError::Config(format!("store_map_gib: {e}")))?,
     };
     let link = chain_link::<E>(net, system_ms()).map_err(ServeError::Unavailable)?;
@@ -242,7 +233,7 @@ pub async fn serve<E: Preset>(
     let metrics = &mut hooks.unprefixed;
     BudgetMetrics::register(metrics, Arc::clone(&budget), Some(Arc::clone(&floor)));
 
-    let p2p = p2p_channel(p2p_socket, settings.caller_uid);
+    let p2p = p2p_channel(&settings.p2p_socket, settings.caller_uid);
     let (head, head_seen) = watch::channel(None);
     let (finalized, final_seen) = watch::channel(0);
     let (lost, told) = lost_envelopes();
@@ -277,13 +268,13 @@ pub async fn serve<E: Preset>(
     let seq = EngineSeq::new(link.clone());
     let payloads = NewPayloadClient::new(
         &settings.engine_socket,
-        *engine_uid,
+        engine_uid,
         seq.clone(),
         NewPayloadMetrics::register(metrics),
     );
     let heads = FcuSender::spawn(
         &settings.engine_socket,
-        *engine_uid,
+        engine_uid,
         link.clone(),
         seq,
         FcuMetrics::register(metrics),

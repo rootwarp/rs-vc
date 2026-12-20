@@ -16,7 +16,7 @@ use prometheus_client::registry::Registry;
 use std::collections::BTreeSet;
 
 /// The probe's configured topic list, as shipped.
-const SHIPPED: &str = include_str!("../../../../../../ops/probe/gossip-topics.toml");
+const SHIPPED: &str = include_str!("../../../gossip-topics.toml");
 
 /// One epoch of the fixture devnet (8 slots of 6 s): the grace.
 const EPOCH: Duration = Duration::from_millis(DEVNET_SLOT_MS * 8);
@@ -167,7 +167,7 @@ fn superseded_digests_retire_after_their_grace() {
         }
         // Each superseded digest retired once, in order, one epoch after its change.
         assert_eq!(retired, d[..5], "{groups} groups");
-        // Three digests of 135 topics at most: the shipped list's 7 topics and the 128
+        // Three digests of 135 topics at most: the 7 topics of the shipped list and the 128
         // column subnets each.
         assert!(most <= 3 * 135, "{groups} groups: {most}");
     }
@@ -316,10 +316,9 @@ fn every_rotation_fits_the_topic_bound() {
         assert!(followed.deferred.is_empty() && followed.retired.is_empty());
         let attestations = gossip.gossipsub().topics();
         let attestations = attestations.filter(|t| t.as_str().contains("/beacon_attestation_"));
-        // Two under each digest, and 0 and 1 of the list if they are others.
-        assert!((4..=8).contains(&attestations.count()), "{first}");
-        // All 64 and the 128 columns under each digest, and the 5 other topics of the list.
-        assert_eq!(gossip.whitelist_len(), 2 * (64 + 128 + 5), "{first}");
+        assert_eq!(attestations.count(), 4, "{first}: two under each digest");
+        // All 64 and the 128 columns under each digest, and the 7 topics of the list.
+        assert_eq!(gossip.whitelist_len(), 2 * (64 + 128 + 7), "{first}");
     }
 }
 

@@ -79,11 +79,11 @@ const FIRST_DELIVERY_POINTS: f64 = super::TOPIC_SCORE_CAP - MESH_TIME_POINTS;
 const KIND_WEIGHT: f64 = 0.5;
 
 /// The kinds of [`TopicParams::gloas`], all subnets of a kind as one.
-const SCORED_KINDS: usize = 7;
+const SCORED_KINDS: usize = 10;
 
-/// What the first invalid message costs, 875 points \[est\]: more than the topics of all live
+/// What the first invalid message costs, 1,250 points \[est\]: more than the topics of all live
 /// digests can give, every subnet included, so it always takes the peer below 0. gossipsub squares
-/// the count, so under the default thresholds three cut the peer's gossip off and five graylist
+/// the count, so under the default thresholds two cut the peer's gossip off and four graylist
 /// it. It costs the same on a subnet as on `beacon_block`.
 const INVALID_MESSAGE_POINTS: f64 =
     (MAX_LIVE_DIGESTS + 1) as f64 * SCORED_KINDS as f64 * KIND_WEIGHT * super::TOPIC_SCORE_CAP;
@@ -224,12 +224,11 @@ pub struct TopicParams(pub(super) Vec<(GossipKind, TopicScoreParams)>);
 impl TopicParams {
     /// The topics that a node subscribes on a network of the preset `E` with slots of `slot_ms`
     /// and about `validators` active validators ([`ACTIVE_VALIDATORS`] if it is not known):
-    /// blocks, envelopes, bids, PTC messages, aggregates, and the attestation and column subnets.
+    /// blocks, envelopes, bids, PTC messages, aggregates, the operations (exits and slashings), and
+    /// the attestation and column subnets.
     ///
     /// All subnets of a kind together weigh as much as one other topic. Without a validator the
     /// attestation subnets have no rate, which [`Self::check`] refuses.
-    ///
-    /// The slashings and `voluntary_exit` have no parameters and no score: nothing subscribes them.
     #[must_use]
     pub fn gloas<E: EthSpec>(slot_ms: u64, validators: u64) -> Self {
         let clock = Clock::new(slot_ms, E::slots_per_epoch());
@@ -255,6 +254,23 @@ impl TopicParams {
             (
                 GossipKind::BeaconAggregateAndProof,
                 (E::MaxCommitteesPerSlot::to_u64() * TARGET_AGGREGATORS_PER_COMMITTEE) as f64,
+                1,
+            ),
+            // The operations: as many as a block takes \[est\] (phase0 and electra/beacon-chain.md,
+            // "Max operations per block"). There are far fewer, so a peer earns little here.
+            (
+                GossipKind::VoluntaryExit,
+                E::MaxVoluntaryExits::to_u64() as f64,
+                1,
+            ),
+            (
+                GossipKind::ProposerSlashing,
+                E::MaxProposerSlashings::to_u64() as f64,
+                1,
+            ),
+            (
+                GossipKind::AttesterSlashing,
+                E::MaxAttesterSlashings::to_u64() as f64,
                 1,
             ),
             (

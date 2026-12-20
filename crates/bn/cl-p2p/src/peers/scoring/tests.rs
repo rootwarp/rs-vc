@@ -49,6 +49,13 @@ const KINDS: [GossipKind; 4] = [
     GossipKind::PayloadAttestationMessage,
     GossipKind::BeaconAggregateAndProof,
 ];
+/// The other topics without a subnet.
+const RARE: [GossipKind; 4] = [
+    GossipKind::ExecutionPayloadBid,
+    GossipKind::VoluntaryExit,
+    GossipKind::ProposerSlashing,
+    GossipKind::AttesterSlashing,
+];
 /// gossipsub's counter of every message it gets, before it looks at it.
 const RECEIVED: &str = "topic_msg_recv_counts_unfiltered_total";
 /// gossipsub's counter of messages that failed its own checks or our transform.
@@ -823,7 +830,7 @@ fn best_and_worst(params: &TopicScoreParams) -> (f64, f64) {
 }
 
 /// On each preset the topics that a node subscribes have parameters, derived from the preset's
-/// rates, and `with_peer_score` takes them; no other topic has any. One invalid message costs more
+/// rates, and `with_peer_score` takes them. One invalid message costs more
 /// than all topics of every live digest can give, and nothing else costs a peer anything.
 #[test]
 fn core_topics_have_params() {
@@ -831,37 +838,36 @@ fn core_topics_have_params() {
         let chain = ChainConfig::load(Network::Sepolia).unwrap();
         let digest = [7; 4];
         let mut topics = core(digest);
-        topics.push(GossipTopic::new(digest, GossipKind::ExecutionPayloadBid));
+        topics.extend(RARE.map(|kind| GossipTopic::new(digest, kind)));
         topics.extend([attestation(digest, 63), column(digest, 127)]);
-        let scored = topics.clone();
-        let exit = GossipTopic::new(digest, GossipKind::VoluntaryExit);
-        topics.push(exit);
-        let cfg = GossipConfig::ethereum_profile::<E>(&chain, topics, caps());
+        let cfg = GossipConfig::ethereum_profile::<E>(&chain, topics.clone(), caps());
         let gossip = IgnoreAll::new(&cfg, &mut Registry::default()).unwrap();
         let params = |t: &GossipTopic| gossip.gossipsub().get_topic_params(&ident_of(t));
-        assert_eq!(unscored(&gossip), [exit.to_string()]);
-        scored
+        assert_eq!(unscored(&gossip), Vec::<String>::new());
+        topics
             .iter()
             .map(|t| params(t).unwrap_or_else(|| panic!("{t}: none")).clone())
             .collect()
     }
     // Messages in a slot: one block, one envelope, PTC_SIZE, and MAX_COMMITTEES_PER_SLOT times
-    // 16 aggregators. Then ten bids, a 64th of the attestations of a million validators in an
-    // epoch, and one sidecar of each column.
+    // 16 aggregators. Then ten bids, the exits and the slashings that a block takes, a 64th of the
+    // attestations of a million validators in an epoch, and one sidecar of each column.
     for (params, rates, epoch) in [
         (
             built::<Mainnet>(),
-            [1.0, 1.0, 512.0, 1_024.0, 10.0, 488.28125, 1.0],
+            [
+                1.0, 1.0, 512.0, 1_024.0, 10.0, 16.0, 16.0, 1.0, 488.28125, 1.0,
+            ],
             32,
         ),
         (
             built::<Minimal>(),
-            [1.0, 1.0, 16.0, 64.0, 10.0, 1_953.125, 1.0],
+            [1.0, 1.0, 16.0, 64.0, 10.0, 16.0, 16.0, 1.0, 1_953.125, 1.0],
             8,
         ),
     ] {
         let mut best = 0.0;
-        let subnets = [1.0, 1.0, 1.0, 1.0, 1.0, 64.0, 128.0];
+        let subnets = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 64.0, 128.0];
         for ((p, rate), subnets) in params.iter().zip(rates).zip(subnets) {
             // Twice a mesh peer's share of the first deliveries, D = 8.
             let decay = 0.01_f64.powf(1.0 / epoch as f64);
@@ -1091,13 +1097,13 @@ async fn digest_change_reregisters() {
 
 /// The subscriptions of the node at every epoch of a devnet with a fork and BPO changes, with the
 /// shipped topic list, two backbone subnets and the custody columns of a full node and of a
-/// supernode: each topic has parameters that count. A topic that the table does not know fails.
+/// supernode: each topic has parameters that count. A topic without a rate in the table fails.
 #[test]
 fn every_subscribed_topic_has_params() {
-    const SHIPPED: &str = include_str!("../../../../../../ops/probe/gossip-topics.toml");
+    const SHIPPED: &str = include_str!("../../../gossip-topics.toml");
     let chain = ChainConfig::load(Network::Sepolia).unwrap();
     let net_config = devnet::network();
-    let run = |list: &str, groups: u64| {
+    let run = |list: &str, groups: u64, no_rate: Option<GossipKind>| {
         let columns = custody_columns(U256::from(7u64), groups).unwrap();
         let subs = Subscriptions::new(&net_config, columns);
         let body_at = |epoch| {
@@ -1108,7 +1114,9 @@ fn every_subscribed_topic_has_params() {
         let list = TopicList::parse(list).unwrap();
         let mut digests = DigestTopics::new(list, grace, body_at(0));
         let topics = digests.start_topics();
-        let cfg = GossipConfig::ethereum_profile::<Mainnet>(&chain, topics, caps());
+        let mut cfg = GossipConfig::ethereum_profile::<Mainnet>(&chain, topics, caps());
+        let scored = &mut cfg.scoring.topics.0;
+        scored.retain(|(kind, _)| Some(*kind) != no_rate);
         let mut gossip = IgnoreAll::new(&cfg, &mut Registry::default()).unwrap();
         let t0 = tokio::time::Instant::now();
         let mut without = unscored(&gossip);
@@ -1125,9 +1133,9 @@ fn every_subscribed_topic_has_params() {
         without
     };
     for groups in [CUSTODY_REQUIREMENT, 128] {
-        assert_eq!(run(SHIPPED, groups), Vec::<String>::new(), "{groups}");
+        assert_eq!(run(SHIPPED, groups, None), Vec::<String>::new(), "{groups}");
     }
-    let unknown = run(r#"topics = ["beacon_block", "proposer_slashing"]"#, 4);
+    let unknown = run(SHIPPED, 4, Some(GossipKind::ProposerSlashing));
     assert!(!unknown.is_empty());
     assert!(unknown.iter().all(|t| t.contains("/proposer_slashing/")));
 }
@@ -1139,7 +1147,7 @@ fn every_subscribed_topic_has_params() {
 fn all_subnets_on_two_digests_fit_the_bounds() {
     let all = |digest: ForkDigest| {
         let mut topics = core(digest);
-        topics.push(GossipTopic::new(digest, GossipKind::ExecutionPayloadBid));
+        topics.extend(RARE.map(|kind| GossipTopic::new(digest, kind)));
         topics.extend((0..64).map(|subnet| attestation(digest, subnet)));
         topics.extend((0..128).map(|subnet| column(digest, subnet)));
         topics
@@ -1170,13 +1178,13 @@ fn all_subnets_on_two_digests_fit_the_bounds() {
         encode(&mut text, &registry).unwrap();
         text.matches("topic_subscription_status{").count()
     };
-    assert_eq!((labelled(), topics.len()), (2 * 197, 2 * 197));
+    assert_eq!((labelled(), topics.len()), (2 * 200, 2 * 200));
 
-    assert_eq!(gossip.retire_digest([1; 4]), 197);
-    assert_eq!(gossip.subscribe(&all([3; 4])).unwrap(), 197);
+    assert_eq!(gossip.retire_digest([1; 4]), 200);
+    assert_eq!(gossip.subscribe(&all([3; 4])).unwrap(), 200);
     check(&gossip, [[2; 4], [3; 4]]);
     assert_eq!(labelled(), MAX_TOPICS);
-    assert_eq!(MAX_TOPICS - 2 * 197, 24);
+    assert_eq!(MAX_TOPICS - 2 * 200, 18);
 }
 
 /// A fake schedule of the backbone and of the custody set: two rotations, the second back to a
@@ -1390,14 +1398,14 @@ async fn invalid_snappy_penalised() {
         assert!(score(&node) >= 0.0);
 
         let mut events = Vec::new();
-        for (n, cost) in [(1, -875.0), (2, -3_500.0)] {
+        for (n, cost) in [(1, -1_250.0), (2, -5_000.0)] {
             let gossipsub = peer.behaviour_mut();
             gossipsub.publish(ident_of(&topic), bad.clone()).unwrap();
             let seen = drive(&mut node, &mut peer, "invalid message", |_, _| {
                 count(&registry, INVALID) >= n
             });
             events.extend(seen.await);
-            // 875 points for the square of the count.
+            // 1,250 points for the square of the count.
             let now = score(&node);
             assert!((now - cost).abs() < 1e-6, "{topic}: {n} messages: {now}");
         }

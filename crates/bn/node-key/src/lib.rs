@@ -1,8 +1,8 @@
-//! The probe's node key: one secp256k1 secret, the identity cl-p2p (libp2p peer ID) and
+//! The node key: one secp256k1 secret, the identity cl-p2p (libp2p peer ID) and
 //! cl-discv5 (ENR) share.
 //!
-//! It reaches a probe process only as the systemd credential `nodekey`
-//! (`LoadCredential=nodekey:<path>` in the unit, `ops/probe/`), never as a config path:
+//! It reaches a process only as the systemd credential `nodekey`
+//! (`LoadCredential=nodekey:<path>` in the units of `cl-node units`), never as a config path:
 //! [`load_from_env`] reads `$CREDENTIALS_DIRECTORY/nodekey`. It refuses to run as root, opens
 //! the file without following a symlink and checks the open file (`fstat`, `fgetxattr`), so the
 //! file checked is the file read. The file must be a regular file of exactly [`SECRET_LEN`]

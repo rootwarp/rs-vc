@@ -82,7 +82,7 @@
 //! the run-log check, and writes nothing: no
 //! output directory, run log file or anchor. Its bodies stream into a fresh private scratch directory
 //! that is removed before it returns, and its run log stays in memory (echoed to stderr). It
-//! is the probe units' `ExecStartPre=` gate (`anchor-fetch --check`).
+//! is `anchor-fetch --check`, for the `ExecStartPre=` of a unit.
 //!
 //! The SSZ is decoded with the Gloas shape, the fork this fetcher requests; a response that
 //! names another fork in `Eth-Consensus-Version` is refused ([`AnchorError::WrongFork`]).

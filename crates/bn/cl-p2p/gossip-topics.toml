@@ -1,0 +1,48 @@
+# The gossip topics of the node, on every network. Install the file as
+# /etc/ethswarm/gossip-topics.toml. cl-p2p subscribes each name under every fork digest it follows
+# (the current fork's, and the next one's ahead of a fork: two at most). It reports IGNORE for every
+# message, so it forwards none, unless `validate_gossip` is set. Read as data by
+# cl_p2p::gossip::TopicList: each name must load through p2p-wire's GossipTopic::parse. A name that
+# it does not handle, a subnet id that is not canonical decimal in range, or a name listed twice
+# refuses the file.
+#
+# These are the topics that cl-chain validates (consensus-specs v1.7.0-beta.4,
+# gloas/p2p-interface.md), less the subnets: cl-p2p also subscribes the attestation and custody
+# column subnets that cl-chain names. A subnet in this file stays subscribed in addition to those. A
+# test of cl-p2p compares the topics with those of cl-chain.
+#
+# Bounds (cl-p2p gossip::config), checked by cl-p2p's tests against this file:
+#   - 7 topics per fork digest, 14 under two: within the 418 subscriptions one RPC may
+#     carry; the subscription whitelist starts as these plus every data_column_sidecar
+#     subnet (all 128) of each fork digest, 2 x (7 + 128) = 270 topics under two, also
+#     within 418. With all 64 attestation subnets it is 2 x (7 + 128 + 64) = 398;
+#   - every name is a Gloas topic name, at most 37 bytes, so the control-message size
+#     (46,898 bytes) still fits; it is computed for the two-fork set of every topic, which
+#     this list is a subset of, so nothing is recomputed.
+#
+# Byte budget on Sepolia (21 blobs at most): what one message may hold once decompressed, the
+# largest cap of each topic over the fork digests of the schedule; the transform refuses more
+# before decompressing, each digest at its own fork's cap. beacon_block and execution_payload
+# are capped at MAX_PAYLOAD_SIZE (10 MiB). data_column_sidecar is the Fulu sidecar of 21 blobs
+# (the BPO2 digest), over the Gloas digest's 44072 bytes.
+#   beacon_block: 10485760 bytes
+#   beacon_aggregate_and_proof: 16829 bytes
+#   execution_payload: 10485760 bytes
+#   payload_attestation_message: 146 bytes
+#   voluntary_exit: 112 bytes
+#   proposer_slashing: 416 bytes
+#   attester_slashing: 2097616 bytes
+# largest message: 10485760 bytes
+# one message of every topic of this list: 23086639 bytes
+# The subnets that cl-chain names:
+#   beacon_attestation_{subnet_id}: 240 bytes
+#   data_column_sidecar_{subnet_id}: 45380 bytes
+topics = [
+    "beacon_block",
+    "beacon_aggregate_and_proof",
+    "execution_payload",
+    "payload_attestation_message",
+    "voluntary_exit",
+    "proposer_slashing",
+    "attester_slashing",
+]

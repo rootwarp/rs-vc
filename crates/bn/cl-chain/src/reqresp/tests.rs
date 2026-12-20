@@ -59,7 +59,7 @@ fn snap(writer: &ColumnWriter) -> cl_chain_columns::Snapshot<'_> {
 }
 
 /// A chain that holds every block these tests store, [`root`] and [`fork`] alike, at slots 0 to
-/// 1000: the tests of the store's own chain rules, which hold under the reference's chain too.
+/// 1000: the tests of the store's own chain rules, which hold under the canonical chain too.
 fn every_block() -> Arc<ChainView> {
     static VIEW: OnceLock<Arc<ChainView>> = OnceLock::new();
     let view = VIEW.get_or_init(|| {
@@ -85,7 +85,7 @@ fn view(earliest: Option<Slot>) -> ServeView {
     }
 }
 
-/// [`view`] on the reference's chain of `blocks` (slots of [`root`]s).
+/// [`view`] on the canonical chain of `blocks` (slots of [`root`]s).
 fn on_chain(earliest: Option<Slot>, blocks: &[u64]) -> ServeView {
     let chain = ChainView::new(blocks.iter().map(|&slot| (slot, root(slot))));
     ServeView {
@@ -94,7 +94,7 @@ fn on_chain(earliest: Option<Slot>, blocks: &[u64]) -> ServeView {
     }
 }
 
-/// A block off the reference's chain is never served, even alone in its range
+/// A block off the canonical chain is never served, even alone in its range
 /// (`fulu/p2p-interface.md`, `DataColumnSidecarsByRange v1`: "data column sidecars as included
 /// by blocks from the single chain defined by the current head"): the chain 10 to 12, and an
 /// orphan at 11 whose parent is 10, which the store's links alone would serve.
@@ -110,14 +110,14 @@ fn an_orphan_alone_in_its_range_is_never_served() {
         served.iter().all(|s| s.block_root != fork(11)),
         "{served:?}"
     );
-    // The reference's chain has no block at 11: nothing to serve there.
+    // The canonical chain has no block at 11: nothing to serve there.
     assert_eq!(served, Vec::new());
     // Around it, the chain's blocks, and never the orphan.
     let served = columns_by_range(&snapshot, 10, 3, &[1], &v).unwrap();
     assert_eq!(keys(&served), [(10, 1), (12, 1)]);
     assert!(served.iter().all(|s| s.block_root == root(s.slot)));
     drop(snapshot);
-    // The same through the column server, which follows the reference's chain.
+    // The same through the column server, which follows the canonical chain.
     let writer = Arc::new(writer);
     open_custody(&writer, 10);
     let server = ColumnServer::new(
@@ -134,7 +134,7 @@ fn an_orphan_alone_in_its_range_is_never_served() {
     assert_eq!(keys(&served), [(10, 1), (12, 1)]);
 }
 
-/// While the reference's chain is not known, a range with a stored block is
+/// While the canonical chain is not known, a range with a stored block is
 /// `3: ResourceUnavailable`, never a possible orphan; and a block past either end of the known
 /// chain ends the answer before it.
 #[test]
@@ -195,7 +195,7 @@ fn an_unknown_chain_serves_no_block() {
     assert_eq!(keys(&served), [(11, 1)]);
 }
 
-/// The column server never claims a slot before the first block of the reference's chain it
+/// The column server never claims a slot before the first block of the canonical chain it
 /// knows above the store's finalized slot: a range from there would be refused. Once finality
 /// covers those slots, the store serves them without the chain.
 #[test]
@@ -252,7 +252,7 @@ fn the_last_known_chain_bounds_the_claim_while_the_chain_is_unknown() {
     assert_eq!(canonical.known_from(), Some(11));
 }
 
-/// Before the first view of the reference's chain (a start with the event stream down), no
+/// Before the first view of the canonical chain (a start without an anchor), no
 /// stored block above the finalized slot has a known place: a store with nothing finalized
 /// claims nothing it holds, and a range from what it claims is never refused. Once finality
 /// covers its first blocks, it claims them.
@@ -288,7 +288,7 @@ fn before_the_first_view_nothing_unfinalized_is_claimed() {
 }
 
 /// Every block at or below the store's finalized slot is on the finalized chain: those blocks
-/// are served while the reference's chain is not known, and the answer ends before the first
+/// are served while the canonical chain is not known, and the answer ends before the first
 /// block above it.
 #[test]
 fn finalized_blocks_are_served_without_the_chain() {
@@ -563,7 +563,7 @@ fn a_pending_ancestors_slot_is_never_answered_as_empty() {
     );
 }
 
-/// A store no writer has migrated yet, read by a read-only reader (cl-store's, or a probe's
+/// A store no writer has migrated yet, read by a read-only reader (cl-store's, or a test's
 /// before its writer opened): a pending link stored without its target's slot names no slot, so
 /// every slot below its block may be the one the store lacks. A range below that block is
 /// `3: ResourceUnavailable`, never an empty success; from the block on, it is served.
@@ -1541,8 +1541,8 @@ fn a_status() -> pb::GetStatusResponse {
     }
 }
 
-/// `GetStatus` serves the Status source it is given (the probe's `StatusProvider`, its
-/// `earliest_available_slot` the column server's), `UNAVAILABLE` while the source has none,
+/// `GetStatus` serves the Status source it is given (`earliest_available_slot` is the column
+/// server's), `UNAVAILABLE` while the source has none,
 /// and is the stub (`UNIMPLEMENTED`) without a source.
 #[tokio::test]
 async fn get_status_serves_the_status_source() {

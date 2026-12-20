@@ -181,6 +181,8 @@ That is 9 families on the probe scrape: 4 counters and 5 gauges.
 It encodes that registry to read `probe_column_dropped_total` for its report.
 It does not open a second `/metrics` listener.
 
+Update 2026-12-20: #1503 deleted probe mode, its families, and the `serve` command of `crates/tools/devnet-probe`.
+
 Families that exist and are not on a production `/metrics` response:
 
 `crates/bn/cl-verify` registers two gauges, `verify_pubkey_feed_lag_epochs` and `verify_pubkey_feed_lag_alert`, on a private registry.

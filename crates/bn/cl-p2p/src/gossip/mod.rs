@@ -8,7 +8,7 @@
 //! - [`ignore_all`]: [`IgnoreAll`], the behaviour that wraps gossipsub, reports IGNORE for each
 //!   message, or its verdict, and exposes no way to publish, with an optional bounded
 //!   [`CaptureTap`].
-//! - [`topics`]: [`TopicList`], the configured topic names (`ops/probe/gossip-topics.toml`),
+//! - [`topics`]: [`TopicList`], the configured topic names (`gossip-topics.toml`),
 //!   each loaded through `GossipTopic::parse`, and their [`ByteBudget`].
 //!
 //! The swarm takes it through [`crate::transport::build_swarm_with_gossip`]. gossipsub's own

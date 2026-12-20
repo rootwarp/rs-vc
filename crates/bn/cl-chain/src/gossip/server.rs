@@ -11,7 +11,7 @@
 //!    no message of the batch is validated.
 //! 3. **The verdicts.** One [`pb::GossipVerdict`] per message, in order, each stamped with the
 //!    fence of its message ([`FencedRequest::result_fences`]). A `Judge` gives them: the
-//!    [`Dispatch`], or the column hand-off of probe mode ([`crate::probe::service::validate`]).
+//!    [`Dispatch`].
 //!    The next batch is read after them.
 //!
 //! The stream ends with `UNAVAILABLE` when cl-chain stops, as `WatchSubscriptions` does, and ends

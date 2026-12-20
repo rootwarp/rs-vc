@@ -1161,7 +1161,6 @@ name = "cl-chain"
 version = "0.9.0"
 dependencies = [
  "blst",
- "bytes",
  "cl-chain",
  "cl-chain-columns",
  "cl-discv5",
@@ -1177,10 +1176,6 @@ dependencies = [
  "fork-choice",
  "gossip-validation",
  "hex",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
  "ipc",
  "libmdbx",
  "milhouse",
@@ -2089,7 +2084,6 @@ dependencies = [
  "consensus-types",
  "devnet-probe",
  "ethereum_ssz",
- "ethswarm-proto",
  "futures",
  "hex",
  "ipc",
@@ -2103,10 +2097,8 @@ dependencies = [
  "tempfile",
  "testkit",
  "tokio",
- "tokio-stream",
  "tonic",
  "tracing",
- "tree_hash",
 ]
 
 [[package]]

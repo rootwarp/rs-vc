@@ -1,4 +1,4 @@
-//! `cl-discv5` binary: discv5 peer discovery as `ops/probe/ethswarm-discv5.service` runs it. It
+//! `cl-discv5` binary: discv5 peer discovery as `ethswarm-discv5.service` (`cl-node units`) runs it. It
 //! takes no argument, reads `/etc/ethswarm/cl-discv5.toml` and loads its node key only from the
 //! systemd credential `$CREDENTIALS_DIRECTORY/nodekey`, never as root (`node_key`). See
 //! [`cl_discv5::process`] for the config and the exit codes.

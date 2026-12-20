@@ -9,7 +9,7 @@
 //!   `SetBannedNodes` on the running discv5, for cl-p2p.
 //! - [`subnet_query`]: `FindPeers`' query (attestation and sync-committee subnets, custody
 //!   columns), its ranking, the bound on its lookups and its per-slot cache.
-//! - [`process`]: the `cl-discv5` process that `ops/probe/ethswarm-discv5.service` runs.
+//! - [`process`]: the `cl-discv5` process that `ethswarm-discv5.service` (`cl-node units`) runs.
 //!
 //! [`Discv5Stub`] is the stub of the whole package: every RPC runs the `ipc` contract layer
 //! first (hello negotiation, frame discipline, `seq`, envelope type and digest checks) and then

@@ -1,4 +1,4 @@
-//! The `cl-p2p` process: what `ops/probe/ethswarm-p2p.service` runs.
+//! The `cl-p2p` process: what `ethswarm-p2p.service` (`cl-node units`) runs.
 //!
 //! The unit passes no argument. The binary reads `/etc/ethswarm/cl-p2p.toml` ([`CONFIG_PATH`])
 //! through the owner walk (`svc_runtime::Config::load_root_owned`), loads the node key from its
@@ -62,15 +62,15 @@
 //! is left of `drain_timeout_ms` from the signal, 5 s at least. A task that finds a fault of
 //! the run stops the process the same way, with that fault's exit code.
 //!
-//! Exit codes, which `RestartPreventExitStatus=1 2 64` reads: 0 a clean stop; 1 a refused
+//! Exit codes (the unit starts the process again after each but 0): 0 a clean stop; 1 a refused
 //! credential or a start that a restart cannot fix (the swarm, the socket's bind, an ACL of
 //! unserved methods, a cl-chain or cl-store server of another user); 2 a refused config, custody
 //! columns that are not our key's (at the start or later), or a cl-discv5 record of another
 //! `cgc`; 64 an argument; 69 cl-chain or a configured cl-store (its directory included) not
 //! there within `chain_wait_ms`, or a
-//! clock before genesis (restarted); 70 a fault of the run that a restart can fix, such as a
+//! clock before genesis; 70 a fault of the run that a restart can fix, such as a
 //! topic set that cannot follow the fork digests, or a `state_dir` that cannot be read
-//! or written (restarted); 71 no log writer (restarted).
+//! or written; 71 no log writer.
 
 pub mod backoff;
 pub mod bans;

@@ -256,7 +256,6 @@ PARALLEL = {
     "scripts": {
         "ops/ref-node/tests/ref-node.test.sh",
         "ops/collector/tests/collector-unit.test.sh",
-        "ops/probe/tests/probe-units.test.sh",
         "ops/tests/early-exit-guard.test.sh",
         "testing/kurtosis/tests/check-devnet.test.sh",
         "testing/kurtosis/tests/run-pair.test.sh",
@@ -266,7 +265,7 @@ PARALLEL = {
     "fuzz-build": {
         f"scripts/tests/{kind}-{gate}.test.sh"
         for kind in ("run", "check")
-        for gate in ("m2a-gate", "gate1", "gate2a", "gate2b")
+        for gate in ("m2a-gate", "gate1", "gate2a")
     }
     | {
         "scripts/tests/prefilter-gate.test.sh",

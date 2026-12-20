@@ -5,9 +5,8 @@
 //! `seq_number` of that record. From [`NodeCustody::write`] on, each change goes to the disk before peers
 //! are told. So a restart takes no `seq_number` back.
 //!
-//! A new data directory starts at 0. So does the first start on the data directory of probe mode: the
-//! record of the probe is in another env, which node mode does not read. Peers that hold a higher
-//! `seq_number` for this node ID ignore the new `attnets` until the number is above it.
+//! A new data directory starts at 0. Peers that hold a higher `seq_number` for this node ID ignore the
+//! new `attnets` until the number is above it.
 
 use crate::da::custody::{Advertise, Custody, CustodyError, CustodyStore, NoEnr};
 use crate::gossip::subscriptions::{Attnets, Backbone};
@@ -171,7 +170,7 @@ mod tests {
             ssz: block.as_ssz_bytes(),
         };
         let schedule = net.config().fork_schedule();
-        stamp_from_anchor::<Minimal>(&custody.writer, schedule, Some(&anchor)).unwrap();
+        stamp_from_anchor::<Minimal>(&custody.writer, schedule, &anchor).unwrap();
         custody.write(8).unwrap();
         assert_eq!(told(&custody, 0), (at(0), 1), "from no subnet to two");
         assert_eq!(told(&custody, 1), (at(0), 1));

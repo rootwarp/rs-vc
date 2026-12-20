@@ -11,6 +11,7 @@ use cl_discv5::server::{peer_id_text, DiscoveryServer, PeerFeed, PeerSource};
 use cl_discv5::service::ServiceError;
 use cl_discv5::subnet_query::Wanted;
 use cl_p2p::service::peers::{watch_peers, Candidate, Discv5Peer};
+use consensus_types::primitives::U256;
 use ipc::testkit::devnet::{devnet_config, devnet_hello, DEVNET_GENESIS};
 use ipc::Link;
 use libp2p::identity::Keypair;
@@ -54,7 +55,7 @@ fn the_peer_id_and_the_node_id_are_libp2ps_and_the_records() {
         );
         assert_eq!(
             cl_p2p::service::node_id(&key).unwrap(),
-            devnet_probe::serve::node_id(&key).unwrap()
+            U256::from_be_bytes(enr.node_id().raw())
         );
     }
 }

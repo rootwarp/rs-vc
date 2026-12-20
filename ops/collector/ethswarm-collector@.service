@@ -18,7 +18,7 @@
 # record Sepolia. The binary also refuses a node whose CONFIG_NAME (or, for Sepolia, genesis) is
 # not its network's.
 #
-# Same hardening as the probe units, plus loopback-only IP: the collector talks to the node's
+# Same hardening as the units of `cl-node units`, plus loopback-only IP: the collector talks to the node's
 # beacon API on 127.0.0.1 and to chronyd on 127.0.0.1:323, and to nothing else. Do not weaken a
 # line without saying why.
 [Unit]

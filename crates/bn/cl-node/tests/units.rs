@@ -44,7 +44,7 @@ const CALLERS: [(&str, &[&str]); 8] = [
     ("api", &[]),
 ];
 
-/// Vera's M4 hardening list, plus `ProcSubset=pid` and `UMask=0077` (the ops/probe block):
+/// Vera's M4 hardening list, plus `ProcSubset=pid` and `UMask=0077`:
 /// every unit, exactly these values, `SystemCallFilter` twice in this order.
 const HARDENING: [(&str, &str); 25] = [
     ("NoNewPrivileges", "yes"),

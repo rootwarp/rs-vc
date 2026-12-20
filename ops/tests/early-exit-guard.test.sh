@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016 # single-quoted $s are snippet text, written literally
 # Offline tests for the early-exit pipe guard (ops/tests/early-exit-guard.sh) that the collector
-# and probe suites run on themselves. Run: bash ops/tests/early-exit-guard.test.sh
+# suite runs on itself. Run: bash ops/tests/early-exit-guard.test.sh
 # Each snippet in early-exit-fixtures/flagged.txt holds exactly one pipe into a reader that can
 # exit before its input ends; the guard must report that one pipe, on the line its header names.
 # No snippet in early-exit-fixtures/clean.txt may be reported. A "#### " line starts a snippet

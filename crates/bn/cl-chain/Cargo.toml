@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "cl-chain: the ethswarm.chain.v1 service (stub: contract layer only, every RPC answers UNIMPLEMENTED)."
+description = "cl-chain: the ethswarm.chain.v1 service (state transition, fork choice, data availability and ePBS)."
 
 [lints]
 workspace = true
@@ -34,10 +34,9 @@ test = false
 ethswarm-proto = { workspace = true }
 ipc = { workspace = true }
 tonic = { workspace = true }
-# Probe mode's Status: compute_fork_digest at the wall-clock epoch of the pinned config.
+# The network: its fork schedule, and compute_fork_digest at the wall-clock epoch for our Status.
 network-config = { workspace = true }
-# The reference API's bounded timeout. The workspace tokio entry already enables `full`,
-# including `sync`, `net`, `rt`, and `time`.
+# The workspace tokio entry already enables `full`, including `sync`, `net`, `rt`, and `time`.
 tokio = { workspace = true }
 # The verify.v1 KZG client's request stream.
 tokio-stream = { workspace = true }
@@ -67,24 +66,17 @@ fork-choice = { workspace = true }
 # core, gossip: the gossip validation of each topic, and the `Seen` set. Pure, no I/O and no BLS; it
 # adds no crate to Cargo.lock.
 gossip-validation = { workspace = true }
-# probe::storage_contract: block roots of the reference node's blocks, the stored sidecar's SSZ.
+# Block and state roots, and the SSZ of what the store and the gossip hold.
 tree_hash = { workspace = true }
 ethereum_ssz = { workspace = true }
 # persist::state_snapshot: raw snappy of a post-state (the block encoding gossip uses, not framed).
 snap = { workspace = true }
 # persist::state_snapshot: WriteFlags for the states put. store-schema does not re-export them.
 libmdbx = { workspace = true }
-# The reference Beacon API client (probe::BeaconApi): hyper 1 over plain TCP to a loopback host,
-# the crates and versions testkit's collector and cl-sync already use. No new HTTP client crate.
-hyper = { workspace = true, features = ["client", "http1"] }
-hyper-util = { workspace = true }
-http = { workspace = true }
-http-body-util = { workspace = true }
-bytes = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = { workspace = true }
-# probe_column_dropped_total{reason}; the version cl-verify and cl-p2p use.
+# The metrics of /metrics; the version cl-verify and cl-p2p use.
 prometheus-client = { workspace = true }
 # persist::budget::Statvfs: the free space under the reserved floor. The workspace rustix
 # entry already enables `fs` and `process`.
@@ -108,7 +100,7 @@ svc-runtime = { workspace = true, features = ["testkit"] }
 # tests/service.rs sends SIGTERM to the child. The workspace rustix entry already enables
 # `process`.
 rustix = { workspace = true }
-# tests/probe_restart.rs pauses a column write before its commit and kills the process there.
+# tests/budget.rs and tests/da_invalid_kzg.rs open a column store with a stamp (`open_seeded`).
 cl-chain-columns = { workspace = true, features = ["test-hooks"] }
 # The workspace tokio entry already enables `full`. `test-util` is not in that set.
 tokio = { workspace = true, features = ["test-util"] }
@@ -116,8 +108,8 @@ tempfile = { workspace = true }
 # da::custody tests drive a real local ENR (re-signed, seq-bumped) through cl-discv5's `enr`.
 cl-discv5 = { workspace = true }
 p2p-wire = { workspace = true, features = ["testkit"] }
-# probe::tests: an in-process cl-verify (the pinned trusted setup through VerifyServer::new) that
-# the verify.v1 client talks to over a Unix socket. cl-verify links blst directly, never
+# An in-process cl-verify (the pinned trusted setup through VerifyServer::new) that the verify.v1
+# client talks to over a Unix socket. cl-verify links blst directly, never
 # crypto-bls (scripts/check-cl-chain-features.sh).
 cl-verify = { workspace = true }
 # tests/support/node.rs: the signatures of a block that the real cl-verify finds VALID.
@@ -131,8 +123,8 @@ proptest = { workspace = true }
 fork-choice = { workspace = true, features = ["testing"] }
 # The genesis state of the tests of `core::committees` (dev-only: scripts/check-stf-testing.sh).
 state-transition = { workspace = true, features = ["testing"] }
-# The reference-API fixture server (testkit::collector::testing::FixtureServer), and the
-# scriptable mock EL behind an in-process cl-engine (tests/envelope_import.rs).
+# The anchor of a pinned export (testkit::anchor), the scripted cl-p2p peers, and the scriptable
+# mock EL behind an in-process cl-engine (tests/envelope_import.rs).
 testkit = { workspace = true, features = ["test-support", "mock-el", "da-peers"] }
 cl-engine = { workspace = true, features = ["test-support"] }
 tokio-stream = { workspace = true, features = ["net"] }

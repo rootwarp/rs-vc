@@ -34,12 +34,12 @@
 //! 143/130). It exits 0 only if both providers report the same finalized checkpoint, agree on
 //! its block root and header, the block from A hashes to that root, its `state_root` is the
 //! headers', and the state from B hashes to that state root; otherwise with the codes above.
-//! It decodes by the mainnet preset, or by the minimal one with `--preset minimal` (a local
-//! devnet: the Kurtosis devnet's probe units add it in a devnet-only drop-in).
+//! It decodes by the mainnet preset, or by the minimal one with `--preset minimal` (the
+//! Kurtosis devnet's).
 //! The providers come from `--providers A,B` (two URLs) or from `--config`; one host, one
 //! domain or one resolved address behind both exits 2. The run log goes to stderr only
-//! (unless `--quiet`), naming both providers by origin. A probe unit runs it as
-//! `ExecStartPre=`, so the probe starts only on a two-provider match. `--help` is honoured
+//! (unless `--quiet`), naming both providers by origin. A unit can run it as
+//! `ExecStartPre=`, so its service starts only on a two-provider match. `--help` is honoured
 //! only as the whole command line: next to other arguments it is a usage error (64), so a
 //! hostile `--providers` value cannot turn the gate into a help page that exits 0.
 //!

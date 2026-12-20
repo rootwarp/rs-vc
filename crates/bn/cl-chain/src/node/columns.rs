@@ -158,7 +158,7 @@ impl Columns {
             }
         };
         let writer = &self.writer;
-        let stamp = stamp_from_anchor::<E>(writer, schedule, Some(&anchor))?;
+        let stamp = stamp_from_anchor::<E>(writer, schedule, &anchor)?;
         self.custody.write(stamp.finalized_slot)?;
         writer.budget().set(Kind::Columns, self.used);
         Ok(())

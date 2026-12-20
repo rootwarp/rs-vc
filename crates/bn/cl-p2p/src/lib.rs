@@ -1,7 +1,7 @@
-//! `cl-p2p`: the probe's libp2p side, and `ethswarm.p2p.v1` (outbound peer requests and peer
+//! `cl-p2p`: the node's libp2p side, and `ethswarm.p2p.v1` (outbound peer requests and peer
 //! scoring).
 //!
-//! [`service`] is the `cl-p2p` process that `ops/probe/ethswarm-p2p.service` runs: the swarm,
+//! [`service`] is the `cl-p2p` process that `ethswarm-p2p.service` runs: the swarm,
 //! cl-chain's Status, columns and custody subscriptions over its socket, cl-discv5's peers, the
 //! Goodbye ledger's feed and `/metrics`. [`service::network::NetworkServer`] serves
 //! `ethswarm.p2p.v1` on its socket: `RequestDataColumnsByRoot`, `RequestBlocksByRoot`,

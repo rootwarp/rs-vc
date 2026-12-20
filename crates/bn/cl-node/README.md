@@ -52,7 +52,7 @@ Every unit also has: `Type=notify`, `NotifyAccess=main`, `TimeoutStartSec=90s`,
 `RestartPreventExitStatus=2 64`), `RuntimeDirectory=ethswarm/cl-<svc>`
 with `RuntimeDirectoryMode=0750`, `StateDirectoryMode=0700` where it has state (0710 for cl-chain),
 `PartOf=` and
-`[Install] WantedBy=ethswarm.target`, and the ops/probe hardening block: `UMask=0077`,
+`[Install] WantedBy=ethswarm.target`, and the hardening block: `UMask=0077`,
 `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`,
 `PrivateDevices=yes`, empty `CapabilityBoundingSet=` and `AmbientCapabilities=`,
 `RestrictNamespaces=yes`, `RestrictRealtime=yes`, `RestrictSUIDSGID=yes`, `LockPersonality=yes`,
@@ -76,7 +76,7 @@ one `Wants=` per service, in start order, and `WantedBy=multi-user.target`.
   stays loopback only until the [5.1] (#79) fetch runs inside it (outbound HTTPS, #283; the TODO
   on `SYNC_LOOPBACK_ONLY` in `src/units.rs`).
 - **AF_NETLINK for cl-p2p** only: libp2p-tcp watches the interfaces (if-watch) through a netlink
-  route socket for its wildcard listen (as in ops/probe).
+  route socket for its wildcard listen.
 - **Timeouts.** 90 s to start covers cl-chain's 30 s wait for cl-verify and opening its store;
   30 s to stop covers svc-runtime's 10 s drain and cl-verify's pubkey snapshot flush.
   `RestartSec=5s` stays under systemd's default start limit, so a crash loop keeps retrying.
@@ -89,7 +89,7 @@ one `Wants=` per service, in start order, and `WantedBy=multi-user.target`.
   systemd sets the runtime and state directory modes, so nothing needs 0007. The store env's
   directory is in a group of its own, see below.
 - **StateDirectory** only where ARCH lists state (chain, verify, p2p, discv5, sync), 0700,
-  named `ethswarm-<svc>` as in ops/probe (cl-chain's default data and columns dirs are under it).
+  named `ethswarm-<svc>` (cl-chain's default data and columns dirs are under it).
 - **cl-store reads cl-chain's two envs.** `/var/lib/ethswarm-chain` is 0710, so its group can pass to
   `store/` and cannot list the directory. `store/` is 0750 in the group `ethswarm-chain-store`, which
   only cl-chain and cl-store are in. The files in it stay in `ethswarm-chain`, and cl-store is in that
@@ -122,7 +122,7 @@ one `Wants=` per service, in start order, and `WantedBy=multi-user.target`.
 - **After= only, PartOf= the target.** cl-chain is `After=` cl-verify and cl-engine; cl-store,
   cl-discv5, cl-p2p, cl-sync and cl-api are `After=` cl-chain. No `Requires=`/`BindsTo=`: one
   service's failure never stops another; stopping or restarting `ethswarm.target` reaches all.
-- **ProcSubset=pid** is not in Vera's list but is in the ops/probe block the issue asked for.
+- **ProcSubset=pid** is not in Vera's list but is in the block the issue asked for.
 
 `crates/bn/cl-node/tests/units-verify.test.sh` runs `systemd-analyze verify` on both profiles and
 fails on any diagnostic (verify exits 0 on lines it ignores). Under systemd as PID 1 it also runs
@@ -223,9 +223,7 @@ the command lines, the exit status and the port table against the real programs.
 ## Deferred
 
 - #281 (blocked on the service mains): `starts_all_eight` against the real binaries, with the
-  Hello/`GetHealth` readiness check and a clean SIGTERM stop; also notes the ops/probe units'
-  limits (p2p `MemoryMax=7G`, the anchor `ExecStartPre=`) against ARCH §9. The generated units
-  leave ops/probe alone.
+  Hello/`GetHealth` readiness check and a clean SIGTERM stop.
 - #84: the Kurtosis run logs (reaching head through `cl-node launch`).
 - Per-service config wiring: `ExecStart=` arguments (cl-verify's flags), config files, and
   `STATE_DIRECTORY` in launch mode.

@@ -22,19 +22,14 @@ test-support = ["testkit/test-support", "cl-p2p/testkit"]
 
 [dependencies]
 # The probe swarm, its req/resp and range requester (cl-p2p), our discv5 (cl-discv5) and the
-# network and probe mode of cl-chain meet here: cl-p2p links neither discv5 nor cl-chain
+# network of cl-chain meet here: cl-p2p links neither discv5 nor cl-chain
 # (scripts/check-m2a-deps.sh), and testkit, which cl-chain's tests use, links neither.
 cl-p2p = { workspace = true }
 cl-discv5 = { workspace = true }
 cl-chain = { workspace = true }
-# serve: probe mode's column store, and cl-chain's chain.v1 socket (ipc's bind, connector and
-# method ACL) that cl-p2p's column responders call; the versions cl-chain and cl-p2p use.
+# answers: the column store of the node, opened read-only.
 cl-chain-columns = { workspace = true }
 ipc = { workspace = true }
-ethswarm-proto = { workspace = true }
-tonic = { workspace = true }
-# Unix streams for the column responders. The workspace entry has no `net` feature.
-tokio-stream = { workspace = true, features = ["net"] }
 ethereum_ssz = { workspace = true }
 # The beacon API client (collector's HTTP/1.1 GET, the loopback URL rule).
 testkit = { workspace = true }
@@ -55,17 +50,17 @@ hex = { workspace = true }
 
 [dev-dependencies]
 devnet-probe = { path = ".", features = ["test-support"] }
+# test-hooks: tests/answers.rs opens its store stamped (`ColumnWriter::open_seeded`).
+cl-chain-columns = { workspace = true, features = ["test-hooks"] }
 # The fixture devnet's helpers (ipc::testkit::devnet): network files written with mode 0644.
 ipc = { workspace = true, features = ["testkit"] }
 # The stand-in reference CL that serves blocks: cl-p2p's scripted loopback peer.
 cl-p2p = { workspace = true, features = ["testkit"] }
 p2p-wire = { workspace = true, features = ["testkit"] }
 testkit = { workspace = true, features = ["test-support"] }
-tree_hash = { workspace = true }
+# tests/discovery_feed.rs: the socket of cl-discv5.
+tonic = { workspace = true }
 tempfile = { workspace = true }
-# tests/chain_service.rs: temp directories with no symlink on their path (owned::testkit), for
-# the column store's parent check.
-svc-runtime = { workspace = true, features = ["testkit"] }
 # The stalled-stderr test fills a pipe without blocking (`fcntl` O_NONBLOCK).
 # The workspace entry already enables `fs` and `process`.
 rustix = { workspace = true }

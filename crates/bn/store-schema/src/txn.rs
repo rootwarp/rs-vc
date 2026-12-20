@@ -288,7 +288,7 @@ pub enum Update {
     ///
     /// Before the first stamp there is nothing to carry: the commit is refused
     /// ([`Error::CarryBeforeFirstStamp`]) whatever the transaction wrote, a row of any table or
-    /// none, and writes nothing. A store's first commit with data is a `New` (probe mode's from
+    /// none, and writes nothing. A store's first commit with data is a `New` (cl-chain's from
     /// its anchor); only the writer's open commits before it, through its own path.
     Carry,
 }

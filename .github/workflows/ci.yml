@@ -838,22 +838,21 @@ jobs:
           shellcheck testing/fetch-vectors.sh testing/generated-vectors.sh
           shellcheck scripts/check-kurtosis-pins.sh
           shellcheck -x ops/ref-node/preflight.sh ops/ref-node/setup.sh ops/ref-node/collect-run-log.sh ops/ref-node/lib/common.sh
-          shellcheck -x ops/ref-node/tests/ref-node.test.sh ops/collector/tests/collector-unit.test.sh ops/probe/tests/probe-units.test.sh
+          shellcheck -x ops/ref-node/tests/ref-node.test.sh ops/collector/tests/collector-unit.test.sh
           shellcheck -x ops/tests/early-exit-guard.sh ops/tests/early-exit-guard.test.sh
-          shellcheck -x testing/kurtosis/check-devnet.sh testing/kurtosis/run-pair.sh testing/kurtosis/run-units.sh testing/kurtosis/stop-killed-run.sh testing/kurtosis/lib/jobs.sh
-          shellcheck testing/kurtosis/tests/check-devnet.test.sh testing/kurtosis/tests/run-pair.test.sh testing/kurtosis/tests/run-units.test.sh
+          shellcheck -x testing/kurtosis/check-devnet.sh testing/kurtosis/run-pair.sh testing/kurtosis/stop-killed-run.sh
+          shellcheck testing/kurtosis/tests/check-devnet.test.sh testing/kurtosis/tests/run-pair.test.sh
 
-      # The reference node (Sepolia, Hoodi), the arrival collector, the probe
-      # units, the early-exit pipe guard, the Kurtosis devnet checker and pair
-      # runner, and the double-build comparison. All are offline with stub
-      # commands, and each has its own temporary directory.
+      # The reference node (Sepolia, Hoodi), the arrival collector, the early-exit
+      # pipe guard, the Kurtosis devnet checker and pair runner, and the
+      # double-build comparison. All are offline with stub commands, and each has
+      # its own temporary directory.
       - name: Ops, Kurtosis devnet and double-build suites (offline, stub commands)
         run: >-
           bash scripts/run-parallel.sh 4
           ops/ref-node/tests/ref-node.test.sh
           testing/kurtosis/tests/run-pair.test.sh
           testing/kurtosis/tests/check-devnet.test.sh
-          ops/probe/tests/probe-units.test.sh
           ops/collector/tests/collector-unit.test.sh
           ops/tests/early-exit-guard.test.sh
           scripts/tests/compare-build-artifacts.test.sh
@@ -864,11 +863,10 @@ jobs:
         run: uv run --with pytest==9.1.1 --with pytest-socket==0.8.1 --with pytest-xdist==3.8.0 --with pyyaml==6.0.3 pytest scripts/tests/ -q -n 4
 
   # ubuntu-24.04 boots systemd, so systemd-analyze verify runs on the host.
-  # run-units stubs kurtosis, docker, curl, and the clock. The pin check and
-  # cl-node's units-verify script need the stable toolchain. A host without
+  # The pin check and cl-node's units-verify script need the stable toolchain. A host without
   # systemd-analyze skips units-verify unless ETHSWARM_REQUIRE_SYSTEMD_ANALYZE=1.
   kurtosis-units:
-    name: Kurtosis devnet probe units under systemd (offline)
+    name: Kurtosis image pins and cl-node units (offline)
     needs: changes
     if: "needs.changes.outputs.level == 'full'"
     runs-on: ubuntu-24.04
@@ -877,9 +875,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: The units runner (offline, stub kurtosis, docker, curl and clock)
-        run: bash testing/kurtosis/tests/run-units.test.sh
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -1274,11 +1269,9 @@ jobs:
           scripts/tests/check-m2a-gate.test.sh
           scripts/tests/check-gate1.test.sh
           scripts/tests/check-gate2a.test.sh
-          scripts/tests/check-gate2b.test.sh
           scripts/tests/run-m2a-gate.test.sh
           scripts/tests/run-gate1.test.sh
           scripts/tests/run-gate2a.test.sh
-          scripts/tests/run-gate2b.test.sh
           scripts/tests/prefilter-gate.test.sh
           scripts/tests/requests-gate.test.sh
           scripts/tests/store-gate.test.sh

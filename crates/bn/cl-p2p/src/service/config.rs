@@ -10,7 +10,7 @@
 //! store_socket = "/run/ethswarm/cl-store/cl-store.sock"  # optional, with store_uid
 //! store_uid = 994                                        # the UID of ethswarm-store
 //! serve_envelopes = false                                # optional: needs store_socket
-//! validate_gossip = false                                # optional: needs a cl-chain in node mode
+//! validate_gossip = false                                # optional: cl-chain gives the verdicts
 //! gossip_topics = "/etc/ethswarm/gossip-topics.toml"     # optional, this default
 //! state_dir = "/var/lib/ethswarm-p2p"                    # optional, this default
 //! target_peers = 32                                      # optional: 1 to 32, our dials
@@ -31,7 +31,7 @@
 //!
 //! - **`gossip_topics`** is read as the config file is: only if root owns it and its path, and
 //!   the service user can write none of them (`svc_runtime::owned`). It is
-//!   `ops/probe/gossip-topics.toml` ([`TopicList`]).
+//!   `gossip-topics.toml` of this crate ([`TopicList`]).
 //! - **`state_dir`** is a directory that only this service writes: the unit's `StateDirectory`. It
 //!   keeps the ban list ([`crate::peers::bans::BANS_FILE`]).
 //! - **`static_peers`** are `/ip4|ip6/<addr>/tcp/<port>/p2p/<peer id>` ([`PinnedPeer`]): the
@@ -42,16 +42,16 @@
 //!   finalized blocks and cl-chain's above them ([`crate::rpc::blocks`]), and BeaconBlocksByHead
 //!   v1 from cl-store's parent walk ([`crate::rpc::blocks_head`]); without them
 //!   cl-p2p does not listen for BlocksByRange, and every BlocksByHead request is an empty
-//!   success. The probe units leave them out: probe mode stores only its anchor block.
+//!   success.
 //! - **`serve_envelopes`**: serves ExecutionPayloadEnvelopesByRange v1
 //!   ([`crate::rpc::envelopes_range`]) and ExecutionPayloadEnvelopesByRoot v1
 //!   ([`crate::rpc::envelopes_root`]). Set it only when cl-store and cl-chain serve their envelope
 //!   calls to cl-p2p. When it is off, cl-p2p listens for neither protocol and makes no such call.
 //! - **`validate_gossip`**: cl-chain validates every gossip message, and gossipsub forwards what it
 //!   ACCEPTs and lowers the score of a peer for what it REJECTs
-//!   ([`crate::service::validate::lanes`]). Set it only with a cl-chain in node mode, and name
-//!   every topic of the node in `gossip_topics`. When it is off, every message is IGNORE and none
-//!   is forwarded, as the probe needs.
+//!   ([`crate::service::validate::lanes`]). With it, name every topic of the node in
+//!   `gossip_topics`. When it is off, every message is IGNORE and none
+//!   is forwarded.
 //! - **`mode`** is the IP rule of the candidates' addresses (`p2p_wire::ip::ip_rule`), the
 //!   rule of cl-discv5's `mode`: give both the same value. The static peers do not obey it.
 //! - **`asn_table`** and **`asn_table_sha256`** (both or neither): the pinned prefix-to-AS file
@@ -385,7 +385,7 @@ mod tests {
     use crate::behaviour::ConnectionCaps;
     use svc_runtime::owned::testkit::{config_root, write_read_only, Sealed};
 
-    const TOPICS: &str = include_str!("../../../../../ops/probe/gossip-topics.toml");
+    const TOPICS: &str = include_str!("../../gossip-topics.toml");
 
     fn me() -> u32 {
         rustix::process::geteuid().as_raw()
@@ -442,7 +442,7 @@ mod tests {
         assert_eq!(s.chain_wait, DEFAULT_CHAIN_WAIT);
         assert_eq!(s.goodbye_ledger, GoodbyeLedgerConfig::default());
         assert_eq!(s.score_thresholds, ScoreThresholds::default());
-        assert_eq!(s.topics.kinds().len(), 11);
+        assert_eq!(s.topics.kinds().len(), 7);
         assert_eq!(s.state_dir, Path::new(DEFAULT_STATE_DIR));
         assert_eq!(s.mode, NetworkMode::Public);
         assert_eq!(s.asn_table, None);

@@ -1,5 +1,5 @@
-//! [`TopicList`]: the probe's configured gossip topics, a TOML file of topic names
-//! (`ops/probe/gossip-topics.toml`), so capture topics and custody column subnets are added
+//! [`TopicList`]: the configured gossip topics, a TOML file of topic names (`gossip-topics.toml` of
+//! this crate is the one for Sepolia), so capture topics and custody column subnets are added
 //! without code.
 //!
 //! ```toml
@@ -137,10 +137,10 @@ mod tests {
     use libp2p::gossipsub::{TopicHash, TopicSubscriptionFilter as _};
     use network_config::{ChainConfig, Network};
 
-    /// The probe's configured topic list, as shipped.
-    const SHIPPED: &str = include_str!("../../../../../ops/probe/gossip-topics.toml");
+    /// The topic list of the node, as shipped.
+    const SHIPPED: &str = include_str!("../../gossip-topics.toml");
 
-    /// The probe's caps on Sepolia: each digest of the schedule held to its own fork and blob
+    /// The caps on Sepolia: each digest of the schedule held to its own fork and blob
     /// limit.
     fn sepolia_caps() -> TopicCaps {
         let config = ChainConfig::load(Network::Sepolia).unwrap();
@@ -148,32 +148,17 @@ mod tests {
         TopicCaps::from_config::<Mainnet>(&config, &gvr)
     }
 
-    /// The shipped list holds the exit-14 topics, every name loads through
-    /// `GossipTopic::parse`, and under two fork digests the whitelist, the 418-per-RPC cap and
-    /// the control-message bound still hold.
+    /// Every name of the shipped list loads through `GossipTopic::parse`, none is a subnet, and
+    /// under two fork digests the whitelist, the 418-per-RPC cap and the control-message bound
+    /// still hold. `tests/gossip_config.rs` compares the names with the topics of cl-chain.
     #[test]
-    fn the_shipped_probe_topics_load_and_fit_the_bounds() {
+    fn the_shipped_topics_load_and_fit_the_bounds() {
         let list = TopicList::parse(SHIPPED).unwrap();
-        for kind in [
-            GossipKind::BeaconBlock,
-            GossipKind::ExecutionPayloadBid,
-            GossipKind::ExecutionPayload,
-            GossipKind::PayloadAttestationMessage,
-            GossipKind::BeaconAggregateAndProof,
-        ] {
-            assert!(list.kinds().contains(&kind), "{kind}");
-        }
-        let attestations = list
-            .kinds()
-            .iter()
-            .filter(|k| matches!(k, GossipKind::BeaconAttestation { .. }))
-            .count();
-        let columns = list
-            .kinds()
-            .iter()
-            .filter(|k| matches!(k, GossipKind::DataColumnSidecar { .. }))
-            .count();
-        assert_eq!((attestations, columns), (2, 4));
+        assert_eq!(list.kinds().len(), 7);
+        assert!(!list.kinds().iter().any(|k| matches!(
+            k,
+            GossipKind::BeaconAttestation { .. } | GossipKind::DataColumnSidecar { .. }
+        )));
 
         // Fulu's and Gloas's digests at once, as around a fork.
         let digests = [[0xaa, 0xbb, 0xcc, 0x01], [0xaa, 0xbb, 0xcc, 0x02]];
@@ -184,10 +169,9 @@ mod tests {
         let config = GossipConfig::new(topics.clone(), sepolia_caps(), seen_ttl(12_000, 32));
         let set = config.topic_set().unwrap();
         assert_eq!(set.len(), topics.len());
-        // The whitelist adds every column subnet of both digests; the 4 listed ones are among
-        // them.
+        // The whitelist adds every column subnet of both digests.
         let whitelist = config.whitelist().unwrap();
-        assert_eq!(whitelist.len(), 2 * (list.kinds().len() - columns + 128));
+        assert_eq!(whitelist.len(), 2 * (list.kinds().len() + 128));
         assert_eq!(whitelist.len(), 270);
         assert!(whitelist.len() <= MAX_TOPICS);
         let mut filter = config.subscription_filter(&whitelist);
@@ -204,7 +188,7 @@ mod tests {
             "/eth2/aabbcc02/data_column_sidecar_5/ssz_snappy"
         )));
         for other in [
-            "/eth2/aabbcc01/voluntary_exit/ssz_snappy",
+            "/eth2/aabbcc01/execution_payload_bid/ssz_snappy",
             "/eth2/aabbcc01/beacon_attestation_63/ssz_snappy",
             "/eth2/aabbcc03/beacon_block/ssz_snappy",
         ] {
@@ -221,15 +205,15 @@ mod tests {
         assert_eq!(three, topics);
     }
 
-    /// The byte budget of the shipped list on Sepolia (21 blobs at most), as its comments
-    /// record it.
+    /// The byte budget of the shipped list and of the subnets on Sepolia (21 blobs at most), as
+    /// the comments of the file record it.
     #[test]
-    fn the_shipped_probe_topics_byte_budget_is_recorded() {
+    fn the_shipped_topics_byte_budget_is_recorded() {
         let budget = TopicList::parse(SHIPPED)
             .unwrap()
             .byte_budget(&sepolia_caps());
         let caps = sepolia_caps();
-        assert_eq!(budget.per_topic.len(), 11);
+        assert_eq!(budget.per_topic.len(), 7);
         assert_eq!(
             budget.largest,
             caps.cap(GossipKind::BeaconBlock)
@@ -237,6 +221,13 @@ mod tests {
         );
         for (kind, cap) in &budget.per_topic {
             assert_eq!(*cap, caps.cap(*kind), "{kind}");
+        }
+        let subnets = [
+            GossipKind::BeaconAttestation { subnet_id: 0 },
+            GossipKind::DataColumnSidecar { subnet_id: 0 },
+        ];
+        let subnets = subnets.map(|kind| (kind, caps.cap(kind)));
+        for (kind, cap) in budget.per_topic.iter().chain(&subnets) {
             let name = match kind {
                 GossipKind::BeaconAttestation { .. } => "beacon_attestation_{subnet_id}".into(),
                 GossipKind::DataColumnSidecar { .. } => "data_column_sidecar_{subnet_id}".into(),
@@ -247,7 +238,10 @@ mod tests {
         }
         for line in [
             format!("# largest message: {} bytes", budget.largest),
-            format!("# one message of every topic: {} bytes", budget.one_of_each),
+            format!(
+                "# one message of every topic of this list: {} bytes",
+                budget.one_of_each
+            ),
         ] {
             assert!(SHIPPED.contains(&line), "the file does not record {line:?}");
         }
@@ -284,14 +278,17 @@ mod tests {
                     "execution_payload_bid",
                     "execution_payload",
                     "payload_attestation_message",
+                    "voluntary_exit",
+                    "proposer_slashing",
+                    "attester_slashing",
                 ]
                 .map(|n| format!("\"{n}\"")),
             )
             .collect();
-        // Every topic p2p-wire handles: 197, within one digest's 209.
+        // Every topic p2p-wire handles: 200, within one digest's 209.
         let all = TopicList::parse(&format!("topics = [{}]", many.join(","))).unwrap();
-        assert_eq!(all.kinds().len(), 197);
-        assert_eq!(all.byte_budget(&sepolia_caps()).per_topic.len(), 197);
+        assert_eq!(all.kinds().len(), 200);
+        assert_eq!(all.byte_budget(&sepolia_caps()).per_topic.len(), 200);
         let budget = TopicList { kinds: vec![] }.byte_budget(&sepolia_caps());
         assert_eq!((budget.largest, budget.one_of_each), (0, 0));
     }

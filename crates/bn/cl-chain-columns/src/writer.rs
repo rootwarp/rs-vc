@@ -481,8 +481,8 @@ impl ColumnWriter {
     /// [`Branch::Finalized`] is never refused, but it is charged until the watermark passes it.
     /// A transaction the budget ignores is [`Error::OverBudget`] and writes nothing. Only a
     /// caller that has established the block is on the canonical chain passes
-    /// [`Branch::Canonical`]; columns of a block not known to be canonical, such as probe
-    /// ingest's and peer-fed ones, go on [`Branch::Side`], which the other write methods use.
+    /// [`Branch::Canonical`]; columns of a block not known to be canonical go on
+    /// [`Branch::Side`], which the other write methods use.
     pub fn write_block_columns_on(
         &self,
         slot: u64,

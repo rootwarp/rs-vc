@@ -22,8 +22,7 @@
 //!   ([`FloorWatcher::before_write`]). Below the reserved floor the [`ImportGate`] closes:
 //!   import stops, finalized serving (cl-store, read-only) goes on. It opens again once free
 //!   space is the hysteresis above the floor. `statvfs` is behind [`FsStats`], so tests use a
-//!   fake. Node mode runs one ([`crate::node`]). Probe mode has none, so there no floor binds and
-//!   no floor metric is exported.
+//!   fake. The node runs one ([`crate::node`]).
 //! - **Envelopes** ([`keep_envelope`]): every unfinalized one is kept, a finalized one inside
 //!   `[max(GLOAS_FORK_EPOCH, current - compute_min_epochs_for_block_requests()), current]`; older
 //!   ones are prunable, the anchor's never ([`crate::persist::envelopes`]).

@@ -9,7 +9,7 @@ use crate::m2a_session::NodeKey;
 use node_key::CredentialError;
 use std::ffi::OsStr;
 
-/// The probe unit this service runs as (`ops/probe/ethswarm-p2p.service`): a root-owned,
+/// The unit this service runs as (`cl-node units`): a root-owned,
 /// ACL-granted credential is accepted only from `/run/credentials/<UNIT>`.
 pub const UNIT: &str = "ethswarm-p2p.service";
 

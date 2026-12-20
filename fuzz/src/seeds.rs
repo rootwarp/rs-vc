@@ -12,14 +12,13 @@
 //! directions (the column protocols' sidecars of both forks, the payload envelopes and their
 //! requests among them); the gossip and ENR seeds are in [`gossip`] and [`record`], the gate-2a
 //! column seeds (sidecars over gossip and req/resp, the two column requests) in [`columns`],
-//! the gate-2b `column_contract` operation sequences in [`contract`], the `responder` requests in
+//! the `responder` requests in
 //! [`responder`], the `api_params` requests in [`params`] and the `store_values` rows in [`store`].
 //!
 //! Everything here is deterministic, so `tests/corpus.rs` can check the committed corpus is
 //! exactly what this module builds.
 
 mod columns;
-mod contract;
 mod gossip;
 mod params;
 mod record;
@@ -117,7 +116,6 @@ pub fn all(vector_blocks: &[VectorBlock]) -> Vec<Seed> {
     gossip::all(&mut seeds, vector_blocks);
     record::all(&mut seeds);
     columns::all(&mut seeds);
-    contract::all(&mut seeds);
     responder::all(&mut seeds);
     params::all(&mut seeds);
     store::all(&mut seeds);

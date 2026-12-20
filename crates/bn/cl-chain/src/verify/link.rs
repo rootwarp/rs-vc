@@ -1,5 +1,5 @@
 //! cl-chain's link to cl-verify: its socket, whose directory other users cannot change
-//! ([`check_verify_socket_dir`]) and whose server must run as cl-verify's UID ([`connect_verify`]), and
+//! ([`verify_dir_state`]) and whose server must run as cl-verify's UID ([`connect_verify`]), and
 //! the KZG client on it ([`verify_client`]).
 
 use crate::network::ChainNetwork;
@@ -25,22 +25,6 @@ pub fn verify_client(net: &ChainNetwork, channel: tonic::transport::Channel) -> 
     KzgClient::network(VerifyServiceClient::new(channel), Arc::clone(net.hello()))
 }
 
-/// Refuses a verify socket whose directory other users could change, or the way to it
-/// ([`ipc::uds::open_closed_dir`], as for the socket root and the store's parent): walked from
-/// `/` without following a symlink, it and every directory above it must be owned by `uid`
-/// (cl-verify's user) or root, and not group or world writable unless sticky. The directory
-/// itself must be writable only by its owner, also when it is sticky, as the socket root.
-/// Otherwise another user could put a socket of their own in its place. The connector refuses a
-/// server of another user anyway, so such a socket could only stop the run. A relative
-/// `socket` is taken from the working directory.
-///
-/// # Errors
-///
-/// The directory is not closed, cannot be opened, or `socket` names no file in it.
-pub fn check_verify_socket_dir(socket: &Path, uid: u32) -> Result<(), String> {
-    verify_dir_state(socket, uid).map_err(|e| e.to_string())
-}
-
 /// What [`verify_dir_state`] found wrong with the directory of cl-verify's socket.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VerifyDirError {
@@ -58,11 +42,18 @@ pub enum VerifyDirError {
     Refused(String),
 }
 
-/// [`check_verify_socket_dir`], with what it found wrong told apart ([`VerifyDirError`]).
+/// Refuses a verify socket whose directory other users could change, or the way to it
+/// ([`ipc::uds::open_closed_dir`], as for the socket root and the store's parent): walked from
+/// `/` without following a symlink, it and every directory above it must be owned by `uid`
+/// (cl-verify's user) or root, and not group or world writable unless sticky. The directory
+/// itself must be writable only by its owner, also when it is sticky, as the socket root.
+/// Otherwise another user could put a socket of their own in its place. The connector refuses a
+/// server of another user anyway, so such a socket could only stop the run. A relative
+/// `socket` is taken from the working directory.
 ///
 /// # Errors
 ///
-/// [`VerifyDirError`].
+/// [`VerifyDirError`]: the directory is not closed, cannot be opened, or `socket` names no file in it.
 pub fn verify_dir_state(socket: &Path, uid: u32) -> Result<(), VerifyDirError> {
     use std::os::unix::fs::MetadataExt;
     let shown = socket.display();

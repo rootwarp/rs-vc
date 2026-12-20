@@ -33,10 +33,8 @@
 //! the column targets of gate 2a, [`data_column_sidecar`], [`columns_by_range_req`] and
 //! [`columns_by_root_req`] (the `columns` module: the Gloas sidecar over gossip and req/resp on
 //! the Sepolia blob schedule's caps, with its gossip validation in the `validate` module, and the
-//! two column requests with their admission check and cl-chain's bounds), and gate 2b's
-//! [`column_contract`] (the `contract` module: cl-chain's storage contract, column store and
-//! column RPCs, driven with sequences of sidecars and
-//! requests). The requests gate answers whole requests: [`responder()`] (a peer's req/resp request,
+//! two column requests with their admission check and cl-chain's bounds).
+//! The requests gate answers whole requests: [`responder()`] (a peer's req/resp request,
 //! through cl-p2p's responders) and [`api_params`] (the parameters of a Beacon API request, through
 //! cl-api's router). The store gate reads the node's own disk: [`store_values`] (a hostile row of
 //! the store env, or a hostile `import.log` or `anchor` file, through the readers of cl-store and
@@ -44,7 +42,6 @@
 
 mod chunk;
 mod columns;
-mod contract;
 mod gossip;
 mod params;
 mod record;
@@ -60,13 +57,6 @@ pub use columns::{
     chain_request_bounds, column_contexts, column_network, column_schedule, column_topic,
     columns_by_range_req, columns_by_root_req, data_column_sidecar, spec_max_sidecar_size,
     spec_request_rule, CHUNK_BIT, ROOT_BIT,
-};
-pub use contract::{
-    cgc_set_slot, column_contract, column_contract_events, gloas_slot, known_blocks, kzg_verdict,
-    raw_gossip, raw_request, Answer, Event, GossipSpec, KnownBlock, RangeSpec, RootSpec, CHAIN,
-    CUSTODY, EXTRA_CELL, INPUT_DEADLINE, KZG_INVALID, KZG_NO_VERDICT, KZG_VALID, MAX_GOSSIP,
-    MAX_REQUESTS, MISSING_CELL, MISSING_PROOF, OPS, OP_GOSSIP, OP_RANGE, OP_RAW_GOSSIP,
-    OP_RAW_RANGE, OP_RAW_ROOT, OP_ROOT, SLOT_AFTER, UNKNOWN_ROOT, WRONG_SUBNET,
 };
 pub use gossip::{
     gossip_digests, gossip_first_slot, gossip_prefilter, gossip_transform, message_id,
@@ -105,11 +95,11 @@ pub type E = Mainnet;
 
 /// Every target, by name: the four of the m2a gate (`fuzz/run-m2a-gate.sh`), the four
 /// `fuzz/run-gate1.sh` adds to its three control targets, then the three of gate 2a
-/// (`fuzz/run-gate2a.sh`), the one of gate 2b (`fuzz/run-gate2b.sh`), the nine of the prefilter
+/// (`fuzz/run-gate2a.sh`), the nine of the prefilter
 /// gate (`fuzz/run-prefilter-gate.sh`): `prefilter_beacon_block` and [`PREFILTER_TOPICS`], the
 /// two of the requests gate (`fuzz/run-requests-gate.sh`), and the one of the store gate
 /// (`fuzz/run-store-gate.sh`).
-pub const TARGETS: [&str; 24] = [
+pub const TARGETS: [&str; 23] = [
     "status_v2",
     "metadata_v3",
     "ping_goodbye",
@@ -121,7 +111,6 @@ pub const TARGETS: [&str; 24] = [
     "data_column_sidecar",
     "columns_by_range_req",
     "columns_by_root_req",
-    "column_contract",
     "prefilter_beacon_block",
     "prefilter_execution_payload",
     "prefilter_payload_attestation_message",
@@ -168,7 +157,6 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "data_column_sidecar" => data_column_sidecar(data),
         "columns_by_range_req" => columns_by_range_req(data),
         "columns_by_root_req" => columns_by_root_req(data),
-        "column_contract" => column_contract(data),
         "prefilter_beacon_block" => prefilter_beacon_block(data),
         "responder" => {
             responder(data);

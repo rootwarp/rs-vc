@@ -2,11 +2,10 @@
 //! `DataColumnsByRange` and `DataColumnsByRoot`, which cl-p2p calls for a peer's
 //! `DataColumnSidecarsByRange` v1 or `DataColumnSidecarsByRoot` v1 request
 //! (`fulu/p2p-interface.md` L605–775). cl-p2p opens no database: the answer is read here, from
-//! the `cl-chain-columns` store the probe fills from gossip ([`crate::probe::ColumnIngest`]).
-//! Given a [`ChainStatus`] ([`ReqRespServer::serving_status`]: in probe mode the
-//! [`StatusProvider`], whose `earliest_available_slot` is [`ColumnServer`]'s), it also serves
+//! the `cl-chain-columns` store.
+//! Given a [`ChainStatus`] ([`ReqRespServer::serving_status`]), it also serves
 //! `GetStatus`, a unary call with no hello, `UNAVAILABLE` while there is no Status yet. Given a
-//! [`BlockStore`] ([`ReqRespServer::serving_blocks`]: the probe's own env), it serves
+//! [`BlockStore`] ([`ReqRespServer::serving_blocks`]), it serves
 //! `BlocksByRange`: the canonical blocks of a range above cl-store's finalized slot, which
 //! cl-p2p serves a peer's BeaconBlocksByRange v2 request from (`blocks`, [`canonical_blocks`]),
 //! and `BlocksByRoot`: the requested blocks above it on any branch ([`unfinalized_blocks`]).
@@ -30,7 +29,7 @@
 //! - **From `earliest_available_slot`.** That is [`ColumnServer::earliest_available_slot`]:
 //!   [`earliest_servable_slot`] of the store's first stored slot, its retained-from slot,
 //!   `cgc_set_slot` and its contiguous-from slot, and never before the first block of the
-//!   reference's chain the follower knows past the store's finalized slot (a range there would
+//!   canonical chain that the server knows past the store's finalized slot (a range there would
 //!   be refused, below; before the first view, past every stored block, unless the claim starts
 //!   at or below the finalized slot). The first stored slot alone is a historical minimum, not proof that
 //!   anything from there is held: retention pruning removes the columns below the retained-from
@@ -42,7 +41,7 @@
 //!   block it knows of. For a node that stores forward from the slot `cgc` was set at, without
 //!   a gap, it is that slot (`fulu/validator.md` L173–175: "the `earliest_available_slot` field
 //!   … SHOULD reflect the slot at which the `custody_group_count` was updated"), and the Status
-//!   says so ([`crate::probe::StatusProvider::serving_columns`], [`ColumnServer::status_floor`]:
+//!   says so ([`ColumnServer::status_floor`]:
 //!   with nothing stored yet, the higher of `cgc_set_slot` and the retained-from slot). A stored
 //!   block that lacks a custody column moves Status past that slot
 //!   ([`cl_chain_columns::status_claim`]), including a hole above this range floor and a raise
@@ -66,8 +65,8 @@
 //!
 //! A range answer comes "from the single chain defined by the current head", and blocks before
 //! finalization "MUST lead to the finalized block reported in the `Status` handshake" (L687–691).
-//! The probe runs no fork choice, so that chain is the reference node's, as its event stream
-//! tells it ([`ServeView::chain`], [`ColumnServer::following`], [`crate::canon`]). Of the stored
+//! That chain is the one that the chain core publishes ([`ServeView::chain`],
+//! [`ColumnServer::following`], [`crate::canon`]). Of the stored
 //! blocks in the range (every one, whether or not it holds a requested column):
 //!
 //! - a block at or below the store's finalized slot is on the finalized chain: finality removed
@@ -75,10 +74,9 @@
 //!   below that slot, which `earliest_available_slot` never passes below), and refuses later
 //!   writes there ([`cl_chain_columns::ColumnWriter::finalize`]). It is served whether or not
 //!   the chain is known, and it leads to the finalized block;
-//! - a block above it and off the reference's chain (an orphan) is left out;
-//! - a block above it whose place is not known (before the first block of the chain the
-//!   follower knows, past its head, or any block while the chain is not known at all, the event
-//!   stream down) may be an orphan, so the answer ends before it, and with nothing before it
+//! - a block above it and off the canonical chain (an orphan) is left out;
+//! - a block above it whose place is not known (before the first block of the known chain,
+//!   past its head, or any block while the chain is not known at all) may be an orphan, so the answer ends before it, and with nothing before it
 //!   the range is `3: ResourceUnavailable`.
 //!
 //! The blocks left must also be one chain of the store's own links (L691–695). Each stored
@@ -88,7 +86,7 @@
 //! nothing shared) get `3: ResourceUnavailable`. A block past the chain whose link was never
 //! followed (a gap, or a block still pending its ancestor) may be on the chain, so it is never
 //! silently skipped: the answer ends before it. A range whose stored blocks are all orphans
-//! holds no block of the reference's chain the store knows of, as a range with no stored block.
+//! holds no block of the canonical chain the store knows of, as a range with no stored block.
 //!
 //! A block stored [`BlockLink::Pending`] names the slot of the ancestor it waits for: a
 //! blob-carrying block the store knows it lacks, whether or not any block of the range is
@@ -160,7 +158,6 @@ use crate::core::publish::ChainViews;
 use crate::gossip::server::{stopped, stopping};
 use crate::network::NetworkParams;
 use crate::persist::durable::PayloadStatus;
-use crate::probe::{ReferenceApi, StatusProvider};
 use cl_chain_columns::{
     claim_from, status_claim, BlockLink, ColumnReader, ColumnWriter, RangeBudget, Snapshot,
 };
@@ -312,7 +309,7 @@ pub struct ServeView {
     pub budget: ServeBudget,
     /// The read stops with [`Refusal::Store`] once this passes.
     pub deadline: Option<Instant>,
-    /// The reference's canonical chain, which a range answer follows (see the module docs);
+    /// The canonical chain, which a range answer follows (see the module docs);
     /// `None` while it is not known.
     pub chain: Option<Arc<ChainView>>,
 }
@@ -428,7 +425,7 @@ struct ReadBlock {
     columns: Vec<cl_chain_columns::RangeColumn>,
 }
 
-/// The blocks of a range read `read` (in slot order) on the reference's `chain`: every block
+/// The blocks of a range read `read` (in slot order) on the canonical `chain`: every block
 /// up to the first one whose place is not known, but the orphans. A block at or below the
 /// store's `finalized` slot is on the finalized chain: from the contiguous-from slot on, below
 /// which no range starts, the store holds no other there. The
@@ -455,9 +452,9 @@ fn on_the_chain(
             Canonical::No => {}
             Canonical::Unknown => {
                 let why = match chain {
-                    None => "the reference's chain is not known".to_owned(),
+                    None => "the canonical chain is not known".to_owned(),
                     Some(_) => format!(
-                        "the block at slot {} is not known to be on the reference's chain",
+                        "the block at slot {} is not known to be on the canonical chain",
                         b.slot
                     ),
                 };
@@ -736,7 +733,7 @@ pub fn columns_by_root(
 /// column below it is pruned), `cgc_set_slot` (columns before it are of a smaller custody) and
 /// `contiguous_from` ([`ColumnReader::contiguous_from`]: a blob-carrying block before it is not
 /// held, after downtime or a block whose columns all missed gossip). `None` while nothing was
-/// stored. The column server also never claims a slot before the reference's chain it knows
+/// stored. The column server also never claims a slot before the canonical chain it knows
 /// (`crate::reqresp::ColumnServer::earliest_available_slot`).
 ///
 /// This floor is not itself proof that every custody column is held. The column server passes
@@ -906,8 +903,7 @@ impl ColumnServer {
         }
     }
 
-    /// The same server, its range answers on `chain`: in probe mode the reference's
-    /// ([`crate::probe::ColumnIngest::canonical`]).
+    /// The same server, its range answers on `chain`.
     #[must_use]
     pub fn following(mut self, chain: Arc<CanonicalChain>) -> Self {
         self.chain = chain;
@@ -1092,21 +1088,11 @@ impl ServedColumns for ColumnServer {
 pub type StatusLookup<'a> =
     Pin<Box<dyn Future<Output = Result<pb::GetStatusResponse, Status>> + Send + 'a>>;
 
-/// The Status `ReqRespService/GetStatus` serves: in probe mode the [`StatusProvider`], whose
-/// `earliest_available_slot` is the column server's ([`StatusProvider::serving_columns`]), and in node
-/// mode the [`ViewStatus`].
+/// The Status `ReqRespService/GetStatus` serves: the [`ViewStatus`].
 pub trait ChainStatus: Send + Sync + 'static {
     /// The Status now; `UNAVAILABLE` while there is none (cl-p2p then sends and judges no
     /// Status).
     fn status(&self) -> StatusLookup<'_>;
-}
-
-impl<A: ReferenceApi + 'static> ChainStatus for StatusProvider<A> {
-    /// At once: the provider never waits on the reference API (see [`crate::probe`]).
-    fn status(&self) -> StatusLookup<'_> {
-        let status = StatusProvider::status(self, steady_ms()).map_err(Status::from);
-        Box::pin(std::future::ready(status))
-    }
 }
 
 /// The message each refusal goes out with: fixed per code, so no store or contract detail

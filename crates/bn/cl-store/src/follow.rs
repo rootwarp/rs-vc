@@ -29,9 +29,7 @@
 //!   an open env makes its next read look whether the env was replaced.
 //! - **ACL.** cl-chain's method ACL must give cl-store [`CHAIN_METHODS`]
 //!   (`EventsService/Subscribe`). Without it every subscription is refused
-//!   (`PERMISSION_DENIED`) and the follower keeps backing off; reads are not affected. The
-//!   probe's cl-chain gives its methods to cl-p2p only, so under the probe the follower is
-//!   refused.
+//!   (`PERMISSION_DENIED`) and the follower keeps backing off; reads are not affected.
 //! - **Readiness.** A follower that is down does not make cl-store unready: reads stay correct
 //!   from their own stamp.
 

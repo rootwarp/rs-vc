@@ -103,7 +103,7 @@ cargo test -p ci-checks
 
 ### Decoder fuzz (`fuzz/`)
 
-`fuzz/` is a standalone workspace. The root workspace does not list it. `fuzz/rust-toolchain.toml` pins `nightly-2026-10-17` (rustc `5d8fec0669a64607db9ccbf663e7c23125bf4748`). cargo-fuzz is 0.13.2. `fuzz/regen-lock.sh` rebuilds `fuzz/Cargo.lock` from the root `Cargo.lock`. `scripts/check-fuzz-lock.sh` fails when the two disagree. The `fuzz-build` job builds the targets and runs the gate scripts. `ci.yml` sets `CARGO_PROFILE_DEV_DEBUG` on every job. `scripts/fuzz-ci-build.sh` drops that variable and then runs `fuzz/build-m2a.sh`. A local `fuzz/build-m2a.sh` still rejects the variable. `.github/workflows/fuzz-nightly.yml` runs gate 1, gate 2a, gate 2b, the prefilter gate, the requests gate, and the store gate. The root `.cargo/config.toml` is the reviewed developer config and is in the decoder key (`fuzz/m2a-common.sh`). cargo-fuzz 0.13.2 builds its own `RUSTFLAGS` and does not apply that file. `crates/tools/ci-checks/tests/fuzz_keys.rs` checks the key. The job installs protoc with `./.github/actions/install-protoc`.
+`fuzz/` is a standalone workspace. The root workspace does not list it. `fuzz/rust-toolchain.toml` pins `nightly-2026-10-17` (rustc `5d8fec0669a64607db9ccbf663e7c23125bf4748`). cargo-fuzz is 0.13.2. `fuzz/regen-lock.sh` rebuilds `fuzz/Cargo.lock` from the root `Cargo.lock`. `scripts/check-fuzz-lock.sh` fails when the two disagree. The `fuzz-build` job builds the targets and runs the gate scripts. `ci.yml` sets `CARGO_PROFILE_DEV_DEBUG` on every job. `scripts/fuzz-ci-build.sh` drops that variable and then runs `fuzz/build-m2a.sh`. A local `fuzz/build-m2a.sh` still rejects the variable. `.github/workflows/fuzz-nightly.yml` runs gate 1, gate 2a, the prefilter gate, the requests gate, and the store gate. The root `.cargo/config.toml` is the reviewed developer config and is in the decoder key (`fuzz/m2a-common.sh`). cargo-fuzz 0.13.2 builds its own `RUSTFLAGS` and does not apply that file. `crates/tools/ci-checks/tests/fuzz_keys.rs` checks the key. The job installs protoc with `./.github/actions/install-protoc`.
 
 ```bash
 bash fuzz/regen-lock.sh
@@ -116,16 +116,14 @@ bash fuzz/build-m2a.sh
 ```bash
 bash ops/ref-node/tests/ref-node.test.sh
 bash ops/collector/tests/collector-unit.test.sh
-bash ops/probe/tests/probe-units.test.sh
 bash ops/tests/early-exit-guard.test.sh
 bash testing/kurtosis/tests/check-devnet.test.sh
 bash testing/kurtosis/tests/run-pair.test.sh
 bash scripts/check-kurtosis-pins.sh
-bash testing/kurtosis/tests/run-units.test.sh
 ETHSWARM_REQUIRE_SYSTEMD_ANALYZE=1 bash crates/bn/cl-node/tests/units-verify.test.sh
 ```
 
-The scripts job runs the first six. The `kurtosis-units` job runs the units runner, the pin check, and the units-verify script. `docs/devnet-testbed.md` is the validator-client Electra testbed (`scripts/devnet/`). `ops/` and `testing/kurtosis/` stay separate from it.
+The scripts job runs the first five. The `kurtosis-units` job runs the pin check and the units-verify script. `docs/devnet-testbed.md` is the validator-client Electra testbed (`scripts/devnet/`). `ops/` and `testing/kurtosis/` stay separate from it.
 
 ### IPC benchmark (`bench/verify-ipc`)
 

@@ -81,12 +81,11 @@ pub struct Anchor {
 ///
 /// # Errors
 ///
-/// [`OpenError::NoAnchor`] for a new store and no anchor; [`OpenError::Failed`] if the
-/// anchor's block or the store failed. Nothing is written then.
+/// [`OpenError::Failed`] if the anchor's block or the store failed. Nothing is written then.
 pub fn stamp_from_anchor<E: EthSpec>(
     writer: &ColumnWriter,
     schedule: &ForkSchedule,
-    anchor: Option<&Anchor>,
+    anchor: &Anchor,
 ) -> Result<Stamp, OpenError> {
     writer.stamp_first(|txn| anchor_stamp::<E>(txn, schedule, anchor))
 }
@@ -94,9 +93,8 @@ pub fn stamp_from_anchor<E: EthSpec>(
 fn anchor_stamp<E: EthSpec>(
     txn: &RwTxn<'_>,
     schedule: &ForkSchedule,
-    anchor: Option<&Anchor>,
+    anchor: &Anchor,
 ) -> Result<Stamp, OpenError> {
-    let anchor = anchor.ok_or(OpenError::NoAnchor)?;
     let (slot, root) = blocks::put::<E>(txn, schedule, &anchor.ssz)
         .map_err(|e| format!("the anchor block: {e}"))?;
     if root != anchor.root {
@@ -148,10 +146,6 @@ pub enum OpenError {
         /// The node ID given now.
         configured: String,
     },
-    /// The store is new, and there is no [`Anchor`] to stamp it with: in probe mode the
-    /// reference did not give its finalized block. A restart may get it.
-    #[error("the column store is new and has no anchor to stamp it with: the reference's finalized block")]
-    NoAnchor,
     /// Any other failure.
     #[error("{0}")]
     Failed(String),

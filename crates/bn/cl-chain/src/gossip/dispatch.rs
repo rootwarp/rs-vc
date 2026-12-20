@@ -149,6 +149,13 @@ fn rule(topic: i32) -> Option<(&'static str, PayloadType, ObjectKind)> {
     })
 }
 
+/// Whether the messages of `topic` have a validation here. Those of each other topic are IGNORE, so
+/// the topic list of cl-p2p (`gossip-topics.toml`) names these topics only.
+#[must_use]
+pub fn has_validation(topic: pb::Topic) -> bool {
+    rule(topic as i32).is_some()
+}
+
 /// Why a message is not ACCEPT.
 pub(super) enum Refusal {
     /// No verdict and no proof.

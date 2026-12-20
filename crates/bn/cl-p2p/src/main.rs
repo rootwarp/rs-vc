@@ -1,4 +1,4 @@
-//! `cl-p2p` binary: the probe's libp2p side as `ops/probe/ethswarm-p2p.service` runs it. It
+//! `cl-p2p` binary: the node's libp2p side as `ethswarm-p2p.service` (`cl-node units`) runs it. It
 //! takes no argument, reads `/etc/ethswarm/cl-p2p.toml` and loads its identity only from the
 //! systemd credential `$CREDENTIALS_DIRECTORY/nodekey`, never as root ([`cl_p2p::identity`]).
 //! See [`cl_p2p::service`] for the config, the links and the exit codes.

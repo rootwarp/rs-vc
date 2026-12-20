@@ -1,8 +1,78 @@
 # cl-p2p
 
-The `ethswarm.p2p.v1` service (`RequestDataColumnsByRoot`; the rest is a stub), the req/resp codec and control protocols (`src/rpc`), the
+The `ethswarm.p2p.v1` service (`src/service`), the req/resp codec and control protocols (`src/rpc`), the
 probe swarm (`transport::build_swarm`, `src/behaviour.rs`), and the `m2a-session` binary, which
 dials one pinned reference node and nothing else.
+
+## Config
+
+`cl_p2p::service::config` has the rules and the optional keys, and `cl_p2p::service` has the exit codes.
+The node key is the systemd credential `nodekey` (crate `node-key`), the same key as that of cl-discv5.
+Install `gossip-topics.toml` of this crate as `/etc/ethswarm/gossip-topics.toml`. It names all topics of
+the node, less the subnets, which cl-chain names.
+
+```toml
+# /etc/ethswarm/cl-p2p.toml
+network_dir = "/etc/ethswarm/network"   # or: network = "sepolia"
+metrics_port = 9101
+
+[socket]
+group = 991                             # the GID of ethswarm-p2p
+
+[callers]                               # the ACL of p2p.v1
+cl-chain = 990
+cl-sync = 996
+# cl-api = 997                          # the UID of ethswarm-api
+
+[methods]
+"/ethswarm.p2p.v1.NetworkService/ListPeers" = ["cl-sync"]
+"/ethswarm.p2p.v1.NetworkService/RequestBlocksByRange" = ["cl-sync"]
+"/ethswarm.p2p.v1.NetworkService/ReportPeer" = ["cl-sync"]
+"/ethswarm.p2p.v1.NetworkService/RequestBlocksByRoot" = ["cl-chain"]
+"/ethswarm.p2p.v1.NetworkService/RequestDataColumnsByRoot" = ["cl-chain"]
+"/ethswarm.p2p.v1.NetworkService/RequestPayloadEnvelopesByRoot" = ["cl-chain"]
+"/ethswarm.p2p.v1.NetworkService/ConfirmDataColumns" = ["cl-chain"]   # with RequestDataColumnsByRoot
+"/ethswarm.p2p.v1.NetworkService/DisconnectPeer" = ["cl-chain"]
+# For a cl-api with p2p_socket and p2p_uid in its [api] table: see "The node network routes"
+# below for what they disclose. To cl-api only, and no second caller has the UID of cl-api, or cl-p2p exits 2.
+# "/ethswarm.p2p.v1.NetworkService/GetNodeIdentity" = ["cl-api"]
+# "/ethswarm.p2p.v1.NetworkService/ListNodePeers" = ["cl-api"]
+
+[p2p]
+chain_uid = 990                         # the UID of ethswarm-chain
+discv5_uid = 992                        # the UID of ethswarm-discv5
+store_socket = "/run/ethswarm/cl-store/cl-store.sock"
+store_uid = 995                         # the UID of ethswarm-store
+serve_envelopes = true
+validate_gossip = true                  # cl-chain gives the verdicts; false: IGNORE for each message
+# listen = ["/ip4/0.0.0.0/tcp/9000", "/ip4/0.0.0.0/udp/9001/quic-v1"]
+# chain_socket = "/run/ethswarm/cl-chain/cl-chain.sock"
+# discv5_socket = "/run/ethswarm/cl-discv5/cl-discv5.sock"
+# gossip_topics = "/etc/ethswarm/gossip-topics.toml"   (read only if root owns it)
+# state_dir = "/var/lib/ethswarm-p2p"    # the unit's StateDirectory: bans.json
+# target_peers = 32  (1 to 32: our own dials)  static_peers = []
+# answer_prefix_v4 = 24  answer_prefix_v6 = 48  chain_wait_ms = 30000
+# mode = "public"                       # public, devnet or local: as cl-discv5's mode
+# asn_table = "/etc/ethswarm/pfx2as.txt"   # with its sha256: at most 25 % of the peers of one AS
+# asn_table_sha256 = "<64 hex digits>"     # without the two keys that cap is off, with a WARN
+# [p2p.goodbye_ledger]  goodbye3_threshold_pct = 2.0
+# [p2p.score_thresholds]                # gossipsub's peer score: these defaults
+# gossip = -4000.0  publish = -8000.0  graylist = -16000.0
+# accept_px = 100.0  opportunistic_graft = 5.0
+```
+
+**The node network routes.** With `p2p_socket` and `p2p_uid` in the `[api]` table of
+`/etc/ethswarm/cl-api.toml`, cl-api serves `/eth/v1/node/identity`, `/eth/v1/node/peers`,
+`/eth/v1/node/peers/{peer_id}` and `/eth/v1/node/peer_count`. They have no authentication. They
+disclose the node's peer ID and ENR, its listen addresses (for a wildcard listen also each private
+address of the host), and the peer ID, IP address and port of each peer. Thus everyone who can reach
+the Beacon API can link the validator client's beacon node to its P2P identity. The defaults are
+safe: loopback only, and no `p2p_socket`. If the Beacon API is on a public port
+(`http_allow_non_loopback = true`), leave `p2p_socket` out, or filter these four paths in front of
+it. cl-api logs a WARN at the start when both are set.
+
+A `score_thresholds` value that is not finite is exit 2, and so is one out of its range or order:
+`gossip` below 0, `publish` at most `gossip`, `graylist` below `publish`, the other two at least 0.
 
 ## Probe swarm
 
@@ -142,7 +212,7 @@ multistream-select negotiation. With `serve_envelopes` in `[p2p]`, the MUST-supp
     it pays for the whole cut answer, never less than an honest reader. Seeing it earlier needs
     a request-response handler that watches the stream while the lookup runs; until then this
     stays as is.
-  - **Wiring** (`devnet-probe serve`): cl-chain serves `ReqRespService` (`GetStatus`,
+  - **Wiring**: cl-chain serves `ReqRespService` (`GetStatus`,
     `DataColumnsByRange`, `DataColumnsByRoot`) on its own Unix socket behind its method ACL,
     which lets only the caller `cl-p2p` call those three; the swarm's `ChainColumns` and
     `rpc::chain_status::ChainStatusSource` connect to it through `ipc::uds`'s peer-checked
@@ -196,8 +266,7 @@ multistream-select negotiation. With `serve_envelopes` in `[p2p]`, the MUST-supp
   with nothing stamped or one that cannot read its env included (before the first chunk; after it
   the answer ends cleanly).
   `step` above 1 is at most the block at `start_slot`. Without the store socket cl-p2p does not
-  listen for the protocol, because a peer can ban a node that answers `3` to each request. The
-  probe units leave the socket out (probe mode stores only its anchor).
+  listen for the protocol, because a peer can ban a node that answers `3` to each request.
 - **BeaconBlocksByHead v1 from the store** (`rpc::blocks_head`, #230; `fulu/p2p-interface.md`
   L796–863): with the store socket, `ByHeadResponder` (`ByRangeResponder::head_responder`) over
   the same `IpcBlocks`. One cl-store `GetBlocksByHead` walk per answer, finalized and
@@ -312,25 +381,16 @@ multistream-select negotiation. With `serve_envelopes` in `[p2p]`, the MUST-supp
   `MAX_PAYLOAD_SIZE` before a byte of the payload is read or allocated
   (`p2p_wire::rpc::protocols::ProtocolLimits`).
 
-### What our Status advertises (probe mode)
+### What our Status advertises
 
 The Status comes from cl-chain (`ethswarm.chain.v1.ReqRespService/GetStatus`,
-`cl_chain::probe::StatusProvider`; `rpc::inbound::status_from_chain` maps the response):
-`fork_digest` is `compute_fork_digest` at the wall-clock epoch (BPO epochs included), the
-finalized checkpoint is the reference Beacon API's, and the head is **the finalized block**, not
-the reference node's head. The probe imports nothing past finality, so it advertises only what
-it can vouch for. `earliest_available_slot` is the slot the probe serves its custody columns
-from (`cl_chain::reqresp::ColumnServer::earliest_available_slot`): the highest of the first
-stored column slot, the slot after the finalized-slot watermark, the slot `cgc` was set at and
-the slot after the last gap in the store (a blob-carrying block it never held), which for a
-store filled forward from the slot `cgc` was set at without a gap is that slot
-(`fulu/p2p-interface.md` L552–561, `fulu/validator.md` L173–175); the head slot until a column
-is stored. It may sit above the head slot for the first epochs after a start (the head is the
-finalized block): a recorded deviation, not clamped, since a lower value would claim slots the
-probe cannot serve (`cl_chain::probe`). During a reference API outage the last good sample is kept; before the first one there
-is no Status, so none is sent and none is judged. The kept sample never moves back: a sample
-with a lower finalized epoch or head slot than the kept one (a slow, earlier refresh finishing
-after a newer one) is ignored.
+`cl_chain::reqresp::ViewStatus`; `rpc::inbound::status_from_chain` maps the response):
+`fork_digest` is `compute_fork_digest` at the wall-clock epoch (BPO epochs included), and the finalized
+checkpoint and the head are those of cl-chain's own chain. `earliest_available_slot` covers no slot for
+which the node lacks a block or one of its custody columns
+(`cl_chain::reqresp::ColumnServer::earliest_available_slot`; `fulu/p2p-interface.md` L552–561,
+`fulu/validator.md` L173–175). Before cl-chain has a chain there is no Status, so none is sent and none
+is judged.
 
 Metrics, on the same registry as the peer metrics (`rpc::metrics::RpcMetrics`):
 
@@ -434,9 +494,9 @@ What this crate bounds in the probe's gossipsub:
   default 16 KiB for control.
 - **Metric labels**: our topics only (`max_never_subscribed_topics` 0), 418 in one run.
   gossipsub never forgets a topic, so past 418 the topics of a new fork digest have no metrics: a
-  supernode with 135 topics a digest gets there at its fourth digest. A backbone that rotates adds
-  at most the 64 attestation subnets to a digest. With every subnet (197 topics) two digests have
-  theirs, and the third only 24.
+  supernode with 137 topics a digest gets there at its fourth digest. A backbone that rotates adds
+  at most the 64 attestation subnets to a digest. With every subnet (200 topics) two digests have
+  theirs, and the third only 18.
 - **Topics decoded**: the transform decodes and caches only subscribed topics; a message on
   any other topic (another kind, or ours under another fork digest) is refused before its data
   is decompressed.
@@ -452,7 +512,7 @@ What this crate bounds in the probe's gossipsub:
 - **Score state**: gossipsub keeps the score of a peer that left for one epoch (384 s on Mainnet,
   `retain_score`) if it is 0 or less. The application scores are of at most 1,024 peers. The
   parameters of every scored topic that the process has subscribed stay, with counters of each for
-  the peers that used it, because gossipsub cannot remove them: at most 197 topics for each fork
+  the peers that used it, because gossipsub cannot remove them: at most 200 topics for each fork
   digest that the process has followed.
 
 gossipsub's other internal per-peer state is bounded only by upstream's own limits.
@@ -460,8 +520,8 @@ gossipsub's other internal per-peer state is bounded only by upstream's own limi
 ### The verdicts of cl-chain
 
 By default every message is IGNORE and cl-p2p forwards none. `validate_gossip = true` in `[p2p]`
-gives every message to cl-chain (`service::validate::lanes`). Set it only with a cl-chain in node
-mode, and name all topics of the node in `gossip_topics`.
+gives every message to cl-chain (`service::validate::lanes`). The `gossip-topics.toml` of this crate
+names each topic that cl-chain validates. The subnets are not in it, because cl-chain names them.
 
 - cl-p2p forwards a message after ACCEPT only. REJECT lowers the score of the peer that sent it. No
   verdict by the deadline, no stream, no room and an unknown verdict are IGNORE. A late ACCEPT
@@ -487,11 +547,10 @@ slot and the epoch of the network. gossipsub prunes a peer with any score below 
 whatever the thresholds are, so no part of the score goes below 0 for an honest peer.
 
 Every topic that the node subscribes has parameters (`TopicParams::gloas`): `beacon_block`,
-`execution_payload`, `execution_payload_bid`, `payload_attestation_message`,
-`beacon_aggregate_and_proof`, `beacon_attestation_{subnet_id}` and
-`data_column_sidecar_{subnet_id}`. `voluntary_exit` and the slashings have none, because nothing
-subscribes them; `every_subscribed_topic_has_params` fails for a subscribed topic without any. Each
-topic gives a peer:
+`execution_payload`, `payload_attestation_message`, `beacon_aggregate_and_proof`, `voluntary_exit`,
+`proposer_slashing`, `attester_slashing`, `beacon_attestation_{subnet_id}` and
+`data_column_sidecar_{subnet_id}`. `execution_payload_bid` has them too, for a topic list that names it.
+`every_subscribed_topic_has_params` fails for a subscribed topic without any. Each topic gives a peer:
 
 - **Up to 5 points** for an epoch in the mesh.
 - **Up to 20 points** for first deliveries, at twice its share of the expected rate. gossipsub
@@ -499,7 +558,7 @@ topic gives a peer:
 - **Nothing for a missing message.** The mesh delivery penalties have weight 0. With IGNORE no
   delivery counts, so they would take every honest peer below 0. They need ACCEPT (#1555) and
   thresholds from measured rates (#1550).
-- **−875 × n²** for n invalid messages, also those that cl-chain REJECTs, which is more than all
+- **−1,250 × n²** for n invalid messages, also those that cl-chain REJECTs, which is more than all
   topics of every live digest can give. They are forgotten in an epoch.
 
 One subnet gives a 64th (attestations) or a 128th (columns) of the 5 and the 20 points, so all
@@ -514,6 +573,7 @@ repository. In a slot:
 | `beacon_block`, `execution_payload` | 1 |
 | `execution_payload_bid` | 10 \[est\]: the specification has no bound |
 | `payload_attestation_message` | `PTC_SIZE` |
+| `voluntary_exit`, `proposer_slashing`, `attester_slashing` | as many as a block takes \[est\]: 16, 16 and 1 |
 | `beacon_aggregate_and_proof` | `MAX_COMMITTEES_PER_SLOT` × 16 |
 | `beacon_attestation_{subnet_id}` | active validators / `SLOTS_PER_EPOCH` / 64, for 1,000,000 validators \[est\]: 488 on Mainnet |
 | `data_column_sidecar_{subnet_id}` | `NUMBER_OF_COLUMNS` / 128 = 1 for a block with blobs |
@@ -642,14 +702,14 @@ closes this: it needs a change in rust-libp2p.
 ### BeaconBlocksByRange not listened for without a store
 
 The spec makes each node serve the blocks of the serve window. A node without `store_socket` (the
-probe, the devnet tools) has no blocks to serve, so it does not listen for `BeaconBlocksByRange` v2
+devnet tools) has no blocks to serve, so it does not listen for `BeaconBlocksByRange` v2
 (#1858). It answered `3` to each request before, and a peer can ban a node for that.
 
 ### The execution payload envelope protocols off by default
 
 [6.19b] closed the deviation of [3.14] that these protocols are not served: `serve_envelopes` turns
-on a responder for both (#1553, #1609). It is off by default, because only a cl-chain
-in node mode mounts its envelope calls, and the probe leaves it off. The protocols are MUST-support,
+on a responder for both (#1553, #1609). It is off by default, because it needs
+the `[methods]` of cl-chain and cl-store for it. The protocols are MUST-support,
 so this entry stays until the default is on:
 
 - `/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy`:
@@ -670,12 +730,11 @@ While the setting is off, cl-p2p listens for neither id, so a peer's request fai
 multistream-select negotiation (`phase0` L187–196): the answer to the proposal is `na`, no handler
 sees a stream, and the connection stays up. Our own requests still dial
 `execution_payload_envelopes_by_root/1`. No error chunk is sent for a peer's request: `3: ResourceUnavailable`
-is only valid where a protocol specifies it, not as a generic "unsupported" answer. The probe
-stores no envelopes, so it has nothing to serve on them anyway.
+is only valid where a protocol specifies it, not as a generic "unsupported" answer.
 
 Each refused proposal of one of the two ids counts in
 `rpc_inbound_unsupported_total{protocol}` (`execution_payload_envelopes_by_range`,
-`execution_payload_envelopes_by_root`), so the probe shows how often peers ask. The pinned
+`execution_payload_envelopes_by_root`), so it shows how often peers ask. The pinned
 rust-libp2p reports a failed inbound negotiation to no behaviour or handler, and names the
 refused protocol only in `multistream_select`'s `Listener: rejecting protocol` debug event, so
 the count is taken from that event: `rpc::unsupported::layer(metrics)` is a `tracing` layer the

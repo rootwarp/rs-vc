@@ -1,29 +1,19 @@
 //! `cl-chain`: serves `ethswarm.chain.v1`, the single writer: state transition, fork choice, DA status and ePBS.
 //!
-//! This is mostly a stub. Every RPC runs the `ipc` contract layer first (hello negotiation,
-//! frame discipline, `seq`, envelope type and digest checks) and then answers `UNIMPLEMENTED`,
-//! so the service already holds its peers to the wire contract. `tests/contract.rs` runs the
-//! contract suite against it, in process and over a Unix socket. The exception is probe mode's
-//! `ReqRespService`: [`ChainStub::serving`] mounts [`reqresp::ReqRespServer`] over the probe's
-//! column store in place of the stub, which serves `DataColumnsByRange`, `DataColumnsByRoot`
-//! and `GetStatus` ([`probe::StatusProvider`], with the column server's
-//! `earliest_available_slot`).
+//! Every RPC runs the `ipc` contract layer first (hello negotiation, frame discipline, `seq`,
+//! envelope type and digest checks). `tests/contract.rs` runs the contract suite against it, in
+//! process and over a Unix socket. [`node`] mounts the real servers in place of the stubs of
+//! [`ChainStub`] ([`ChainStub::serving`], [`ChainStub::services_of_node`]). An RPC without a server
+//! answers `UNIMPLEMENTED`.
 //!
 //! `EventsService` is served for real, by [`events::EventsServer`] from the service's event bus,
 //! [`ChainStub::events`]: cl-chain's fork choice, block import and finality publish their HEAD,
 //! CHAIN_REORG, BLOCK and FINALIZED_CHECKPOINT events to it. Node mode connects them
-//! ([`core::publish`]). In probe mode the streams carry only our hello until the stream stop ends
-//! them.
+//! ([`core::publish`]).
 //!
 //! [`query`] serves the head state's summary, and `GetChainStatus`, from what the core publishes.
 //!
-//! [`probe`] is probe mode: its Status (`ReqRespService/GetStatus`: the wall-clock fork digest
-//! and the reference Beacon API's finalized checkpoint, with the last good value kept through an
-//! outage), the storage contract for gossip column sidecars (reference root, KZG through
-//! cl-verify, custody; anything else dropped) and the forward-only column store behind it
-//! (bounded queues, every column reported IGNORE, so none is re-broadcast).
-//!
-//! [`reqresp`] serves the custody columns of that store to cl-p2p (`ReqRespService`
+//! [`reqresp`] serves the custody columns of the column store to cl-p2p (`ReqRespService`
 //! `DataColumnsByRange` and `DataColumnsByRoot`), for peers' `DataColumnSidecarsByRange` and
 //! `DataColumnSidecarsByRoot` requests.
 //!
@@ -67,13 +57,12 @@
 //! with [`core::CoreSender::envelope`].
 //!
 //! [`network`] has the network that cl-chain runs on and its link, and [`canon`] the canonical chain that
-//! the column server follows. [`store_dir`] opens the directory of the column store. Both modes use them.
+//! the column server follows. [`store_dir`] opens the directory of the column store.
 //!
 //! [`node`] is node mode: the chain core on the files of the data directory, with its restart.
 //!
-//! [`probe::service`] puts probe mode together as one service, and [`service`] is the `cl-chain`
-//! process that `ops/probe/ethswarm-chain.service` runs: `/etc/ethswarm/cl-chain.toml` with its
-//! `[chain] mode` (node unless given), the socket and the method ACL through `svc-runtime`, and the SIGTERM drain.
+//! [`service`] is the `cl-chain` process: `/etc/ethswarm/cl-chain.toml`, the socket and the method ACL
+//! through `svc-runtime`, and the SIGTERM drain.
 
 pub mod canon;
 pub mod compiled_config;
@@ -88,7 +77,6 @@ pub mod import;
 pub mod network;
 pub mod node;
 pub mod persist;
-pub mod probe;
 pub mod query;
 pub mod reqresp;
 pub mod service;
@@ -110,13 +98,11 @@ use tonic::service::Routes;
 
 /// The `cl-chain` service: contract checks, then `UNIMPLEMENTED`, except `ReqRespService`
 /// once it is given its server ([`Self::serving`]), `GossipService` once it
-/// is given the probe's custody subscriptions and column hand-off ([`Self::serving_gossip`]) or the
-/// gossip of node mode ([`Self::services_of_node`]), and `EventsService`, always served from its event bus ([`Self::events`]).
+/// is given the gossip of node mode ([`Self::services_of_node`]), and `EventsService`, always served from its event bus ([`Self::events`]).
 #[derive(Clone, Debug)]
 pub struct ChainStub {
     link: Link,
     req_resp: Option<reqresp::ReqRespServer>,
-    gossip: Option<probe::service::GossipServer>,
     queries: Option<query::QueryServer>,
     events: events::EventsServer,
 }
@@ -131,24 +117,15 @@ impl ChainStub {
             events: events::EventsServer::new(link.clone(), bus),
             link,
             req_resp: None,
-            gossip: None,
             queries: None,
         }
     }
 
     /// The same service with `ReqRespService` served by `req_resp` (the column RPCs from the
-    /// probe's column store, and the calls of each source that it is given) instead of the stub.
+    /// column store, and the calls of each source that it is given) instead of the stub.
     #[must_use]
     pub fn serving(mut self, req_resp: reqresp::ReqRespServer) -> Self {
         self.req_resp = Some(req_resp);
-        self
-    }
-
-    /// The same service with `GossipService` served by `gossip` (`WatchSubscriptions` from the
-    /// probe's custody, `Validate` into its column store) instead of the stub.
-    #[must_use]
-    pub fn serving_gossip(mut self, gossip: probe::service::GossipServer) -> Self {
-        self.gossip = Some(gossip);
         self
     }
 
@@ -221,12 +198,9 @@ impl ChainStub {
         self.services_with(gossip, imports.into_service())
     }
 
-    /// `GossipService` of probe mode, or the stub.
+    /// The stub of `GossipService`.
     fn gossip_service(&self) -> Services {
-        match self.gossip.clone() {
-            Some(server) => Services::new().add_service(server.into_service()),
-            None => Services::new().add_service(GossipServiceServer::new(self.clone())),
-        }
+        Services::new().add_service(GossipServiceServer::new(self.clone()))
     }
 
     /// `services`, which has `GossipService`, with each other service.

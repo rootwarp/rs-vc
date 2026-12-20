@@ -24,7 +24,7 @@ targets="$targets prefilter_data_column_sidecar prefilter_voluntary_exit prefilt
 targets="$targets prefilter_attester_slashing"
 fx="$tmp/repo"
 mkdir -p "$fx/fuzz/src" "$fx/fuzz/fuzz_targets" "$fx/fuzz/corpus-slow" "$fx/scripts"
-for t in $targets column_contract; do
+for t in $targets data_column_sidecar columns_by_range_req columns_by_root_req; do
   mkdir -p "$fx/fuzz/corpus/$t"
   printf 'seed-%s' "$t" > "$fx/fuzz/corpus/$t/valid"
 done
@@ -78,14 +78,14 @@ lens=$(field "$file" "' '.join(str(gate['limits']['max_len'][t['target']]) for t
 [[ $lens == "2097152 2097152 4096 65536 4096 65536 4096 4096 2097152" ]] && ok "each target's -max_len" || bad "max_len" "$lens"
 [[ $(field "$file" "gate['limits']['malloc_limit_mb']") == 128 ]] && grep -q -- "-malloc_limit_mb=128 .*-max_len=65536" "$CALLS" \
   && ok "the allocation limit holds for the run" || bad "malloc limit"
-! grep -q "fuzz run -O -a column_contract " "$CALLS" && ok "no other gate's target runs" || bad "another target ran"
+! grep -q "fuzz run -O -a data_column_sidecar " "$CALLS" && ok "no other gate's target runs" || bad "another target ran"
 floors=$(gate_run -- "$checker" --print-expected | python3 -I -c 'import json,sys; print(min(json.load(sys.stdin)["min_seed_ft"].values()))')
 ((floors > 200)) && ok "each target has a coverage floor of its own" || bad "floor $floors"
 
 expect 0 "prefilter gate OK: 9 targets" "the checker takes the file" gate_run -- "$checker" "$file"
-expect 1 "want gate2b-fuzz" "the gate-2b checker refuses it" gate_run -- "$fx/fuzz/check-gate2b.sh" "$file"
-gate_run -- "$fx/fuzz/run-gate2b.sh" --out "$tmp/2b.json" > /dev/null
-expect 1 "want prefilter-fuzz" "the checker refuses a gate-2b file" gate_run -- "$checker" "$tmp/2b.json"
+expect 1 "want gate2a-fuzz" "the gate-2a checker refuses it" gate_run -- "$fx/fuzz/check-gate2a.sh" "$file"
+gate_run -- "$fx/fuzz/run-gate2a.sh" --out "$tmp/2a.json" > /dev/null
+expect 1 "want prefilter-fuzz" "the checker refuses a gate-2a file" gate_run -- "$checker" "$tmp/2a.json"
 gate_run -- "$runner" --seconds 3 --out "$tmp/smoke.json" > /dev/null
 expect 1 "a smoke run is not a gate" "the checker refuses a smoke run" gate_run -- "$checker" "$tmp/smoke.json"
 for t in prefilter_beacon_block prefilter_voluntary_exit; do
@@ -94,12 +94,12 @@ for t in prefilter_beacon_block prefilter_voluntary_exit; do
 done
 expect 1 "NOT CLEAN" "a target that runs no code fails the run" gate_run FAKE_prefilter_beacon_attestation=noop -- "$runner" --out "$tmp/noop.json"
 expect 2 "prefilter, m2a" "an unknown gate" gate_run -- "$fx/fuzz/run-m2a-gate.sh" --gate other
-expect 2 "[--gate m2a|prefilter|requests|store]" "coverage of another gate" gate_run -- "$fx/fuzz/coverage-m2a.sh" --gate gate2b
+expect 2 "[--gate m2a|prefilter|requests|store]" "coverage of another gate" gate_run -- "$fx/fuzz/coverage-m2a.sh" --gate gate2a
 
 # The runner is in the key of this gate only.
 echo '# edit' >> "$runner"
 expect 2 "fuzz/run-prefilter-gate.sh" "an edit to the runner stops the run" gate_run -- "$runner"
-expect 0 "column_contract" "gate 2b does not key it" gate_run -- "$fx/fuzz/run-gate2b.sh" --out "$tmp/2b.json"
+expect 0 "data_column_sidecar" "gate 2a does not key it" gate_run -- "$fx/fuzz/run-gate2a.sh" --out "$tmp/2a.json"
 g commit -q -am edit
 expect 1 "stale" "the file is stale after a commit to the runner" gate_run -- "$checker" "$file"
 g reset -q --hard HEAD~1

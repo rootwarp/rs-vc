@@ -38,9 +38,9 @@ SCRIPT_CASES = [
     ({"crates/vc/scripts/a.sh": "x\n"}, "false"),
     ({"scripts-old/a.sh": "x\n"}, "false"),
     ({"scripts/a.sh": "x\n"}, "true"),
-    ({"ops/probe/a.service": "x\n"}, "true"),
+    ({"ops/collector/a.service": "x\n"}, "true"),
     ({".github/workflows/ci.yml": "x\n"}, "true"),
-    ({"testing/kurtosis/run-units.sh": "x\n"}, "true"),
+    ({"testing/kurtosis/run-pair.sh": "x\n"}, "true"),
     ({"crates/vc/a.rs": "a\n", "scripts/a.sh": "x\n"}, "true"),
 ]
 

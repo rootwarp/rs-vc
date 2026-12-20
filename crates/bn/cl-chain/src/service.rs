@@ -1,11 +1,9 @@
-//! The `cl-chain` process: its config, and its two modes: node mode ([`crate::node`]), and probe mode,
-//! which `ops/probe/ethswarm-chain.service` runs.
+//! The `cl-chain` process: its config, and the start and the stop of the node ([`crate::node`]).
 //!
 //! The unit passes no argument. The binary reads `/etc/ethswarm/cl-chain.toml` ([`CONFIG_PATH`])
 //! through the owner walk ([`svc_runtime::Config::load_root_owned`]: root owns the file and its
-//! path, and the service user cannot change either), then serves [`crate::node`] or
-//! [`crate::probe::service`] on its socket through [`svc_runtime::run_with`] until SIGTERM. The
-//! `README.md` of the crate has a complete config of node mode. A config of probe mode:
+//! path, and the service user cannot change either), then serves [`crate::node`] on its socket through
+//! [`svc_runtime::run_with`] until SIGTERM. The `README.md` of the crate has a complete config:
 //!
 //! ```toml
 //! network_dir = "/etc/ethswarm/network"   # or: network = "sepolia"
@@ -17,22 +15,18 @@
 //! [callers]
 //! cl-p2p = 991                            # UID of ethswarm-p2p
 //!
-//! [methods]                               # exactly these, to cl-p2p only
+//! [methods]                               # to each of [callers] exactly its methods (NODE_CALLERS)
 //! "/ethswarm.chain.v1.ReqRespService/GetStatus" = ["cl-p2p"]
-//! "/ethswarm.chain.v1.ReqRespService/BlocksByRange" = ["cl-p2p"]
-//! "/ethswarm.chain.v1.ReqRespService/BlocksByRoot" = ["cl-p2p"]   # optional in probe mode
-//! "/ethswarm.chain.v1.ReqRespService/DataColumnsByRange" = ["cl-p2p"]
-//! "/ethswarm.chain.v1.ReqRespService/DataColumnsByRoot" = ["cl-p2p"]
-//! "/ethswarm.chain.v1.GossipService/WatchSubscriptions" = ["cl-p2p"]
-//! "/ethswarm.chain.v1.GossipService/Validate" = ["cl-p2p"]
+//! # …
 //!
 //! [chain]
-//! mode = "probe"                                # "node" if it is not given
-//! reference_api_url = "http://127.0.0.1:5052"   # the reference node's beacon API
+//! mode = "node"                                 # optional, the only value
 //! node_id = "0x…"                               # our discv5 node ID: 32 bytes of hex
 //! verify_socket = "/run/ethswarm/cl-verify/cl-verify.sock"
 //! verify_uid = 993                              # UID of cl-verify's user
-//! columns_dir = "/var/lib/ethswarm-chain/columns"   # optional, this default
+//! data_dir = "/var/lib/ethswarm-chain"          # optional, this default
+//! p2p_socket = "/run/ethswarm/cl-p2p/cl-p2p.sock"   # optional, this default
+//! store_map_gib = 6144                          # optional, this default
 //! verify_timeout_ms = 5000                      # optional, this default
 //! verify_wait_ms = 30000                        # optional, this default: cl-verify's start
 //! allow_shared_uid_without_caller_separation = false   # optional, this default
@@ -40,29 +34,23 @@
 //! [chain.disk_budget]                           # optional, every key: the proposed values
 //! aggregate_mib = 49152                         # (crate::persist::budget::DiskBudget)
 //!
-//! [chain.engine]                                # optional
+//! [chain.engine]
 //! socket = "/run/ethswarm/cl-engine/cl-engine.sock"   # this default
 //! uid = 994                                     # UID of cl-engine's user
 //! ```
 //!
-//! - **`mode`** ([`Mode`]) is `"node"`, the beacon node, unless the config says otherwise. Its network
-//!   config must also have the values that the state transition compiles in ([`crate::compiled_config`]).
-//!   Before, the default was `"probe"`. So a config without the key is refused if it has a key of
-//!   probe mode, and a start without the key logs the mode.
-//!   - `reference_api_url` and `columns_dir` are keys of probe mode only.
-//!   - `data_dir` is a key of node mode only: the directory of all that the node stores
-//!     ([`DEFAULT_DATA_DIR`] unless given), an absolute path. [`crate::node`] has its layout and
-//!     what cl-store needs to read it.
-//!   - `p2p_socket` is a key of node mode only: cl-p2p's socket ([`DEFAULT_P2P_SOCKET`] unless given),
-//!     through which cl-chain asks peers for blocks, data columns and payload envelopes. Its server
-//!     must run as the `cl-p2p` of `[callers]`. The start does not wait for it, because cl-p2p waits for cl-chain.
-//!   - `store_map_gib` is a key of node mode only: the size that the store can grow to, in GiB
-//!     ([`DEFAULT_STORE_MAP_GIB`] unless given). It takes address space and no disk. Stop cl-store
-//!     before a start with another value: MDBX cannot change it while a reader has the store open,
-//!     and then cl-chain does not start.
-//!   - Node mode must have `[chain.engine] uid`.
-//!
-//!   A key of the other mode is refused.
+//! - **The network config** must have the values that the state transition compiles in
+//!   ([`crate::compiled_config`]).
+//! - **`data_dir`** is the directory of all that the node stores
+//!   ([`DEFAULT_DATA_DIR`] unless given), an absolute path. [`crate::node`] has its layout and
+//!   what cl-store needs to read it.
+//! - **`p2p_socket`** is cl-p2p's socket ([`DEFAULT_P2P_SOCKET`] unless given),
+//!   through which cl-chain asks peers for blocks, data columns and payload envelopes. Its server
+//!   must run as the `cl-p2p` of `[callers]`. The start does not wait for it, because cl-p2p waits for cl-chain.
+//! - **`store_map_gib`** is the size that the store can grow to, in GiB
+//!   ([`DEFAULT_STORE_MAP_GIB`] unless given). It takes address space and no disk. Stop cl-store
+//!   before a start with another value: MDBX cannot change it while a reader has the store open,
+//!   and then cl-chain does not start.
 //! - **A path** is absolute and below `/`, with no `..` and no NUL.
 //! - **The UIDs** of `[callers]`, `verify_uid` and `[chain.engine] uid` are never 0, and no two of
 //!   them are the same, because cl-chain knows a service by its UID only.
@@ -70,83 +58,57 @@
 //!   service runs as one user, as in the `ethswarm-bn` image. Services with one UID can then call
 //!   each other's methods, and one of them can pass for cl-verify or cl-engine. Each start with
 //!   this key logs a warning.
-//! - **`[callers]`** names only callers of the mode: `cl-p2p` in probe mode, [`NODE_CALLERS`] in
-//!   node mode. Another name is refused.
-//! - **The ACL** of probe mode must be exactly [`chain_acl`] of the `cl-p2p` caller: a config that
-//!   gives a method to another caller, or lists another method, is refused. It may leave out
-//!   [`BLOCKS_BY_ROOT`], as the configs from before that grant do. cl-p2p calls that method only
-//!   with a `store_socket`, which the probe's cl-p2p does not have.
-//! - **The ACL** of node mode admits more callers ([`NODE_CALLERS`]). `[callers]` must name
-//!   `cl-p2p`. Each of these callers that `[callers]` names must have exactly its methods.
-//! - **`reference_api_url`** is plain `http://` with no path, so it must reach the reference node
-//!   on this host or a private network: `localhost`, a loopback address, or a private IPv4
-//!   (10/8, 172.16/12, 192.168/16) or IPv6 unique-local (fc00::/7) address. Plain HTTP on a
-//!   shared network has no integrity: anyone on it can change what cl-chain gets. So the
-//!   preferred setup is an SSH tunnel to a loopback port; a private address is for a network
-//!   that only the probe and the reference share (the Kurtosis enclave network).
+//! - **`[callers]`** names only [`NODE_CALLERS`]. Another name is refused, and `cl-p2p` must be there.
+//! - **The ACL** must give each of these callers that `[callers]` names exactly its methods.
 //! - **`[chain.disk_budget]`** is the non-finality disk budget ([`crate::persist::budget`]): a
 //!   missing key is its default, an unknown key or a per-type cap above the aggregate is
-//!   refused. The column store of probe mode uses this table. The chain core of node mode uses it
-//!   too ([`crate::import::install::arm_core`]), and node mode keeps its free-space floor.
+//!   refused. The column store and the chain core use this table
+//!   ([`crate::import::install::arm_core`]), and the node keeps its free-space floor.
 //! - **`[chain.engine]`** is for the forkchoiceUpdated sender ([`crate::engine::client`]): `socket`
 //!   is cl-engine's socket ([`DEFAULT_ENGINE_SOCKET`]), an absolute path, and `uid` is the UID that
-//!   its server must run as. The newPayload client uses them too. Probe mode never connects.
-//! - **`node_id`** is public (the discv5 node ID of the probe's key, which cl-discv5 logs).
+//!   its server must run as, which the config must give. The newPayload client uses them too.
+//! - **`node_id`** is public (the discv5 node ID of the node's key, which cl-discv5 logs).
 //!   cl-chain never gets the key itself. The custody columns follow it.
 //!
-//! Exit codes. "Restarted" is for the unit of cl-node, with `RestartPreventExitStatus=2 64`. The probe's
-//! unit has `1 2 64`, so it does not restart after 1 either:
+//! Exit codes, which `RestartPreventExitStatus=2 64` of the unit reads:
 //!
 //! | Code | Meaning | Restarted |
 //! |---|---|---|
 //! | 0 | stopped on SIGTERM or SIGINT, in-flight calls drained (also during the wait for cl-verify) | no (a stop) |
-//! | 1 ([`EXIT_FAILED`]) | a start that failed. Most causes need an operator, but a store or a socket that is still held goes away by itself: the store, the data directory or its chain (node mode), the column store of another `node_id` (node mode), the socket's bind, an ACL of unserved methods, a cl-verify directory open to others (or still of another user at the end of the wait), a cl-verify server of another user | yes |
-//! | 2 ([`EXIT_CONFIG`]) | the config was refused, the network config has another value than the compiled one (node mode), or the store holds the custody of another `node_id` or of an unrecorded one (probe mode) | no |
+//! | 1 ([`EXIT_FAILED`]) | a start that failed. Most causes need an operator, but a store or a socket that is still held goes away by itself: the data directory, its stores (one of another `node_id`, or of an unrecorded one, too) or its chain, the socket's bind, an ACL of unserved methods, a cl-verify directory open to others (or still of another user at the end of the wait), a cl-verify server of another user | yes |
+//! | 2 ([`EXIT_CONFIG`]) | the config was refused, or the network config has another value than the compiled one | no |
 //! | 64 ([`EXIT_USAGE`]) | a command-line argument: the unit passes none | no |
-//! | 69 ([`EXIT_UNAVAILABLE`]) | cl-verify's directory or socket is not there within `verify_wait_ms`, the clock is before genesis, or a new store and no anchor from the reference to stamp it with | yes |
-//! | 70 ([`EXIT_SOFTWARE`]) | a fault of the run that a restart can fix: the server task, a drain past its deadline, `/metrics`, the service manager, a store that does not close within 10 s, a chain core that panicked (node mode) | yes |
+//! | 69 ([`EXIT_UNAVAILABLE`]) | cl-verify's directory or socket is not there within `verify_wait_ms`, or the clock is before genesis | yes |
+//! | 70 ([`EXIT_SOFTWARE`]) | a fault of the run that a restart can fix: the server task, a drain past its deadline, `/metrics`, the service manager, a store that does not close within 10 s, a chain core that panicked | yes |
 //! | 71 | the log writer could not start (`svc_runtime::telemetry::EXIT_NO_LOG_WRITER`) | yes |
 
-use crate::network::{chain_link, system_ms, ChainNetwork};
+use crate::network::ChainNetwork;
 use crate::node;
 use crate::persist::budget::DiskBudget;
-use crate::probe::service::{chain_acl, fetch_anchor, ProbePlan, ProbeService, CHAIN_METHODS};
-use crate::probe::BeaconApi;
-use crate::store_dir::{open_store_dir, OpenError};
-use crate::verify::client::KzgVerifier;
 use crate::verify::link::{
-    connect_verify, error_chain, verify_client, verify_dir_state, VerifyDirError,
-    DEFAULT_VERIFY_TIMEOUT, VERIFY_SOCKET_WAIT,
+    connect_verify, error_chain, verify_dir_state, VerifyDirError, DEFAULT_VERIFY_TIMEOUT,
+    VERIFY_SOCKET_WAIT,
 };
 use consensus_types::primitives::U256;
-use consensus_types::{EthSpec, Mainnet, Minimal};
+use consensus_types::{Mainnet, Minimal};
 use ipc::acl::{AclTables, MethodAcl};
 use ipc::hello::Preset;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
-use svc_runtime::{Config, Hooks, Services};
+use svc_runtime::{Config, Hooks};
 
 /// The config file of the deployed binary.
 pub const CONFIG_PATH: &str = "/etc/ethswarm/cl-chain.toml";
 
-/// Where the column store lives unless `columns_dir` says otherwise: under the unit's
-/// `StateDirectory=ethswarm-chain`.
-pub const DEFAULT_COLUMNS_DIR: &str = "/var/lib/ethswarm-chain/columns";
-
 /// The service that serves `ethswarm.chain.v1`, and its socket directory's name.
 pub const CHAIN_SERVICE: &str = "cl-chain";
 
-/// The caller cl-p2p: the only one of probe mode.
+/// The caller cl-p2p, which `[callers]` must name.
 pub const P2P_CALLER: &str = "cl-p2p";
 
-/// The blocks above cl-store's finalized slot by root: the one method of [`CHAIN_METHODS`] that
-/// a probe config may leave out.
-pub const BLOCKS_BY_ROOT: &str = "/ethswarm.chain.v1.ReqRespService/BlocksByRoot";
-
-/// Where node mode stores its data unless `data_dir` says otherwise: the unit's
+/// Where the node stores its data unless `data_dir` says otherwise: the unit's
 /// `StateDirectory=ethswarm-chain`.
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/ethswarm-chain";
 /// The default `store_map_gib`: 6 TiB. A serve window of payload envelopes of the largest size takes
@@ -156,14 +118,14 @@ pub const DEFAULT_STORE_MAP_GIB: u32 = 6 * 1024;
 
 const SUBSCRIBE: &str = "/ethswarm.chain.v1.EventsService/Subscribe";
 
-/// The callers of node mode, each with the `ethswarm.chain.v1` methods that it calls.
+/// The callers of cl-chain, each with the `ethswarm.chain.v1` methods that it calls.
 pub const NODE_CALLERS: [(&str, &[&str]); 4] = [
     (
         P2P_CALLER,
         &[
             "/ethswarm.chain.v1.ReqRespService/GetStatus",
             "/ethswarm.chain.v1.ReqRespService/BlocksByRange",
-            BLOCKS_BY_ROOT,
+            "/ethswarm.chain.v1.ReqRespService/BlocksByRoot",
             "/ethswarm.chain.v1.ReqRespService/PayloadEnvelopesByRange",
             "/ethswarm.chain.v1.ReqRespService/PayloadEnvelopesByRoot",
             "/ethswarm.chain.v1.ReqRespService/DataColumnsByRange",
@@ -215,7 +177,7 @@ pub const EXIT_UNAVAILABLE: u8 = 69;
 /// A fault of the run that a restart can fix (`EX_SOFTWARE`): restarted.
 pub const EXIT_SOFTWARE: u8 = 70;
 
-/// How long the store's writer gets to finish after the drain, so that the stop ends within
+/// How long the chain core and the stores get to close after the drain, so that the stop ends within
 /// the unit's stop timeout.
 pub const STORE_CLOSE: Duration = Duration::from_secs(10);
 
@@ -225,33 +187,17 @@ pub const MAX_VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest `verify_wait_ms`: well within the unit's restart delay.
 pub const MAX_VERIFY_WAIT: Duration = Duration::from_secs(600);
 
-/// The `mode` key.
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum ModeKey {
-    Probe,
-    #[default]
-    Node,
-}
-
-/// Why a config with a key of probe mode and no `mode` is refused.
-const PROBE_WITHOUT_MODE: &str =
-    "missing: the default is \"node\" now. A config with reference_api_url \
-                                  or columns_dir needs mode = \"probe\"";
-
 /// The `[chain]` table.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChainTable {
-    mode: Option<ModeKey>,
+    mode: Option<String>,
     data_dir: Option<PathBuf>,
     #[serde(default)]
     allow_shared_uid_without_caller_separation: bool,
-    reference_api_url: Option<String>,
     node_id: String,
     verify_socket: PathBuf,
     verify_uid: u32,
-    columns_dir: Option<PathBuf>,
     p2p_socket: Option<PathBuf>,
     store_map_gib: Option<u32>,
     verify_timeout_ms: Option<u64>,
@@ -279,36 +225,15 @@ impl Default for EngineTable {
     }
 }
 
-/// Which mode runs (`[chain] mode`), with the settings that only this mode has.
-#[derive(Debug)]
-pub enum Mode {
-    /// Probe mode: it stores the custody columns that a reference node vouches for.
-    Probe {
-        /// The reference node's beacon API.
-        reference: BeaconApi,
-        /// The column store's directory.
-        columns_dir: PathBuf,
-    },
-    /// The beacon node ([`crate::node`]).
-    Node {
-        /// The directory of all that the node stores.
-        data_dir: PathBuf,
-        /// The UID cl-engine runs as.
-        engine_uid: u32,
-        /// cl-p2p's socket. Its server runs as [`ChainSettings::caller_uid`].
-        p2p_socket: PathBuf,
-        /// The upper limit of the memory map of the store, in GiB (`store_map_gib`).
-        store_map_gib: u32,
-    },
-}
-
 /// What cl-chain runs with, read from its config and checked.
 #[derive(Debug)]
 pub struct ChainSettings {
-    /// The mode, and what only this mode has.
-    pub mode: Mode,
-    /// The config has no `mode`, so it is node mode.
-    pub mode_is_default: bool,
+    /// The directory of all that the node stores.
+    pub data_dir: PathBuf,
+    /// cl-p2p's socket. Its server runs as [`Self::caller_uid`].
+    pub p2p_socket: PathBuf,
+    /// The upper limit of the memory map of the store, in GiB (`store_map_gib`).
+    pub store_map_gib: u32,
     /// The network.
     pub network: ChainNetwork,
     /// Our node ID.
@@ -329,6 +254,8 @@ pub struct ChainSettings {
     pub disk_budget: DiskBudget,
     /// cl-engine's socket (`[chain.engine] socket`).
     pub engine_socket: PathBuf,
+    /// The UID cl-engine runs as.
+    pub engine_uid: u32,
 }
 
 /// Why the config was refused.
@@ -343,7 +270,7 @@ pub enum SettingsError {
     /// The network gives no network hello.
     #[error("the network: {0}")]
     Network(String),
-    /// The ACL is not the one of the mode.
+    /// The ACL is not the one of [`NODE_CALLERS`].
     #[error("the method ACL must give exactly {want}, and nothing else: {why}")]
     Acl {
         /// Each caller with its methods.
@@ -375,18 +302,16 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
         key,
         why: why.to_owned(),
     };
-    // Before the ACL: the one of a probe config is wrong for the default.
-    if table.mode.is_none() && (table.reference_api_url.is_some() || table.columns_dir.is_some()) {
-        return Err(key("mode", PROBE_WITHOUT_MODE));
+    if table.mode.as_deref().is_some_and(|mode| mode != "node") {
+        return Err(key("mode", "want \"node\", its only value"));
     }
-    let mode_key = table.mode.unwrap_or_default();
     let genesis = config
         .genesis
         .ok_or_else(|| SettingsError::NoGenesis(config.network.name()))?;
     let network = ChainNetwork::new(BUILD, config.chain.clone(), genesis)
         .map_err(|e| SettingsError::Network(e.to_string()))?;
     check_uids(config, &table)?;
-    let caller_uid = caller(config, mode_key)?;
+    let caller_uid = caller(config)?;
     let node_id = node_id(&table.node_id).map_err(|why| key("node_id", why))?;
     let path = |name: &'static str, path: PathBuf| match path_fault(&path) {
         None => Ok(path),
@@ -396,47 +321,13 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
         path(name, given.unwrap_or_else(|| PathBuf::from(default)))
     };
     let verify_socket = path("verify_socket", table.verify_socket)?;
-    let mode = match mode_key {
-        ModeKey::Probe => {
-            if table.data_dir.is_some() {
-                return Err(key("data_dir", "is only for mode = \"node\""));
-            }
-            if table.p2p_socket.is_some() {
-                return Err(key("p2p_socket", "is only for mode = \"node\""));
-            }
-            if table.store_map_gib.is_some() {
-                return Err(key("store_map_gib", "is only for mode = \"node\""));
-            }
-            let url = table
-                .reference_api_url
-                .ok_or_else(|| key("reference_api_url", "missing: mode = \"probe\" needs it"))?;
-            Mode::Probe {
-                reference: reference_api(&url).map_err(|why| key("reference_api_url", &why))?,
-                columns_dir: path_or("columns_dir", table.columns_dir, DEFAULT_COLUMNS_DIR)?,
-            }
-        }
-        ModeKey::Node => {
-            let only_probe = "is only for mode = \"probe\"";
-            if table.reference_api_url.is_some() {
-                return Err(key("reference_api_url", only_probe));
-            }
-            if table.columns_dir.is_some() {
-                return Err(key("columns_dir", only_probe));
-            }
-            Mode::Node {
-                data_dir: path_or("data_dir", table.data_dir, DEFAULT_DATA_DIR)?,
-                engine_uid: table
-                    .engine
-                    .uid
-                    .ok_or_else(|| key("engine.uid", "missing: mode = \"node\" needs it"))?,
-                p2p_socket: path_or("p2p_socket", table.p2p_socket, DEFAULT_P2P_SOCKET)?,
-                store_map_gib: match table.store_map_gib.unwrap_or(DEFAULT_STORE_MAP_GIB) {
-                    0 => return Err(key("store_map_gib", "want 1 or more")),
-                    gib => gib,
-                },
-            }
-        }
+    let data_dir = path_or("data_dir", table.data_dir, DEFAULT_DATA_DIR)?;
+    let p2p_socket = path_or("p2p_socket", table.p2p_socket, DEFAULT_P2P_SOCKET)?;
+    let store_map_gib = match table.store_map_gib.unwrap_or(DEFAULT_STORE_MAP_GIB) {
+        0 => return Err(key("store_map_gib", "want 1 or more")),
+        gib => gib,
     };
+    let engine_uid = (table.engine.uid).ok_or_else(|| key("engine.uid", "missing"))?;
     let engine_socket = path("engine.socket", table.engine.socket)?;
     let verify_timeout = match table.verify_timeout_ms {
         None => DEFAULT_VERIFY_TIMEOUT,
@@ -457,8 +348,9 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
         .check()
         .map_err(|why| key("disk_budget", &why))?;
     Ok(ChainSettings {
-        mode,
-        mode_is_default: table.mode.is_none(),
+        data_dir,
+        p2p_socket,
+        store_map_gib,
         network,
         node_id,
         verify_socket,
@@ -469,6 +361,7 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
         shared_uid: table.allow_shared_uid_without_caller_separation,
         disk_budget: table.disk_budget,
         engine_socket,
+        engine_uid,
     })
 }
 
@@ -518,38 +411,23 @@ fn check_uids(config: &Config, table: &ChainTable) -> Result<(), SettingsError> 
     Ok(())
 }
 
-/// The UID of `cl-p2p` in `[callers]`, once the ACL is exactly the one of `mode`.
-fn caller(config: &Config, mode: ModeKey) -> Result<u32, SettingsError> {
+/// The UID of `cl-p2p` in `[callers]`, once the ACL is exactly the one of [`NODE_CALLERS`].
+fn caller(config: &Config) -> Result<u32, SettingsError> {
     let refused = |why: String| SettingsError::Acl {
-        want: match mode {
-            ModeKey::Probe => format!(
-                "{CHAIN_METHODS:?} to [callers] {P2P_CALLER} ({BLOCKS_BY_ROOT} may be left out)"
-            ),
-            ModeKey::Node => format!("its methods to each of these [callers]: {NODE_CALLERS:?}"),
-        },
+        want: format!("its methods to each of these [callers]: {NODE_CALLERS:?}"),
         why,
     };
     let uid = *config
         .callers
         .get(P2P_CALLER)
         .ok_or_else(|| refused(format!("[callers] has no {P2P_CALLER}")))?;
-    let known: Vec<&str> = match mode {
-        ModeKey::Probe => vec![P2P_CALLER],
-        ModeKey::Node => NODE_CALLERS.iter().map(|(name, _)| *name).collect(),
-    };
+    let known: Vec<&str> = NODE_CALLERS.iter().map(|(name, _)| *name).collect();
     if let Some(name) = (config.callers.keys()).find(|name| !known.contains(&name.as_str())) {
         return Err(refused(format!(
-            "[callers] {name:?} is not a caller of this mode ({known:?})"
+            "[callers] {name:?} is not a caller of cl-chain ({known:?})"
         )));
     }
-    // A probe config with the grant is held to the ACL with it, another one to the ACL without.
-    let has_by_root = config.acl.methods().any(|m| m == BLOCKS_BY_ROOT);
-    let want = match mode {
-        ModeKey::Probe if has_by_root => chain_acl(uid),
-        ModeKey::Probe => acl_before_blocks_by_root(uid),
-        ModeKey::Node => node_acl(&config.callers),
-    }
-    .map_err(refused)?;
+    let want = node_acl(&config.callers).map_err(refused)?;
     if config.acl == want {
         return Ok(uid);
     }
@@ -570,17 +448,7 @@ fn caller(config: &Config, mode: ModeKey) -> Result<u32, SettingsError> {
     )))
 }
 
-/// The probe's ACL in a config from before the [`BLOCKS_BY_ROOT`] grant: the rest of
-/// [`CHAIN_METHODS`] to cl-p2p at `uid`.
-fn acl_before_blocks_by_root(uid: u32) -> Result<MethodAcl, String> {
-    let methods = CHAIN_METHODS.into_iter().filter(|m| *m != BLOCKS_BY_ROOT);
-    acl(
-        &[(P2P_CALLER.to_owned(), uid)].into(),
-        methods.map(|method| (P2P_CALLER, method)),
-    )
-}
-
-/// The ACL of node mode: to each of [`NODE_CALLERS`] that `callers` names, its methods.
+/// cl-chain's ACL: to each of [`NODE_CALLERS`] that `callers` names, its methods.
 fn node_acl(callers: &BTreeMap<String, u32>) -> Result<MethodAcl, String> {
     let grants = NODE_CALLERS
         .into_iter()
@@ -606,24 +474,6 @@ fn acl<'a>(
     MethodAcl::from_tables(CHAIN_SERVICE, &tables).map_err(|e| e.to_string())
 }
 
-/// The reference API at `url`, if it is on this host or a private network.
-fn reference_api(url: &str) -> Result<BeaconApi, String> {
-    let uri: http::Uri = url.parse().map_err(|_| "not a URL".to_owned())?;
-    let host = uri.host().unwrap_or_default();
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    let local = host == "localhost"
-        || host.parse::<IpAddr>().is_ok_and(|ip| match ip {
-            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-            IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
-        });
-    if !local {
-        return Err(
-            "plain http:// reaches only localhost, a loopback or a private address".to_owned(),
-        );
-    }
-    BeaconApi::new(url, crate::probe::DEFAULT_API_TIMEOUT).map_err(|e| e.to_string())
-}
-
 /// A node ID: `0x` and 64 hex digits, big-endian.
 fn node_id(text: &str) -> Result<U256, &'static str> {
     let hex = text.strip_prefix("0x").ok_or("want 0x and 64 hex digits")?;
@@ -634,20 +484,19 @@ fn node_id(text: &str) -> Result<U256, &'static str> {
     Ok(U256::from_be_bytes(bytes))
 }
 
-/// Why [`serve`] stopped other than cleanly.
+/// Why [`run`] stopped other than cleanly.
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
-    /// cl-verify did not accept, the clock is before genesis, or a new store has no anchor:
-    /// a restart can fix it.
+    /// cl-verify did not accept, or the clock is before genesis: a restart can fix it.
     #[error("{0}")]
     Unavailable(String),
-    /// The config does not fit the host: the store is another node ID's.
+    /// The config does not fit the node: the network config has another value than the compiled one.
     #[error("{0}")]
     Config(String),
     /// The start failed. An operator must fix most of the causes.
     #[error("{0}")]
     Failed(String),
-    /// A fault of the run that a restart can fix: the store did not close in time.
+    /// A fault of the run that a restart can fix: the core stopped early, or did not stop in time.
     #[error("{0}")]
     Software(String),
     /// The runtime stopped on an error.
@@ -684,39 +533,6 @@ pub fn verify_unreachable(socket: &Path, err: &tonic::transport::Error) -> Serve
     } else {
         ServeError::Unavailable(shown)
     }
-}
-
-/// Closes the store `value` (drops it on a blocking thread), waiting `limit` at most. `pending`
-/// is how many columns were still on their way into it.
-///
-/// # Errors
-///
-/// [`ServeError::Software`] (70) if it did not close in time: the columns still on their way
-/// are lost, and the drop goes on alone.
-pub async fn close_within<T: Send + 'static>(
-    value: T,
-    pending: usize,
-    limit: Duration,
-) -> Result<(), ServeError> {
-    if drop_within(value, limit).await {
-        return Ok(());
-    }
-    tracing::warn!(
-        limit_ms = limit.as_millis() as u64,
-        pending,
-        "the column store did not close in time; stopping without it"
-    );
-    Err(ServeError::Software(format!(
-        "the column store did not close within {limit:?}: {pending} columns were still on their \
-         way into it and are lost"
-    )))
-}
-
-/// Drops `value` on a blocking thread, waiting `limit` at most; whether it was dropped in time.
-/// A drop that takes longer goes on alone.
-pub async fn drop_within<T: Send + 'static>(value: T, limit: Duration) -> bool {
-    let dropping = tokio::task::spawn_blocking(move || drop(value));
-    matches!(tokio::time::timeout(limit, dropping).await, Ok(Ok(())))
 }
 
 /// The pause between two looks for cl-verify's directory.
@@ -759,104 +575,16 @@ async fn wait_for_verify_dir(
     }
 }
 
-/// Opens the probe service of `settings` with `kzg`, serves it as `config` says until
-/// `hooks.shutdown`, ends its `WatchSubscriptions` streams and drains. Its metrics go to
-/// `hooks.unprefixed`. Must be called within a tokio runtime.
-///
-/// # Errors
-///
-/// The settings are of node mode ([`ServeError::Config`]), the clock is before genesis or a new
-/// store has no anchor ([`ServeError::Unavailable`]), the store does not open, or the runtime
-/// stopped on an error.
-pub async fn serve<E: EthSpec, V: KzgVerifier + 'static>(
-    config: Config,
-    settings: &ChainSettings,
-    kzg: V,
-    mut hooks: Hooks,
-) -> Result<(), ServeError> {
-    let Mode::Probe {
-        reference,
-        columns_dir,
-    } = &settings.mode
-    else {
-        return Err(ServeError::Config("the settings are of node mode".into()));
-    };
-    let now = system_ms();
-    let net = &settings.network;
-    let link = chain_link::<E>(net, now).map_err(ServeError::Unavailable)?;
-    let cgc_set_slot = net
-        .slot_at(now)
-        .ok_or_else(|| ServeError::Unavailable("the clock is before genesis".into()))?;
-    open_store_dir(columns_dir, config.ownership.uid).map_err(ServeError::Failed)?;
-    // A new store is stamped from the reference's finalized block. A store stamped before
-    // needs none, so a reference that does not answer now fails only a first start.
-    let anchor = match fetch_anchor(reference).await {
-        Ok(anchor) => Some(anchor),
-        Err(e) => {
-            tracing::warn!(error = %e, "no anchor from the reference");
-            None
-        }
-    };
-    let plan = ProbePlan {
-        link,
-        node_id: settings.node_id,
-        columns_dir: columns_dir.clone(),
-        reference: reference.clone(),
-        kzg,
-        verify_timeout: settings.verify_timeout,
-        cgc_set_slot,
-        anchor,
-        disk_budget: settings.disk_budget,
-    };
-    let service =
-        ProbeService::<E, V>::open(net, plan, &mut hooks.unprefixed).map_err(|e| match e {
-            OpenError::NodeIdChanged { .. } | OpenError::NodeIdUnknown { .. } => {
-                ServeError::Config(e.to_string())
-            }
-            OpenError::NoAnchor => ServeError::Unavailable(e.to_string()),
-            OpenError::Failed(why) => ServeError::Failed(why),
-        })?;
-    tracing::info!(
-        columns = ?service.custody_columns(),
-        cgc = service.custody_group_count(),
-        cgc_set_slot = service.cgc_set_slot(),
-        store = %columns_dir.display(),
-        "probe mode: custody columns"
-    );
-    // A Status never waits on the reference API: sampled now, so the first one has one.
-    if let Err(e) = service.sample_reference().await {
-        tracing::warn!(error = %e, "no reference sample for our Status yet");
-    }
-    let services = Services::new()
-        .add_service(service.req_resp_server().into_service())
-        .add_service(service.gossip_server().into_service());
-    // Streams that stay open would hold the drain to its deadline: they end first.
-    let stop = service.stream_stop();
-    let shutdown = std::mem::replace(&mut hooks.shutdown, Box::pin(std::future::pending()));
-    hooks.shutdown = Box::pin(async move {
-        shutdown.await;
-        stop.end_streams();
-    });
-    let result = svc_runtime::run_with(config, services, hooks).await;
-    // The store's writer finishes what it was given, off the runtime's workers, within a
-    // limit: the stop must end within the unit's stop timeout. A store that does not close in
-    // time is 70, unless the run itself failed.
-    let pending = service.pending();
-    let closed = close_within(service, pending, STORE_CLOSE).await;
-    result.map_err(ServeError::from)?;
-    closed
-}
-
 /// Connects to cl-verify (its socket directory checked, its server's UID checked) and runs
-/// [`serve`], or [`node::serve`] in node mode, under the preset of the network, with systemd's notification and SIGTERM/SIGINT.
+/// [`node::serve`] under the preset of the network, with systemd's notification and SIGTERM/SIGINT.
 /// A signal during the wait for cl-verify ends it at once, with `Ok`. Must be called within a
 /// tokio runtime.
 ///
 /// # Errors
 ///
-/// As [`serve`] and [`node::serve`]; and cl-verify's socket directory is open to other users
+/// As [`node::serve`]; and cl-verify's socket directory is open to other users
 /// ([`ServeError::Failed`]) or cl-verify does not accept within `verify_wait_ms`
-/// ([`ServeError::Unavailable`]). Node mode checks the compiled config before the wait for cl-verify.
+/// ([`ServeError::Unavailable`]). The compiled config is checked before the wait for cl-verify.
 pub async fn run(config: Config, settings: ChainSettings) -> Result<(), ServeError> {
     if settings.shared_uid {
         tracing::warn!(
@@ -865,16 +593,7 @@ pub async fn run(config: Config, settings: ChainSettings) -> Result<(), ServeErr
              method that the method ACL gives to one of them"
         );
     }
-    if settings.mode_is_default {
-        tracing::info!(
-            "[chain] has no mode: cl-chain runs as a beacon node (mode = \"node\"). Before, the \
-             default was \"probe\""
-        );
-    }
-    let node = matches!(settings.mode, Mode::Node { .. });
-    if node {
-        node::check_config(&settings.network)?;
-    }
+    node::check_config(&settings.network)?;
     let mut hooks = Hooks::systemd().map_err(|e| ServeError::Failed(format!("signals: {e}")))?;
     let socket = &settings.verify_socket;
     // One wait for cl-verify's directory and then its socket, `verify_wait_ms` in all.
@@ -894,17 +613,9 @@ pub async fn run(config: Config, settings: ChainSettings) -> Result<(), ServeErr
         }
         reached = reach => reached?,
     };
-    let preset = settings.network.preset();
-    if node {
-        return match preset {
-            Preset::Minimal => node::serve::<Minimal>(config, &settings, channel, hooks).await,
-            Preset::Mainnet => node::serve::<Mainnet>(config, &settings, channel, hooks).await,
-        };
-    }
-    let kzg = verify_client(&settings.network, channel);
-    match preset {
-        Preset::Minimal => serve::<Minimal, _>(config, &settings, kzg, hooks).await,
-        Preset::Mainnet => serve::<Mainnet, _>(config, &settings, kzg, hooks).await,
+    match settings.network.preset() {
+        Preset::Minimal => node::serve::<Minimal>(config, &settings, channel, hooks).await,
+        Preset::Mainnet => node::serve::<Mainnet>(config, &settings, channel, hooks).await,
     }
 }
 
@@ -1004,10 +715,9 @@ fn run_runtime(config: Config, settings: ChainSettings) -> u8 {
 mod tests {
     use super::*;
 
-    pub(super) const NODE_ID: &str =
-        "0x0000000000000000000000000000000000000000000000000000000000000007";
+    const NODE_ID: &str = "0x0000000000000000000000000000000000000000000000000000000000000007";
 
-    pub(super) fn parse(text: &str) -> Result<ChainSettings, SettingsError> {
+    fn parse(text: &str) -> Result<ChainSettings, SettingsError> {
         let config = Config::from_toml(CHAIN_SERVICE, text, Path::new("cl-chain.toml"))?;
         settings(&config)
     }
@@ -1063,27 +773,30 @@ mod tests {
         assert!(err.to_string().contains("verify_uid"), "{err}");
     }
 
+    /// An unknown key stops the start, and so does a config of the probe mode of older builds. The
+    /// error names the key.
     #[test]
     fn an_unknown_key_is_refused() {
-        let err = parse(&node("listen = 1\n")).unwrap_err();
-        assert!(matches!(err, SettingsError::Config(_)), "{err}");
-    }
-
-    #[test]
-    fn the_mode_is_node_unless_the_config_says_probe() {
-        for (extra, default) in [("", true), ("mode = \"node\"\n", false)] {
-            let s = parse(&node(extra)).unwrap();
-            assert!(matches!(s.mode, Mode::Node { .. }), "{:?}", s.mode);
-            assert_eq!(s.mode_is_default, default, "{extra}");
+        for (key, value) in [
+            ("listen", "1"),
+            ("reference_api_url", "\"http://127.0.0.1:5052\""),
+            ("columns_dir", "\"/srv/columns\""),
+        ] {
+            let err = parse(&node(&format!("{key} = {value}\n"))).unwrap_err();
+            assert!(matches!(err, SettingsError::Config(_)), "{key}: {err}");
+            let want = format!("unknown field `{key}`");
+            assert!(err.to_string().contains(&want), "{key}: {err}");
         }
-        for other in ["full", "Node", ""] {
-            let err = parse(&node(&format!("mode = \"{other}\"\n"))).unwrap_err();
-            assert!(matches!(err, SettingsError::Config(_)), "{other}: {err}");
+        for mode in ["probe", "Node", ""] {
+            let err = parse(&node(&format!("mode = \"{mode}\"\n"))).unwrap_err();
+            let want = "[chain] mode: want \"node\", its only value";
+            assert_eq!(err.to_string(), want, "{mode}");
         }
+        assert!(parse(&node("mode = \"node\"\n")).is_ok());
     }
 
     /// The config of a node with each caller, and `extra` in its `[chain]` table.
-    pub(super) fn node(extra: &str) -> String {
+    fn node(extra: &str) -> String {
         node_text(&node_callers(), &node_table(extra, "uid = 994\n"))
     }
 
@@ -1127,21 +840,12 @@ mod tests {
     fn takes_the_data_directory_and_the_engine_uid() {
         let node = |extra: &str, engine: &str| {
             let s = parse(&node_text(&node_callers(), &node_table(extra, engine)))?;
-            let Mode::Node {
-                data_dir,
-                engine_uid,
-                p2p_socket,
-                store_map_gib,
-            } = s.mode
-            else {
-                panic!("node mode, got {:?}", s.mode);
-            };
             Ok((
-                data_dir,
-                engine_uid,
+                s.data_dir,
+                s.engine_uid,
                 s.engine_socket,
-                p2p_socket,
-                store_map_gib,
+                s.p2p_socket,
+                s.store_map_gib,
             ))
         };
         assert_eq!(
@@ -1260,7 +964,7 @@ mod tests {
         }
     }
 
-    pub(super) const SHARED_UID: &str = "allow_shared_uid_without_caller_separation = true\n";
+    const SHARED_UID: &str = "allow_shared_uid_without_caller_separation = true\n";
 
     /// A node config whose UIDs are, in order, those of cl-p2p, cl-store, cl-sync, cl-api,
     /// cl-verify and cl-engine.
@@ -1372,6 +1076,9 @@ mod tests {
         let unit = file("../cl-node/tests/golden/ethswarm-chain.service");
         let prevent = format!("\nRestartPreventExitStatus={EXIT_CONFIG} {EXIT_USAGE}\n");
         assert!(unit.contains(&prevent), "{unit}");
+        // Within the stop timeout of the unit.
+        assert!(unit.contains("\nTimeoutStopSec=30s\n"), "{unit}");
+        assert!(STORE_CLOSE < Duration::from_secs(30));
     }
 
     fn file(path: &str) -> String {
@@ -1389,20 +1096,8 @@ mod tests {
         let (text, _) = text.split_once("```").unwrap();
         let text = text.replace("0x<64 hex digits>", NODE_ID);
         let s = parse(&text).unwrap();
-        let Mode::Node {
-            data_dir,
-            engine_uid,
-            ..
-        } = &s.mode
-        else {
-            panic!("{:?}", s.mode);
-        };
-        assert_eq!(
-            (data_dir.as_path(), *engine_uid),
-            (Path::new(DEFAULT_DATA_DIR), 994)
-        );
-        assert!(!s.mode_is_default);
-        assert_eq!((s.caller_uid, s.verify_uid), (991, 993));
+        assert_eq!(s.data_dir, Path::new(DEFAULT_DATA_DIR));
+        assert_eq!((s.caller_uid, s.verify_uid, s.engine_uid), (991, 993, 994));
         for (caller, _) in NODE_CALLERS {
             assert!(text.contains(&format!("\n{caller} = ")), "{caller}");
         }
@@ -1511,270 +1206,5 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "refused at once"
         );
-    }
-}
-
-/// What goes with probe mode.
-#[cfg(test)]
-mod probe_tests {
-    use super::tests::{parse, NODE_ID, SHARED_UID};
-    use super::*;
-
-    /// A cl-chain config with `chain` as its `[chain]` table, cl-p2p at UID 991 on `methods`.
-    fn text(methods: &[&str], chain: &str) -> String {
-        let mut text = "network = \"sepolia\"\nmetrics_port = 9102\n\n[socket]\ngroup = 990\n\n\
-                        [callers]\ncl-p2p = 991\n\n[methods]\n"
-            .to_owned();
-        for m in methods {
-            text.push_str(&format!("\"{m}\" = [\"cl-p2p\"]\n"));
-        }
-        text.push_str("\n[chain]\n");
-        text.push_str(chain);
-        text
-    }
-
-    fn chain_table(extra: &str) -> String {
-        format!(
-            "mode = \"probe\"\n\
-             reference_api_url = \"http://127.0.0.1:5052\"\nnode_id = \"{NODE_ID}\"\n\
-             verify_socket = \"/run/ethswarm/cl-verify/cl-verify.sock\"\nverify_uid = 993\n{extra}"
-        )
-    }
-
-    #[test]
-    fn the_column_store_has_a_default_directory() {
-        for (extra, want) in [
-            ("", DEFAULT_COLUMNS_DIR),
-            ("columns_dir = \"/srv/columns\"\n", "/srv/columns"),
-        ] {
-            let s = parse(&text(&CHAIN_METHODS, &chain_table(extra))).unwrap();
-            let Mode::Probe { columns_dir, .. } = &s.mode else {
-                panic!("probe mode, got {:?}", s.mode);
-            };
-            assert_eq!(columns_dir, Path::new(want));
-            assert!(!s.mode_is_default);
-        }
-        assert!(Path::new(DEFAULT_COLUMNS_DIR).starts_with(DEFAULT_DATA_DIR));
-    }
-
-    /// A config from before `mode` was needed is of probe mode. It does not start as a node, and the refusal
-    /// names the key.
-    #[test]
-    fn a_probe_config_without_a_mode_is_refused() {
-        let table = chain_table("").replace("mode = \"probe\"\n", "");
-        let no_reference = table.replace("reference_api_url = \"http://127.0.0.1:5052\"\n", "");
-        for table in [table, no_reference + "columns_dir = \"/srv/columns\"\n"] {
-            let err = parse(&text(&CHAIN_METHODS, &table)).unwrap_err();
-            assert!(
-                matches!(&err, SettingsError::Key { key: "mode", .. }),
-                "{table}: {err}"
-            );
-            assert!(err.to_string().contains("mode = \"probe\""), "{err}");
-        }
-    }
-
-    /// The ACL of probe mode is exactly cl-p2p on the seven methods, `BlocksByRange` (#146) and
-    /// `BlocksByRoot` (#1648) among them: one fewer (each left out in turn), one more, or another
-    /// caller is refused. Only `BlocksByRoot` may be left out, and no second method with it.
-    #[test]
-    fn the_acl_is_cl_p2p_on_seven_methods_only() {
-        assert_eq!(CHAIN_METHODS.len(), 7);
-        assert!(CHAIN_METHODS.contains(&"/ethswarm.chain.v1.ReqRespService/BlocksByRange"));
-        assert!(CHAIN_METHODS.contains(&"/ethswarm.chain.v1.ReqRespService/BlocksByRoot"));
-        for left_out in CHAIN_METHODS {
-            let mut fewer = CHAIN_METHODS.to_vec();
-            fewer.retain(|m| *m != left_out);
-            let parsed = parse(&text(&fewer, &chain_table("")));
-            if left_out == BLOCKS_BY_ROOT {
-                assert_eq!(parsed.unwrap().caller_uid, 991);
-                continue;
-            }
-            let err = parsed.unwrap_err();
-            assert!(matches!(err, SettingsError::Acl { .. }), "{err}");
-            assert!(err.to_string().contains(left_out), "{err}");
-            fewer.retain(|m| *m != BLOCKS_BY_ROOT);
-            let err = parse(&text(&fewer, &chain_table(""))).unwrap_err();
-            assert!(matches!(err, SettingsError::Acl { .. }), "{err}");
-        }
-        let mut more = CHAIN_METHODS.to_vec();
-        more.push("/ethswarm.chain.v1.ReqRespService/GetMetadata");
-        let err = parse(&text(&more, &chain_table(""))).unwrap_err();
-        assert!(matches!(err, SettingsError::Acl { .. }), "{err}");
-        assert!(err.to_string().contains("GetMetadata\": [991]"), "{err}");
-        // The same mistake without the optional grant: the error does not call that grant wrong.
-        more.retain(|m| *m != BLOCKS_BY_ROOT);
-        let err = parse(&text(&more, &chain_table("")))
-            .unwrap_err()
-            .to_string();
-        let (_, wrong) = err.split_once("these UIDs: ").unwrap();
-        assert!(wrong.contains("GetMetadata\": [991]"), "{err}");
-        assert!(!wrong.contains(BLOCKS_BY_ROOT), "{err}");
-        let api = text(&CHAIN_METHODS, &chain_table(""))
-            .replace("cl-p2p = 991\n", "cl-p2p = 991\ncl-api = 995\n")
-            .replace(
-                "GetStatus\" = [\"cl-p2p\"]",
-                "GetStatus\" = [\"cl-p2p\", \"cl-api\"]",
-            );
-        let err = parse(&api).unwrap_err();
-        assert!(matches!(err, SettingsError::Acl { .. }), "{err}");
-        let no_p2p = text(&CHAIN_METHODS, &chain_table(""))
-            .replace("cl-p2p = 991\n", "cl-api = 995\n")
-            .replace("[\"cl-p2p\"]", "[\"cl-api\"]");
-        let err = parse(&no_p2p).unwrap_err();
-        assert!(err.to_string().contains("no cl-p2p"), "{err}");
-    }
-
-    #[test]
-    fn the_reference_is_local_and_the_column_store_absolute() {
-        let cases = [
-            (
-                chain_table("").replace("127.0.0.1:5052", "203.0.113.9:5052"),
-                "reference_api_url",
-            ),
-            (
-                chain_table("").replace("127.0.0.1:5052", "ref.example:5052"),
-                "reference_api_url",
-            ),
-            (
-                chain_table("").replace("http://127.0.0.1:5052", "https://127.0.0.1"),
-                "reference_api_url",
-            ),
-            (
-                chain_table("").replace("127.0.0.1:5052", "127.0.0.1:5052/key"),
-                "reference_api_url",
-            ),
-            (chain_table("columns_dir = \"columns\"\n"), "columns_dir"),
-        ];
-        for (table, want) in cases {
-            let err = parse(&text(&CHAIN_METHODS, &table)).unwrap_err();
-            assert!(
-                matches!(&err, SettingsError::Key { key, .. } if *key == want),
-                "{table}: {err}"
-            );
-            // The refusal never quotes the value.
-            assert!(!err.to_string().contains("203.0.113.9"), "{err}");
-        }
-        // Private and unique-local addresses are local, as on the devnet's network.
-        for host in [
-            "10.1.2.3",
-            "172.16.0.2",
-            "192.168.1.1",
-            "[fd00::1]",
-            "[::1]",
-            "localhost",
-        ] {
-            let table = chain_table("").replace("127.0.0.1", host);
-            assert!(parse(&text(&CHAIN_METHODS, &table)).is_ok(), "{host}");
-        }
-    }
-
-    /// A key of node mode in a probe config is refused, and so is a probe config with no
-    /// reference. The UID of cl-engine is not a key of one mode: `[chain.engine]` is in both.
-    #[test]
-    fn probe_mode_refuses_the_data_directory_and_needs_its_reference() {
-        let no_reference =
-            chain_table("").replace("reference_api_url = \"http://127.0.0.1:5052\"\n", "");
-        for (table, want) in [
-            (chain_table("data_dir = \"/srv/chain\"\n"), "data_dir"),
-            (chain_table("p2p_socket = \"/srv/p.sock\"\n"), "p2p_socket"),
-            (no_reference, "reference_api_url"),
-        ] {
-            let err = parse(&text(&CHAIN_METHODS, &table)).unwrap_err();
-            assert!(
-                matches!(&err, SettingsError::Key { key, .. } if *key == want),
-                "{table}: {err}"
-            );
-        }
-        let with_uid = chain_table("\n[chain.engine]\nuid = 994\n");
-        assert!(parse(&text(&CHAIN_METHODS, &with_uid)).is_ok());
-    }
-
-    #[test]
-    fn node_mode_refuses_the_keys_of_probe_mode() {
-        for (line, want) in [
-            ("columns_dir = \"/srv/c\"\n", "columns_dir"),
-            (
-                "reference_api_url = \"http://127.0.0.1:5052\"\n",
-                "reference_api_url",
-            ),
-        ] {
-            let err = parse(&super::tests::node(&format!("mode = \"node\"\n{line}"))).unwrap_err();
-            assert!(
-                matches!(&err, SettingsError::Key { key, .. } if *key == want),
-                "{line}: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_unknown_caller_is_refused() {
-        for name in ["cl-pp2p", "cl-api"] {
-            let text = text(&CHAIN_METHODS, &chain_table(""))
-                .replace("cl-p2p = 991\n", &format!("cl-p2p = 991\n{name} = 998\n"));
-            let err = parse(&text).unwrap_err();
-            assert!(matches!(err, SettingsError::Acl { .. }), "{name}: {err}");
-            let why = format!("\"{name}\" is not a caller");
-            assert!(err.to_string().contains(&why), "{err}");
-        }
-    }
-
-    /// A probe config with the UIDs of cl-p2p, cl-verify and cl-engine.
-    fn probe_with_uids(uids: [u32; 3], extra: &str) -> String {
-        let engine = format!("{extra}\n[chain.engine]\nuid = {}\n", uids[2]);
-        text(&CHAIN_METHODS, &chain_table(&engine))
-            .replace("cl-p2p = 991", &format!("cl-p2p = {}", uids[0]))
-            .replace("verify_uid = 993", &format!("verify_uid = {}", uids[1]))
-    }
-
-    #[test]
-    fn the_uids_are_checked() {
-        for uids in [
-            [11, 11, 16],
-            [11, 15, 11],
-            [11, 15, 15],
-            [0, 15, 16],
-            [11, 0, 16],
-            [11, 15, 0],
-        ] {
-            let err = parse(&probe_with_uids(uids, "")).unwrap_err();
-            assert!(matches!(err, SettingsError::Uid(_)), "{uids:?}: {err}");
-            let allowed = parse(&probe_with_uids(uids, SHARED_UID));
-            assert_eq!(allowed.is_ok(), !uids.contains(&0), "{uids:?}");
-        }
-    }
-
-    /// The store's writer gets [`STORE_CLOSE`] at most after the drain: a drop that takes
-    /// longer is left behind and logged, so the stop ends within the unit's stop timeout.
-    #[tokio::test]
-    async fn a_slow_store_close_is_bounded() {
-        struct Slow;
-        impl Drop for Slow {
-            fn drop(&mut self) {
-                std::thread::sleep(Duration::from_millis(500));
-            }
-        }
-        let started = std::time::Instant::now();
-        assert!(!drop_within(Slow, Duration::from_millis(20)).await);
-        assert!(started.elapsed() < Duration::from_millis(400));
-        assert!(drop_within(1u8, Duration::from_secs(5)).await);
-        assert!(STORE_CLOSE < Duration::from_secs(30));
-    }
-
-    /// A store that does not close in time is a fault a restart can fix (70), and the error
-    /// names how many columns were still on their way.
-    #[tokio::test]
-    async fn a_store_that_does_not_close_in_time_is_70() {
-        struct Slow;
-        impl Drop for Slow {
-            fn drop(&mut self) {
-                std::thread::sleep(Duration::from_millis(500));
-            }
-        }
-        let err = close_within(Slow, 3, Duration::from_millis(20))
-            .await
-            .unwrap_err();
-        assert_eq!(err.exit_code(), 70);
-        assert!(err.to_string().contains("3 columns"), "{err}");
-        assert!(close_within(1u8, 0, Duration::from_secs(5)).await.is_ok());
     }
 }

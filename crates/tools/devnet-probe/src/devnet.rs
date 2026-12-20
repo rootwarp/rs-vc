@@ -8,7 +8,7 @@
 //! CL's beacon API (`/eth/v1/beacon/genesis`), and every fork digest from the two. The readers
 //! are `network_config::network_dir`'s, which cl-verify's `--network-dir` reads with too.
 
-use cl_chain::network::{ChainNetwork, NetworkParams};
+use cl_chain::network::ChainNetwork;
 use cl_p2p::m2a_session::PinnedPeer;
 use consensus_types::EthSpec;
 use ipc::hello::NetworkHello;
@@ -53,10 +53,10 @@ impl Devnet {
         Ok(Self { net })
     }
 
-    /// The devnet as cl-chain's probe mode takes it.
+    /// The slot of the wall clock at `now_ms`; `None` before genesis.
     #[must_use]
-    pub fn probe_network(&self) -> &ChainNetwork {
-        &self.net
+    pub fn slot_at(&self, now_ms: u128) -> Option<u64> {
+        self.net.slot_at(now_ms)
     }
 
     /// The config.
@@ -83,9 +83,7 @@ impl Devnet {
         self.net.slots_per_epoch()
     }
 
-    /// The network hello of the devnet, sent with the probe's build: the hello of its chain.v1
-    /// and verify.v1 links. cl-verify builds its own from the same files in the same way, so
-    /// the two differ only in `build`.
+    /// The network hello of the devnet, sent with the probe's build.
     #[must_use]
     pub fn network(&self) -> &Arc<NetworkHello> {
         self.net.hello()
@@ -148,12 +146,6 @@ impl Devnet {
     #[must_use]
     pub fn topic_caps<E: EthSpec>(&self) -> TopicCaps {
         TopicCaps::from_config::<E>(self.config(), &self.genesis().genesis_validators_root)
-    }
-
-    /// The parameters of the network that tell its epochs and its fork digests.
-    #[must_use]
-    pub fn probe_chain(&self) -> NetworkParams {
-        self.net.params()
     }
 }
 
@@ -329,9 +321,8 @@ mod tests {
                 devnet.config()
             ))
         );
-        let chain = devnet.probe_chain();
-        assert_eq!(chain.slots_per_epoch, 8);
-        assert_eq!(chain.genesis, genesis());
+        assert_eq!(devnet.slots_per_epoch(), 8);
+        assert_eq!(devnet.genesis(), genesis());
     }
 
     /// The gossip caps follow each digest of the schedule: a Fulu digest caps a column sidecar

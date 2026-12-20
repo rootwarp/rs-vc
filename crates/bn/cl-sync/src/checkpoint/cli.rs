@@ -12,10 +12,9 @@
 //! The first form is [`fetch::run`]: it takes the anchor at the operator's weak-subjectivity
 //! checkpoint on the network `--network`, and without both, well-formed, it is a usage error
 //! (64), before any file or request. `--check` is [`fetch::check`], which writes nothing and
-//! is what a probe unit runs as `ExecStartPre=`. Both use the mainnet preset (Sepolia, Hoodi
+//! is what a unit can run as `ExecStartPre=`. Both use the mainnet preset (Sepolia, Hoodi
 //! and mainnet all use it). `--check --preset minimal` decodes with the minimal preset instead:
-//! the Kurtosis devnet's (`testing/kurtosis`), whose probe units add it in a devnet-only
-//! drop-in.
+//! the Kurtosis devnet's (`testing/kurtosis`).
 
 use crate::checkpoint::checks::Chain;
 use crate::checkpoint::config::Config;

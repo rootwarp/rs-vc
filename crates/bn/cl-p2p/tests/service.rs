@@ -73,7 +73,7 @@ use tokio::sync::watch;
 
 const SECRET: [u8; 32] = [0x42; 32];
 const WAIT: Duration = Duration::from_secs(60);
-const TOPICS: &str = include_str!("../../../../ops/probe/gossip-topics.toml");
+const TOPICS: &str = include_str!("../gossip-topics.toml");
 
 /// cl-verify is down.
 struct NoVerify;

@@ -6,18 +6,12 @@ outside the code.
 
 ## Mode
 
-`mode` in `[chain]` is `"node"`, the beacon node, or `"probe"`, which `ops/probe` runs.
+cl-chain runs as the beacon node. `mode` in `[chain]` is optional, and its only value is `"node"`.
+Older builds also had `mode = "probe"`, which measured the chain of a reference node (#1503). cl-chain
+refuses a config of that mode with exit 2, and the error names the key: `mode`, `reference_api_url` or
+`columns_dir`. So no probe becomes a beacon node by an update.
 
-**What changed:** the default was `"probe"`, and is `"node"` now (#1503). For a config without the key:
-
-| The config has | Before | Now |
-|---|---|---|
-| `reference_api_url` or `columns_dir` | probe mode | refused with exit 2, and the error names `mode`. Add `mode = "probe"` to keep the probe |
-| neither | refused: probe mode needs `reference_api_url` | node mode. The log says at each start that the config has no `mode` |
-
-So no probe becomes a beacon node by an update.
-
-### A config of node mode
+### A config
 
 Give the real IDs of the host. `src/service.rs` has the rules and the optional keys.
 
@@ -62,33 +56,39 @@ data_dir = "/var/lib/ethswarm-chain"    # this default
 uid = 994                               # UID of ethswarm-engine
 ```
 
-cl-store reads the two envs in `data_dir`:
+cl-store reads the two envs in `data_dir`. This is one table of `/etc/ethswarm/cl-store.toml`, and not the
+complete file. `crates/bn/cl-store/src/service.rs` has the other tables.
 
 ```toml
-# /etc/ethswarm/cl-store.toml
 [store]
 store_dir = "/var/lib/ethswarm-chain/store"
 columns_dir = "/var/lib/ethswarm-chain/columns/env"
 chain_uid = 990                         # UID of ethswarm-chain
 ```
 
-### From probe mode to node mode
+### From the probe of an older build
 
-1. Stop the services of the probe.
+1. Stop the units of the probe, and take them out of `multi-user.target`. Do this before you replace them:
+   `systemctl disable --now ethswarm-chain ethswarm-discv5 ethswarm-p2p`.
 2. Make the group of the store: `groupadd --system ethswarm-chain-store`.
-3. Install the units of `cl-node units` (`crates/bn/cl-node/README.md`) in place of the units of
-   `ops/probe`, also the drop-ins. The unit of the probe does not give cl-chain the groups of cl-engine
-   and cl-p2p, and it does the anchor check at each start.
+3. Install the units of `cl-node units` (`crates/bn/cl-node/README.md`) in place of the units of the
+   probe (`ops/probe` of that build), and remove their drop-ins. The unit of the probe does not give
+   cl-chain the groups of cl-engine and cl-p2p, and it does the anchor check at each start. Then run
+   `systemctl daemon-reload`.
 4. Write the config above, and the configs of the other services.
-5. Delete the old column env of the probe. These are the files `mdbx.dat`, `mdbx.lck`, `writer.guard` and
-   `writer.guard-lck` directly in `/var/lib/ethswarm-chain/columns`. Node mode does not read them. Do not
-   delete `node-id` or `env` there. `/etc/ethswarm/anchor-check.env` can also go.
-6. Start `ethswarm.target`, and install an anchor.
+5. Only with a new node key: write the new `node_id` in the config, and delete
+   `/var/lib/ethswarm-chain/columns/node-id`. If a node ran there before, also delete `env` in that
+   directory. The two belong to the old node ID, and cl-chain refuses to start with them.
+6. Run `systemctl enable --now ethswarm.target`, and install an anchor.
+7. After the first good start, delete the old column env of the probe. These are the files `mdbx.dat`,
+   `mdbx.lck`, `writer.guard` and `writer.guard-lck` directly in `/var/lib/ethswarm-chain/columns`.
+   cl-chain does not read them, but a return to the probe needs them. Do not delete `node-id` or `env`
+   there. `/etc/ethswarm/anchor-check.env` can also go.
 
-Node mode does not take over the MetaData `seq_number` of the probe, also if the data directory is the
+cl-chain does not take over the MetaData `seq_number` of the probe, also if the data directory is the
 same. It starts at 0, as with a new data directory, and is 1 after the anchor. A peer that holds a higher
 number for this node ID ignores the new `attnets` until the number is above it. The number goes up by one
-for each change of the subnets. A new node key prevents this, because it gives a new node ID.
+for each change of the subnets. A new node key prevents this, because it gives a new node ID (see step 5).
 
 ## Non-finality disk budget
 
@@ -138,7 +138,7 @@ Caveats of the accepted values, and the estimates behind them:
   of about 20 hours of full payloads.
 - **Pending, 4,096 items.** Enough together with the 1 GiB byte cap. It is a bound on stored
   rows, not on RAM.
-- **Floor, max(10 GiB, 5%).** Holds in node mode only, see below.
+- **Floor, max(10 GiB, 5%).** See below.
 
 What the values bound:
 
@@ -156,19 +156,16 @@ What the values bound:
   rises with a refusal and falls with the next write of any kind admitted within the caps, each
   change logged once. A prune, or a canonical write in the headroom, does not clear it, and
   another kind's write clears it while a kind is still at its cap. For the state now, compare
-  `chain_disk_budget_bytes` with `chain_disk_budget_cap_bytes`. Column writes refused at the
-  budget are logged at most once a minute, with their number.
+  `chain_disk_budget_bytes` with `chain_disk_budget_cap_bytes`.
 - **A column before its block's head event** is on no known branch, so it is charged as a side
-  write. If the budget refuses it, it waits up to 4 seconds for the reference's chain to reach
-  its block, and is then written as canonical or dropped.
+  write. A column that the budget refuses is not stored.
 - **Below the floor** import stops (the import gate closes) and finalized serving goes on;
   `chain_disk_floor_reached` is 1 and `chain_disk_free_bytes` shows the free space. The check
   before a large write reserves nothing: it looks at the free space as it is, without the
-  writes under way. Node mode looks once per slot, and before a block that opens an epoch, whose
+  writes under way. cl-chain looks once per slot, and before a block that opens an epoch, whose
   state goes to the disk too. An envelope is at most 10 MiB, less than the 16 MiB of
   `sync_check_over_mib`: its write asks for no look of its own at the default, and takes the
   result of the last one. The floor of 10 GiB or more has the room for the rows of one slot.
-  **Probe mode has no floor watcher**, so there no floor binds and neither metric is exported.
 - **Envelopes**: every unfinalized one is kept; a finalized one is kept inside
   `[max(GLOAS_FORK_EPOCH, current - compute_min_epochs_for_block_requests()), current]`, and
   older ones are prunable, except the anchor's. Each import deletes at most 1,024 old ones, and
@@ -183,7 +180,7 @@ same admit and charge API when their writers land. No load test has validated th
 
 ## Map size of the store
 
-`store_map_gib` in `[chain]`, node mode only, default 6,144 (6 TiB). It is the size that the MDBX
+`store_map_gib` in `[chain]`, default 6,144 (6 TiB). It is the size that the MDBX
 file can grow to. It reserves address space, not disk.
 
 | Part | Arithmetic | Size |
@@ -200,7 +197,7 @@ file can grow to. It reserves address space, not disk.
 
 ## Blocks, columns and envelopes from peers
 
-Node mode asks peers for a block that it does not have, for the data columns that it samples, and for a
+cl-chain asks peers for a block that it does not have, for the data columns that it samples, and for a
 payload envelope that gossip did not bring. It asks through the socket of cl-p2p. `p2p_socket` in
 `[chain]` is that socket, default `/run/ethswarm/cl-p2p/cl-p2p.sock`. Its server must run as the `cl-p2p`
 of `[callers]`. The start does not wait for cl-p2p.
@@ -220,7 +217,7 @@ minute, while cl-p2p is away or does not answer.
 
 ## Column store
 
-Node mode keeps the data columns in `columns` under `data_dir` (0700). cl-store does not read it. The
+cl-chain keeps the data columns in `columns/env` under `data_dir`, and cl-store reads them there. The
 store is of one node ID: a start with another `node_id` is refused. The columns off the finalized chain
 leave at finality, and the others after `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`.
 

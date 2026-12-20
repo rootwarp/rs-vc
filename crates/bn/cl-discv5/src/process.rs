@@ -1,4 +1,4 @@
-//! The `cl-discv5` process: what `ops/probe/ethswarm-discv5.service` runs.
+//! The `cl-discv5` process: what `ethswarm-discv5.service` (`cl-node units`) runs.
 //!
 //! The unit passes no argument. The binary reads `/etc/ethswarm/cl-discv5.toml`
 //! ([`CONFIG_PATH`]) through the owner walk (`svc_runtime::Config::load_root_owned`), loads the
@@ -48,10 +48,10 @@
 //! - **The ACL** must be exactly [`discv5_acl`] of the `cl-p2p` caller. It may leave out
 //!   [`SET_BANNED_NODES`].
 //!
-//! Exit codes, which `RestartPreventExitStatus=1 2 64` reads: 0 a clean stop; 1 a refused
+//! Exit codes (the unit starts the process again after each but 0): 0 a clean stop; 1 a refused
 //! credential or a start that a restart cannot fix (discv5's UDP socket, the service socket's
 //! bind, an ACL of unserved methods); 2 a refused config; 64 an argument; 70 a fault of the run
-//! that a restart can fix (restarted); 71 no log writer (restarted).
+//! that a restart can fix; 71 no log writer.
 
 use crate::enr::{
     build_local_enr, CombinedKey, Enr, EnrFields, LocalAddr, NodeId, DEFAULT_PORT,

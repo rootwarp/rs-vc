@@ -1,5 +1,5 @@
-//! The canonical chain as the column server reads it ([`CanonicalChain`]). The chain core publishes it in
-//! node mode ([`crate::node`]), and the follower of the reference node in probe mode (`probe::canon`).
+//! The canonical chain as the column server reads it ([`CanonicalChain`]). The chain core publishes it
+//! ([`crate::node`]).
 //!
 //! [`ChainView::status`] says whether a block is on the chain, off it, or unknown: a slot below the first
 //! block of the view or above its head, or no view.
@@ -7,8 +7,6 @@
 use consensus_types::primitives::Slot;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
-use tokio::sync::Notify;
-use tokio::time::Instant;
 
 /// A block root.
 pub type Root = [u8; 32];
@@ -57,7 +55,7 @@ impl ChainView {
     }
 
     /// The same chain, where `blobs` are all its blocks whose bid has blobs, and whether the payload of that
-    /// bid is on the chain. Node mode knows them, and the reference does not tell them.
+    /// bid is on the chain.
     #[must_use]
     pub fn with_blobs(mut self, blobs: impl IntoIterator<Item = (Slot, Root, bool)>) -> Self {
         let blobs = blobs.into_iter();
@@ -132,19 +130,11 @@ impl ChainView {
     }
 }
 
-/// Whether the chain of `view` may still come to a block at `slot`: the slot is above its head,
-/// or the chain is unknown. A block below its first slot is not waited for: no head brings it.
-pub(crate) fn not_reached(view: Option<&ChainView>, slot: Slot) -> bool {
-    view.is_none_or(|view| slot > view.head)
-}
-
 /// The [`ChainView`] that the follower of the chain publishes and the column server reads; `None` while the
 /// chain is unknown, as it is from [`Self::default`] on.
 #[derive(Debug, Default)]
 pub struct CanonicalChain {
     view: Mutex<Published>,
-    /// Told of every [`Self::set`].
-    changed: Notify,
 }
 
 /// What [`CanonicalChain`] holds.
@@ -186,29 +176,6 @@ impl CanonicalChain {
             published.known_from = Some(view.floor());
         }
         published.view = view.map(Arc::new);
-        drop(published);
-        self.changed.notify_waiters();
-    }
-
-    /// Waits while the chain has not come to `slot` ([`not_reached`]), until `deadline`;
-    /// whether it has the block `root` there then. `false` from the deadline on.
-    pub(crate) async fn takes(&self, slot: Slot, root: &Root, deadline: Instant) -> bool {
-        let placed = async {
-            loop {
-                // Made before the look, so a view set after it ends the wait: `notify_waiters`
-                // wakes a `Notified` from its creation on, polled or not.
-                let changed = self.changed.notified();
-                let view = self.view();
-                if !not_reached(view.as_deref(), slot) {
-                    return view.is_some_and(|view| view.status(slot, root) == Canonical::Yes);
-                }
-                changed.await;
-            }
-        };
-        Instant::now() < deadline
-            && tokio::time::timeout_at(deadline, placed)
-                .await
-                .unwrap_or(false)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Published> {
