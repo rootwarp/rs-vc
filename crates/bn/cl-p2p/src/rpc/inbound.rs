@@ -8225,19 +8225,24 @@ mod tests {
     // --- custody columns from cl-store and cl-chain ---
 
     use super::super::store_columns::testing as halves;
-    use halves::{Plan, Servers, FINALIZED, FIRST, SAMPLED};
+    use halves::{Plan, Servers, FINALIZED, FIRST, FORKS, NO_BLOBS, SAMPLED};
 
     const COLUMNS: Protocol = Protocol::DataColumnsByRangeV1;
 
-    /// A node that serves `servers`' columns, and a requester connected to it.
+    /// A node that serves `servers`' columns, and a requester of ranges connected to it.
     async fn column_node(servers: &Servers) -> (PeerId, RawSwarm) {
+        column_node_for(COLUMNS, servers).await
+    }
+
+    /// A node that serves `servers`' columns, and a requester of `protocol` connected to it.
+    async fn column_node_for(protocol: Protocol, servers: &Servers) -> (PeerId, RawSwarm) {
         let mut cfg = crate::testkit::control_config(Some(testkit::status()));
         cfg.columns = Some(servers.source(true));
         let mut registry = prometheus_client::registry::Registry::default();
         let metrics = RpcMetrics::register(&mut registry);
         let control = Control::<Spec>::new(cfg, metrics);
         let (node, addr) = run_node(control, &mut registry).await;
-        (node, raw_peer(COLUMNS, &addr).await)
+        (node, raw_peer(protocol, &addr).await)
     }
 
     /// The sidecars `node` answers with, as SSZ, or the code of its error chunk.
@@ -8247,15 +8252,25 @@ mod tests {
         (start_slot, count): (u64, u64),
         columns: &[u64],
     ) -> Result<Vec<Vec<u8>>, ResultCode> {
-        use ssz::Encode as _;
         let request = Request::DataColumnsByRange(DataColumnsByRangeV1Request {
             start_slot,
             count,
             columns: columns.to_vec().try_into().unwrap(),
         });
-        let wire = exchange(peer, node, encode_request(&request).unwrap()).await;
+        sidecars_of(peer, node, &request).await
+    }
+
+    /// The sidecars `node` answers `request` with, as SSZ, or the code of its error chunk.
+    async fn sidecars_of(
+        peer: &mut RawSwarm,
+        node: PeerId,
+        request: &Request,
+    ) -> Result<Vec<Vec<u8>>, ResultCode> {
+        use ssz::Encode as _;
+        let protocol = request.protocol();
+        let wire = exchange(peer, node, encode_request(request).unwrap()).await;
         let contexts = testkit::column_context_table();
-        let chunks = read_response_chunks::<Spec, _>(&mut &wire[..], COLUMNS, 16_384, &contexts)
+        let chunks = read_response_chunks::<Spec, _>(&mut &wire[..], protocol, 16_384, &contexts)
             .await
             .unwrap();
         let sidecars = chunks.into_iter().map(|chunk| match chunk {
@@ -8264,6 +8279,51 @@ mod tests {
             other => panic!("not a sidecar: {other:?}"),
         });
         sidecars.collect()
+    }
+
+    /// `DataColumnSidecarsByRoot` v1 through the swarm: one request names finalized, unfinalized and
+    /// unknown blocks, and the answer has only the custody columns that are held. They come in the
+    /// order of the identifiers, and in index order for each one. An unfinalized block off the
+    /// canonical chain is served too. A block without blobs, a fork block that finality removed, a
+    /// custody column that never came and a stored column outside custody give no chunk. cl-chain has
+    /// the finalized columns too, so the answer is the same without cl-store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn columns_byroot_mixed() {
+        const UNFINALIZED: u64 = FINALIZED + 4;
+        const MISSED: u64 = 47;
+        let [pruned, fork] = FORKS;
+        assert!(pruned <= FINALIZED && FINALIZED < fork);
+        let mut servers = Servers::start(Plan {
+            hole: Some((UNFINALIZED, MISSED)),
+            ..Plan::default()
+        })
+        .await;
+        let custody = servers.custody.clone();
+        assert!(custody.contains(&MISSED) && !custody.contains(&SAMPLED));
+        let mut named: Vec<u64> = custody.iter().rev().copied().collect();
+        named.push(SAMPLED);
+        let request = by_root(&[
+            (halves::root(UNFINALIZED), &named),
+            ([0x5a; 32], &custody),
+            (halves::root(FINALIZED), &named),
+            (halves::root(NO_BLOBS[0]), &custody),
+            (halves::fork_root(pruned), &custody),
+            (halves::fork_root(fork), &custody[..1]),
+            (halves::root(FIRST), &[SAMPLED]),
+        ]);
+
+        let held: Vec<u64> = custody.iter().copied().filter(|&i| i != MISSED).collect();
+        let mut want = halves::canonical(UNFINALIZED..UNFINALIZED + 1, &held);
+        want.extend(halves::canonical(FINALIZED..FINALIZED + 1, &custody));
+        want.push(halves::sidecar(fork, custody[0], halves::fork_root(fork)));
+        assert_eq!(want.len(), 3 + 4 + 1);
+
+        let (node, mut peer) = column_node_for(Protocol::DataColumnsByRootV1, &servers).await;
+        for cl_store in ["up", "down"] {
+            let got = sidecars_of(&mut peer, node, &request).await;
+            assert!(got == Ok(want.clone()), "cl-store is {cl_store}");
+            servers.stop_store();
+        }
     }
 
     /// `DataColumnSidecarsByRange` v1 through the swarm, finalized blocks from cl-store and the

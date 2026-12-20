@@ -182,6 +182,18 @@ impl Node {
         Self::start(swarm, metrics).await
     }
 
+    /// A node on the in-memory transport: no socket, so a paused clock does not pass it.
+    async fn spawn_in_memory(cfg: ControlConfig) -> Self {
+        let (req_resp, metrics) = testkit::control(&mut Registry::default(), cfg);
+        let key = Keypair::generate_secp256k1();
+        let behaviour = SpecBehaviour::new(key.public(), "ethswarm/test".to_owned(), req_resp);
+        let mut swarm = memory_swarm(key, behaviour);
+        swarm
+            .listen_on("/memory/0".parse().unwrap())
+            .expect("listen");
+        Self::start(swarm, metrics).await
+    }
+
     /// Runs `swarm` on its own task once it listens.
     async fn start(mut swarm: Swarm<SpecBehaviour<E>>, metrics: RpcMetrics) -> Self {
         let peer = *swarm.local_peer_id();
@@ -422,6 +434,18 @@ fn tcp_swarm_as<B: libp2p::swarm::NetworkBehaviour>(key: Keypair, behaviour: B) 
         .build()
 }
 
+/// [`tcp_swarm_as`] on the in-memory transport.
+fn memory_swarm<B: libp2p::swarm::NetworkBehaviour>(key: Keypair, behaviour: B) -> Swarm<B> {
+    SwarmBuilder::with_existing_identity(key)
+        .with_tokio()
+        .with_other_transport(crate::m2a_session::memory_transport)
+        .expect("memory")
+        .with_behaviour(|_| behaviour)
+        .expect("behaviour")
+        .with_swarm_config(|c| c.with_idle_connection_timeout(WAIT))
+        .build()
+}
+
 impl RawPeer {
     fn new(seq_number: u64) -> Self {
         Self::with_key(Keypair::generate_secp256k1(), seq_number)
@@ -445,13 +469,27 @@ impl RawPeer {
 
     /// A peer with the node key `key`, reading answers within `deadlines`.
     fn with_deadlines(key: Keypair, seq_number: u64, deadlines: Deadlines) -> Self {
-        let protocols = Protocols::new(
+        Self::over(tcp_swarm_as(key, Self::protocols(deadlines)), seq_number)
+    }
+
+    /// A peer on the in-memory transport ([`Node::spawn_in_memory`]).
+    fn in_memory(seq_number: u64) -> Self {
+        let protocols = Self::protocols(Deadlines::default());
+        let key = Keypair::generate_secp256k1();
+        Self::over(memory_swarm(key, protocols), seq_number)
+    }
+
+    fn protocols(deadlines: Deadlines) -> Protocols<E> {
+        Protocols::new(
             Arc::new(p2p_wire::testkit::column_context_table()),
             deadlines,
             None,
-        );
+        )
+    }
+
+    fn over(swarm: Swarm<Protocols<E>>, seq_number: u64) -> Self {
         Self {
-            swarm: tcp_swarm_as(key, protocols),
+            swarm,
             metadata: MetaDataV3 {
                 seq_number,
                 ..p2p_wire::testkit::metadata()

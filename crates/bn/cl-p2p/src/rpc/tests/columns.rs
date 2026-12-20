@@ -11,6 +11,7 @@ use crate::rpc::codec::ReceivedChunk;
 use crate::rpc::columns::{ColumnLookup, ColumnReply, ColumnSource, ServedColumn};
 use crate::rpc::inbound::{ControlConfig, COLUMN_LOOKUP_TIMEOUT, COLUMN_QUEUE};
 use crate::rpc::limits::{Quota, RpcLimits};
+use crate::rpc::{MAX_CONCURRENT_REQUESTS, TTFB_TIMEOUT};
 use consensus_types::forked;
 use futures::{AsyncRead, AsyncWrite, AsyncWriteExt, StreamExt};
 use libp2p::request_response::{self, ProtocolSupport};
@@ -247,6 +248,23 @@ async fn refusals_go_out_as_error_chunks_never_as_an_empty_success() {
     );
 }
 
+/// The SSZ of a by-root request whose identifiers name this many columns each, past the limits of its
+/// lists too.
+fn by_root_ssz(named: &[u64]) -> Vec<u8> {
+    let mut offset = 4 * named.len() as u64;
+    let mut ssz = Vec::new();
+    for columns in named {
+        ssz.extend(u32::try_from(offset).unwrap().to_le_bytes());
+        offset += 32 + 4 + 8 * columns;
+    }
+    for &columns in named {
+        ssz.extend([1; 32]);
+        ssz.extend(36u32.to_le_bytes());
+        ssz.extend((0..columns).flat_map(|i| (i % 128).to_le_bytes()));
+    }
+    ssz
+}
+
 #[tokio::test]
 async fn requests_past_their_bounds_are_invalid() {
     let source = Scripted::new(ColumnReply::Sidecars(Vec::new()));
@@ -271,27 +289,33 @@ async fn requests_past_their_bounds_are_invalid() {
     let id = raw.send(ours.peer, by_range(0, 128, &all));
     assert_eq!(raw.outcome(id).await.unwrap(), Vec::new());
 
-    // 129 identifiers: past the list's limit, malformed on the wire.
-    let mut ssz: Vec<u8> = (0..129u32)
-        .flat_map(|i| (129 * 4 + i * 40).to_le_bytes())
-        .collect();
-    for _ in 0..129 {
-        let mut id = vec![0u8; 40];
-        id[32..36].copy_from_slice(&36u32.to_le_bytes());
-        ssz.extend(id);
+    let full = vec![([1; 32], &all[..]); 128];
+    let id = raw.send(ours.peer, by_root(&full));
+    assert_eq!(raw.outcome(id).await.unwrap(), Vec::new());
+
+    // By root, the lists of the request hold no more than that, so one past it is malformed on the
+    // wire: 129 identifiers, or 16,385 columns in 127 identifiers, which have fewer bytes than the
+    // largest request.
+    let mut past = vec![129u64; 127];
+    past[0] += 2;
+    assert_eq!(past.iter().sum::<u64>(), 16_385);
+    assert!(by_root_ssz(&past).len() < by_root_ssz(&[128; 128]).len());
+    for named in [&[0; 129][..], &past[..]] {
+        let wire = send_bytes(
+            &ours,
+            Protocol::DataColumnsByRootV1,
+            encode_chunk(&by_root_ssz(named)).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result_code(Protocol::DataColumnsByRootV1, &wire),
+            ResultCode::InvalidRequest,
+            "{} identifiers",
+            named.len()
+        );
     }
-    let wire = send_bytes(
-        &ours,
-        Protocol::DataColumnsByRootV1,
-        encode_chunk(&ssz).unwrap(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        result_code(Protocol::DataColumnsByRootV1, &wire),
-        ResultCode::InvalidRequest
-    );
-    assert_eq!(source.asked(), 1, "only the valid one");
+    assert_eq!(source.asked(), 2, "only the two valid ones");
 }
 
 #[tokio::test]
@@ -1128,6 +1152,68 @@ async fn open_lookups_hold_the_stream_cap_and_their_deadline() {
             ResultCode::ServerError
         );
         assert!(*at >= COLUMN_LOOKUP_TIMEOUT, "{at:?}");
+    }
+}
+
+/// A column source that answers each request after `takes`.
+struct Slow {
+    reply: ColumnReply,
+    takes: Duration,
+}
+
+impl Slow {
+    fn lookup(&self) -> ColumnLookup {
+        let (reply, takes) = (self.reply.clone(), self.takes);
+        Box::pin(async move {
+            tokio::time::sleep(takes).await;
+            reply
+        })
+    }
+}
+
+impl ColumnSource for Slow {
+    fn by_range(&self, _: &DataColumnsByRangeV1Request) -> ColumnLookup {
+        self.lookup()
+    }
+
+    fn by_root(&self, _: &DataColumnsByRootV1Request) -> ColumnLookup {
+        self.lookup()
+    }
+}
+
+/// Two by-root requests of one peer at once, which is the most it may have open: each one has its
+/// whole answer within [`TTFB_TIMEOUT`], although the second waits for the place of the first. With a
+/// store that is just in time both are served. With one that never answers both are `2: ServerError`,
+/// never silence. The swarms are in memory, so the paused clock moves only when both of them wait.
+#[tokio::test(start_paused = true)]
+async fn two_by_root_requests_of_a_peer_are_answered_in_time_by_a_slow_store() {
+    let stored = block_columns(9..10);
+    let just_in_time = COLUMN_LOOKUP_TIMEOUT - Duration::from_millis(100);
+    for (takes, served) in [(just_in_time, true), (10 * TTFB_TIMEOUT, false)] {
+        let source = Slow {
+            reply: ColumnReply::Sidecars(stored.clone()),
+            takes,
+        };
+        let ours = Node::spawn_in_memory(with_columns(Arc::new(source))).await;
+        let mut raw = RawPeer::in_memory(1);
+        raw.connect(ours.addr.clone()).await;
+        let sent = tokio::time::Instant::now();
+        let asked = [(); MAX_CONCURRENT_REQUESTS]
+            .map(|()| raw.send(ours.peer, by_root(&[(root_of(9), &CUSTODY)])));
+        for (n, id) in asked.into_iter().enumerate() {
+            let answer = raw.outcome(id).await;
+            let after = sent.elapsed();
+            assert!(after < TTFB_TIMEOUT, "request {n}: {after:?}");
+            match answer {
+                Ok(chunks) if served => assert_eq!(sidecars(chunks), wire(&stored)),
+                Ok(chunks) => assert_eq!(refused(&chunks), ResultCode::ServerError),
+                Err(e) => panic!("request {n} of a store that takes {takes:?}: {e}"),
+            }
+        }
+        if served {
+            // One after the other, on the paused clock.
+            assert!(sent.elapsed() >= 2 * takes);
+        }
     }
 }
 

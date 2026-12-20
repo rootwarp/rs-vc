@@ -37,7 +37,7 @@ pub(crate) const NO_BLOBS: [u64; 2] = [14, 21];
 /// A block with larger sidecars (two cells) than the others.
 pub(crate) const LARGE: u64 = 22;
 /// The slots that also hold a fork block: one finality removes, one above it.
-const FORKS: [u64; 2] = [19, 25];
+pub(crate) const FORKS: [u64; 2] = [19, 25];
 /// A stored column outside the custody of 4 groups.
 pub(crate) const SAMPLED: u64 = 5;
 
@@ -171,7 +171,8 @@ pub(crate) fn canonical(slots: std::ops::Range<u64>, columns: &[u64]) -> Vec<Vec
         .collect()
 }
 
-fn sidecar(slot: u64, index: u64, root: [u8; 32]) -> Vec<u8> {
+/// The stored sidecar of column `index` of the block `root` at `slot`.
+pub(crate) fn sidecar(slot: u64, index: u64, root: [u8; 32]) -> Vec<u8> {
     let mut sidecar = gloas_sidecar::<E>(slot, index);
     sidecar.beacon_block_root = root.into();
     if slot == LARGE {
@@ -182,8 +183,14 @@ fn sidecar(slot: u64, index: u64, root: [u8; 32]) -> Vec<u8> {
     sidecar.as_ssz_bytes()
 }
 
-fn root(slot: u64) -> [u8; 32] {
+/// The root of the canonical block at `slot`.
+pub(crate) fn root(slot: u64) -> [u8; 32] {
     salted(slot, 0x77)
+}
+
+/// The root of the fork block at `slot`, one of [`FORKS`].
+pub(crate) fn fork_root(slot: u64) -> [u8; 32] {
+    salted(slot, 0x66)
 }
 
 fn salted(slot: u64, salt: u8) -> [u8; 32] {
@@ -229,7 +236,7 @@ fn fill(path: &Path, custody: &[u64], finalized: u64, plan: Plan) -> ColumnWrite
             continue;
         }
         if FORKS.contains(&slot) {
-            put(slot, salted(slot, 0x66), link);
+            put(slot, fork_root(slot), link);
         }
         put(slot, root(slot), link);
         link = BlockLink::Parent(root(slot));

@@ -13,11 +13,13 @@ use ipc::hello::NetworkHello;
 use libp2p::futures::StreamExt as _;
 use libp2p::gossipsub::{self, IdentTopic};
 use libp2p::identity::Keypair;
+use libp2p::multiaddr::Protocol;
 use libp2p::swarm::SwarmEvent;
 use libp2p::{noise, tcp, yamux, Multiaddr, SwarmBuilder};
 use p2p_wire::gossip::{GossipKind, GossipTopic, SnappyTransform, TopicCaps};
 use prometheus_client::registry::Registry;
 use ssz::Encode as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -40,7 +42,9 @@ const KINDS: [GossipKind; 2] = [GossipKind::BeaconBlock, GossipKind::ExecutionPa
 
 /// cl-p2p with `validate_gossip`, on a runtime of its own as in its process.
 pub struct ClP2p {
+    /// Where it listens, with its peer ID.
     addr: Multiaddr,
+    socket: PathBuf,
     metrics: String,
     stop: oneshot::Sender<()>,
     /// `None` after its end.
@@ -48,6 +52,13 @@ pub struct ClP2p {
     _sealed: Sealed,
     _dir: tempfile::TempDir,
 }
+
+/// The calls of the column fetch of cl-chain.
+const CHAIN_METHODS: [&str; 3] = [
+    "RequestDataColumnsByRoot",
+    "ConfirmDataColumns",
+    "DisconnectPeer",
+];
 
 /// How many times cl-p2p starts, each time on new ports.
 const STARTS: usize = 10;
@@ -64,11 +75,11 @@ fn port_taken(e: &ServeError) -> bool {
 }
 
 impl ClP2p {
-    /// With the key `key`, at the socket of the cl-chain of `host`. It has no cl-discv5. It serves when this
-    /// returns.
-    pub async fn start(host: &Host, key: &Keypair) -> Self {
+    /// With the key `key`, at the socket of the cl-chain of `host`. It has no cl-discv5, so it dials only
+    /// `peers`. It serves when this returns.
+    pub async fn start(host: &Host, key: &Keypair, peers: &[&Multiaddr]) -> Self {
         for _ in 0..STARTS {
-            let mut p2p = Self::launch(host, key.clone());
+            let mut p2p = Self::launch(host, key.clone(), peers);
             match p2p.serves().await {
                 Ok(()) => return p2p,
                 Err(e) => assert!(port_taken(&e), "cl-p2p does not start: {e}"),
@@ -95,7 +106,7 @@ impl ClP2p {
         }
     }
 
-    fn launch(host: &Host, key: Keypair) -> Self {
+    fn launch(host: &Host, key: Keypair, peers: &[&Multiaddr]) -> Self {
         let dir = tempfile::Builder::new().tempdir_in(config_root()).unwrap();
         let root = dir.path();
         let (uid, gid) = me();
@@ -107,11 +118,16 @@ impl ClP2p {
             &format!("topics = {:?}\n", KINDS.map(|k| k.to_string())),
         );
         let addr = format!("/ip4/127.0.0.1/tcp/{}", free_port());
+        let peers: Vec<String> = peers.iter().map(ToString::to_string).collect();
+        let methods: String = CHAIN_METHODS
+            .map(|m| format!("\"/ethswarm.p2p.v1.NetworkService/{m}\" = [\"cl-chain\"]\n"))
+            .concat();
         let text = format!(
             "network_dir = \"{}\"\nmetrics_port = 9101\ndrain_timeout_ms = {}\n\n\
-             [socket]\nroot = \"{}\"\ngroup = {gid}\n\n[callers]\ncl-sync = {uid}\n\n[methods]\n\
-             \"/ethswarm.p2p.v1.NetworkService/ListPeers\" = [\"cl-sync\"]\n\n\
+             [socket]\nroot = \"{}\"\ngroup = {gid}\n\n[callers]\ncl-chain = {uid}\n\n[methods]\n\
+             {methods}\n\
              [p2p]\nvalidate_gossip = true\nmode = \"local\"\nlisten = [\"{addr}\"]\n\
+             static_peers = {peers:?}\n\
              chain_socket = \"{}\"\nchain_uid = {uid}\n\
              discv5_socket = \"{}\"\ndiscv5_uid = {uid}\n\
              gossip_topics = \"{}\"\nstate_dir = \"{}\"\n",
@@ -146,6 +162,8 @@ impl ClP2p {
             registry: Registry::with_prefix("ethswarm"),
             unprefixed: Registry::default(),
         };
+        let addr: Multiaddr = addr.parse().unwrap();
+        let addr = addr.with(Protocol::P2p(key.public().to_peer_id()));
         let running = std::thread::spawn(move || {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let ended = runtime.block_on(serve::<Minimal>(loaded, key, hooks));
@@ -156,7 +174,8 @@ impl ClP2p {
             ended
         });
         Self {
-            addr: addr.parse().unwrap(),
+            addr,
+            socket: root.join("run/cl-p2p/cl-p2p.sock"),
             metrics,
             stop,
             running: Some(running),
@@ -165,9 +184,24 @@ impl ClP2p {
         }
     }
 
-    /// Where it listens for peers.
+    /// Where it listens for peers, with its peer ID.
     pub fn addr(&self) -> &Multiaddr {
         &self.addr
+    }
+
+    /// The socket of its `NetworkService`.
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    /// The value of `series` in its `/metrics`.
+    pub async fn count(&self, series: &str) -> u64 {
+        let text = scrape(&self.metrics).await.unwrap();
+        let value = text
+            .lines()
+            .find_map(|l| l.strip_prefix(series)?.strip_prefix(' '));
+        let value = value.unwrap_or_else(|| panic!("{series} is not in:\n{text}"));
+        value.parse().unwrap()
     }
 
     /// Whether its `/metrics` has the line `line` within `time`.
