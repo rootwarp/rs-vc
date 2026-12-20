@@ -3,6 +3,9 @@
 # (#789-6). An override for a slower test must keep terminate-after.
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 5 }
+# A run goes on until 20 tests have failed, so that one run shows more than the first fault. A run that
+# fails in more tests than that has one cause for most of them.
+fail-fast = { max-fail = 20 }
 
 # The AC3 runs (#1577) print the seed and the replayed span of each start. The log of
 # CI has them also when the tests pass, so that a run can be linked.
