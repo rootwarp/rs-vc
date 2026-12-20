@@ -138,18 +138,27 @@ pub fn import_block<E: Preset>(
             computed,
         }));
     }
-    let bid = &block.message.body.signed_execution_payload_bid.message;
-    if !gate.permits(&bid.block_hash, &bid.parent_block_hash) {
-        return Err(NotImported::Ignored(format!(
-            "the payload gate refused payload {} on parent {}",
-            bid.block_hash, bid.parent_block_hash
-        )));
-    }
+    permit(gate, block)?;
     Ok(Imported {
         block_root: block.message.tree_hash_root(),
         state_root: computed,
         post,
     })
+}
+
+/// Asks `gate` for `block`. An import that waits for cl-verify after [`import_block`] asks again.
+pub(crate) fn permit<E: Preset>(
+    gate: &dyn PayloadImportGate,
+    block: &SignedBeaconBlock<E>,
+) -> Result<(), NotImported> {
+    let bid = &block.message.body.signed_execution_payload_bid.message;
+    if gate.permits(&bid.block_hash, &bid.parent_block_hash) {
+        return Ok(());
+    }
+    Err(NotImported::Ignored(format!(
+        "the payload gate refused payload {} on parent {}",
+        bid.block_hash, bid.parent_block_hash
+    )))
 }
 
 /// Checks the proposer signature of `block` on `pre`, the pre-state of its import, before the

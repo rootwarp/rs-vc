@@ -563,6 +563,39 @@ async fn a_core_that_stops_does_not_try_an_envelope_again() {
     assert_eq!(core.parked_envelopes(), 1);
 }
 
+/// The same while an import waits for cl-verify: the slot start that ends it starts no call.
+#[tokio::test(start_paused = true)]
+async fn a_core_that_stops_in_a_pause_does_not_try_an_envelope_again() {
+    let f = fixture();
+    let p = payload_block(&f, 0x58, 1);
+    let block = payload_block(&f, 0x59, 2).0;
+    let answers = vec![Answer::Valid, Answer::Held];
+    let mut live = Live::start_verified(f, &[&p.0], EARLY, answers, |core| core).await;
+    live.accept(&p).await;
+    live.call().await.answer(NO_VERDICT).await;
+    live.settle().await;
+    let import = live.sender.import(block).unwrap();
+    let paused = within_wall(live.verify.has_calls(2), WALL_LIMIT).await;
+    paused.expect("the import must ask cl-verify");
+    let Live {
+        sender,
+        dispatch,
+        mut calls,
+        writer,
+        _frozen,
+        ..
+    } = live;
+    drop((sender, dispatch));
+    tokio::time::advance(SLOT).await;
+    let join = tokio::task::spawn_blocking(move || writer.join().unwrap());
+    let core = within_wall(join, WALL_LIMIT).await;
+    let core = core.expect("the core must stop").unwrap();
+    assert!(calls.try_recv().is_err(), "no second call");
+    assert_eq!(core.parked_envelopes(), 1);
+    let outcome = import.await.unwrap().outcome;
+    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+}
+
 /// After [`MAX_IMPORT_TRIES`] tries without a verdict the envelope is lost, and the hook gets its
 /// block.
 #[tokio::test(start_paused = true)]

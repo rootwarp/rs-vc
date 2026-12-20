@@ -1641,8 +1641,9 @@ async fn a_store_behind_the_wall_clock_catches_up_with_no_event() {
 }
 
 /// An item that ticks nothing does not stop a store that catches up. The wall clock is three caps
-/// after the store, and a block and a gossip item are in the queue. The import of the block ticks one
-/// cap. After the gossip item, the core ticks two more caps in two turns, with no slot start.
+/// after the store, and two blocks are in the queue. The import of the first one takes three turns, and
+/// the last one ticks one cap. The second one has no parent: one turn, and no tick. Then the core ticks two
+/// more caps in two turns, with no slot start.
 #[tokio::test(start_paused = true)]
 async fn a_store_that_catches_up_goes_on_after_an_item() {
     let f = fixture();
@@ -1655,11 +1656,11 @@ async fn a_store_that_catches_up_goes_on_after_an_item() {
         .with_forkchoice_sink(sent.clone(), [0; CUSTODY_COLUMN_BYTES]);
     let _frozen = freeze();
     let (sender, queue) = queue::<Minimal>(QUEUE);
-    let _answers = (sender.import(p).unwrap(), sender.gossip().unwrap());
+    let _answers = [p, orphan()].map(|block| sender.import(block).unwrap());
     let verify = FakeVerify::new(Answer::Valid);
     let writer = core.spawn(queue, verify, Handle::current()).unwrap();
-    until("the core must tick in two turns after the items", || {
-        sent.turns() >= 4
+    until("the core must tick in two turns after the blocks", || {
+        sent.turns() >= 6
     })
     .await;
     drop(sender);

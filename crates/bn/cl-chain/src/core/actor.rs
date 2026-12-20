@@ -19,14 +19,15 @@
 //! queue. A data-availability wake, the end of a newPayload call and a slot start end
 //! the wait of the envelopes parked for it. The tick of a store that catches up with the wall clock
 //! comes last (see [Fork choice](#fork-choice)). Once each sender
-//! is gone, the thread still applies the verdicts of the calls out, imports the blocks that waited
-//! for them, and tries the accepted envelopes that can be tried now, before it returns. It drops an
-//! envelope that waits for something else rather than stay up for it.
+//! is gone, the thread still applies the verdicts of the calls out, ends a paused import, imports the
+//! blocks that waited, and tries the accepted envelopes that can be tried now, before it returns. It
+//! drops an envelope that waits for something else rather than stay up for it.
 //!
 //! A block import first takes its deadline: the time of [`ChainCore::with_verify_timeout`]
 //! ([`DEFAULT_VERIFY_TIMEOUT`] if not set) from the start of the import, or the next slot start
-//! of the wall clock if that comes first. The core waits for cl-verify on its own thread, so this
-//! keeps it free for the blocks of the next slot. Then the core checks
+//! of the wall clock if that comes first. The import is paused while cl-verify has its signature sets,
+//! and no other import starts (see [A paused import](#a-paused-import)), so this
+//! keeps the core free for the blocks of the next slot. Then the core checks
 //! the block before any state processing, because the slot loop of the transition costs one
 //! `process_slot` for each slot and the queue senders have no clock and no pre-states. A check
 //! marked *kept* keeps its refusal of the block root (see [Seen roots](#seen-roots)):
@@ -70,9 +71,9 @@
 //!   parent pre-state: the far-parent path below, in place of the checks that follow here;
 //! - `proposer_index` is past the registry of the pre-state: INVALID, kept;
 //! - the caller of the import dropped the receiver of the answer: IGNORE. The core checks this
-//!   here, again at the end of the VerifyBls call of the proposer set, and at the end of
-//!   [`import_block`]. A drop before a check stops the import at that check: no later VerifyBls
-//!   call, no commit, and no kept refusal, also of an INVALID verdict;
+//!   here, at the end of [`import_block`] and before the commit, and a drop ends a paused import at
+//!   once. After a drop there is no later VerifyBls call, no commit, and no kept refusal, also of an
+//!   INVALID verdict;
 //! - the proposer signature ([`check_proposer_signature`]), with the key and the domain of the
 //!   pre-state: INVALID on an INVALID verdict (kept for that signature only), IGNORE on no
 //!   verdict.
@@ -121,10 +122,10 @@
 //! Then it runs [`import_block`] on the pre-state: the pre-state of the parent, or the advanced
 //! state. The core sends the signature sets to cl-verify through a [`BlsVerifier`], on the
 //! Tokio runtime of the caller, with the deadline of the import: the proposer set in a first
-//! VerifyBls call, the block sets in a later one during the transition. The deposit sets
-//! go to the [`DepositVerifier`] between them, before the walk and the transition
-//! ([`deposits`]). Each call of one import gets the same deadline,
-//! and no verdict by then is IGNORE. The core commits only on a VALID verdict, a post-state
+//! VerifyBls call, the block sets in a later one that runs at the same time as the transition. The
+//! deposit sets go to the [`DepositVerifier`] between them, before the walk and the transition
+//! ([`deposits`]). The import is paused for each of these calls. Each call of one import gets the same
+//! deadline, and no verdict by then is IGNORE. The core commits only on a VALID verdict, a post-state
 //! root equal to `block.state_root`, a gate that permits the payload, a fork choice store
 //! that takes the block, and a disk that keeps the block and its record
 //! ([`crate::import`] has the order, and what a crash or an error between two steps leaves. An
@@ -134,6 +135,38 @@
 //! prune of pre-states at finality yet; when one comes, it must also drop the kept walk states
 //! of the parents that it prunes. On any other outcome the head and the pre-states do not
 //! change, their order of use included. An INVALID outcome of the transition is kept.
+//!
+//! # A paused import
+//!
+//! The core thread does not wait for cl-verify during the import of a block. The import starts its call on
+//! the runtime and is paused, and the core serves other events. `core/pause.rs` keeps what the import did
+//! up to then: the verdicts that it has, the charge of its walk, the state at the end of the walk, and the
+//! result of the transition. None of that is in the core before the block sets are VALID: no block in
+//! fork choice, no pre-state, and nothing on disk.
+//!
+//! With the answer, the import runs again from its first check, and takes each step that is done from what
+//! it kept. So the checks above see the core of that time: an EL contradiction, an INVALID parent payload, the
+//! slot at the wall clock, a finality that moved past the block or took its parent, and a commit of the
+//! same block. One of them that fails has its answer, and the block is not committed.
+//!
+//! During a pause:
+//!
+//! - the gossip queues go on, and so do the slot starts, the verdicts of the newPayload calls, the
+//!   data-availability wakes and the accepted envelopes;
+//! - the import queue, the envelope queue and the blocks that waited for a newPayload call wait. So a
+//!   second copy of the block is [`Outcome::AlreadyImported`] after the first one, and a child finds its
+//!   parent. At most one import is paused;
+//! - a gossip message that names the block waits for the end of the import, as fork choice does not have the
+//!   block yet. At most 1,024 of them wait, each until its own deadline. The blocks, envelopes and large
+//!   operations of them have at most half of [`MAX_GOSSIP_DECODED_BYTES`],
+//!   or are one message, so the other gossip has room. Past a limit, a message is IGNORE;
+//! - the parts of a backfill go on. They are finalized blocks below the anchor;
+//! - the update of the fast confirmation waits for the end of the import, as for each block that waits.
+//!
+//! A pause ends at the deadline of the import with no verdict (IGNORE), and at once when the caller drops
+//! the receiver. Then the call to cl-verify ends too, before the next import starts. The stop of the core
+//! drops the imports that have no caller. The signature of a direct envelope import, and the one of the
+//! envelope of the anchor, are no part of this: the core thread waits for their VerifyBls call.
 //!
 //! # Fork choice
 //!
@@ -457,6 +490,9 @@
 //! The check of a data column gives the commitments of the bid of its block, for the KZG proofs that
 //! cl-verify checks. Its commit has no effect on fork choice: the column goes to the column fetch.
 //!
+//! The check of a message that names the block of a paused import waits for the end of that import (see
+//! [A paused import](#a-paused-import)).
+//!
 //! The check of an aggregate or of a single attestation reads the committees of its target. The
 //! core keeps those of the epochs of its head, and a blocking thread of the runtime makes them,
 //! never the core thread (`core/committees.rs`). A vote whose committees are not there is IGNORE.
@@ -506,9 +542,10 @@ use super::gossip::{
     check_column, missing_state_ignores, AcceptedBlock, Effect, HeadView, Operation, SlotStart,
 };
 use super::park::{Admit, EnvelopePark, Kept, Wait, MAX_PARKED_BYTES};
+use super::pause::{Answer, CallOut, Steps, PAUSED};
 use super::publish::{Publisher, Turn};
 use super::seen::Refused;
-use super::shares::{Place, Shares};
+use super::shares::{Place, Shares, MAX_GOSSIP_DECODED_BYTES};
 use super::snapshot::{max_pre_states, Snapshots, PRE_STATE_EPOCHS};
 use super::votes::{slash_in_block, Votes};
 use crate::da::fetch::{ColumnFetch, CommittedBlock, DaStatuses};
@@ -523,8 +560,8 @@ use crate::engine::fcu::{
 use crate::engine::verdict::{map_proto, ElVerdict, ExecutionStatus, ExecutionStatuses, Reason};
 use crate::import::backfill::BackfillItem;
 use crate::import::block::{
-    check_proposer_signature, check_proposer_signature_in, import_block, process_empty_slots,
-    schedule_proposer_domain, NotImported, PayloadImportGate,
+    check_proposer_signature, check_proposer_signature_in, import_block, permit,
+    process_empty_slots, schedule_proposer_domain, Imported, NotImported, PayloadImportGate,
 };
 use crate::import::store::{EpochSnap, FcSnap, ImportStore, StoreError};
 use crate::persist::budget::{
@@ -585,12 +622,11 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
-use tree_hash::TreeHash;
 
 /// The time a block or envelope import has for its VerifyBls verdicts, from the start of the
 /// import \[est\]: well inside a slot, so a block that has no verdict by then is IGNOREd and can
-/// come again. The next slot start of the wall clock cuts it short: the core is free for the
-/// blocks of the next slot.
+/// come again. The next slot start of the wall clock cuts it short, so that the blocks of the next slot
+/// do not wait for it.
 pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// The time an envelope import gives the EL's newPayload verdict, from the start of the call:
@@ -642,6 +678,15 @@ pub const MAX_FUTURE_SLOTS: u64 = 1;
 /// holds the core in one turn. A restart after some hours ticks to the wall clock in one turn. A
 /// longer gap takes one turn for each day (see [Fork choice](crate::core::actor#fork-choice)).
 pub const MAX_TICK_SLOTS_PER_TURN: u64 = 7_200;
+
+/// The most gossip messages that wait for the end of a paused import \[est\]. The open `Validate` streams
+/// have at most 1,280 messages together, so this is more than one block normally has. Past it, a
+/// message is checked at once, and the core does not know its block: IGNORE.
+const MAX_WAITING_GOSSIP: usize = 1_024;
+
+/// The most decoded bytes of the messages that wait for a paused import, if they are more than one
+/// \[est\].
+const MAX_WAITING_BYTES: usize = MAX_GOSSIP_DECODED_BYTES / 2;
 
 /// The most roots of refused blocks that the core keeps \[est\]. Past it, the root refused
 /// first goes.
@@ -732,8 +777,9 @@ pub struct Served {
     /// The turn of the core that gave the answer, from 1, or 0 without a core
     /// ([`CoreQueue::ignore_until`]). Each item of the queues, each verdict
     /// of a newPayload call, each block tried again after one, each slot start and each tick of a
-    /// store that catches up is a turn of its own. An envelope whose newPayload call ran off the
-    /// core gets its answer in the turn of the verdict, and a block that waited for that verdict in
+    /// store that catches up is a turn of its own. So is each answer of cl-verify that an import waits
+    /// for, and the import gets its answer in the last of them. An envelope whose newPayload call ran off
+    /// the core gets its answer in the turn of the verdict, and a block that waited for that verdict in
     /// a later turn (see [Envelope import](crate::core::actor#envelope-import)).
     pub turn: u64,
     /// What the core did.
@@ -786,7 +832,18 @@ struct GossipItem<E: Preset> {
     deadline: Instant,
     reply: oneshot::Sender<GossipAnswer>,
     /// Of the check of a block. It is back with the end of its turn.
-    _place: Option<Arc<Place>>,
+    place: Option<Arc<Place>>,
+}
+
+impl<E: Preset> GossipItem<E> {
+    /// Its deadline passed at `now`, or nobody waits for its answer.
+    fn is_over(&self, now: Instant) -> bool {
+        now >= self.deadline || self.reply.is_closed()
+    }
+
+    fn bytes(&self) -> usize {
+        self.place.as_ref().map_or(0, |place| place.bytes())
+    }
 }
 
 /// What a gossip item asks (see [Gossip](#gossip)).
@@ -821,6 +878,20 @@ enum GossipWork<E: Preset> {
         /// The envelope.
         envelope: Arc<SignedExecutionPayloadEnvelope<E>>,
     },
+}
+
+impl<E: Preset> GossipWork<E> {
+    /// The block that must be in fork choice for the checks of this message: the parent of a block, or
+    /// the block that any other message names.
+    fn block(&self) -> Option<Root> {
+        match self {
+            Self::Check(block) => Some(block.message.parent_root),
+            Self::Operation(operation) => operation.block(),
+            Self::Envelope { envelope, .. } => Some(envelope.message.beacon_block_root),
+            Self::Column { sidecar, .. } => Some(sidecar.beacon_block_root),
+            Self::Commit(..) | Self::Admit { .. } => None,
+        }
+    }
 }
 
 /// An item of the gossip queue.
@@ -978,7 +1049,7 @@ impl<E: Preset> CoreQueue<E> {
             let event = tokio::select! {
                 biased;
                 () = &mut ready => return self,
-                event = queued(&mut self, false) => event,
+                event = queued(&mut self, true, false) => event,
             };
             match event {
                 Some(Event::Item(Item::Import(ImportItem { reply, .. })))
@@ -1030,9 +1101,9 @@ impl<E: Preset> CoreSender<E> {
     /// Queues `block` for import. The answer comes on the receiver; a receiver that closes
     /// without one means the core stopped (IGNORE). The core checks the slot of the block
     /// against the wall clock and fork choice before the slot loop (see the module docs). If
-    /// the caller drops the receiver, the core stops the import at its next check of the caller
-    /// (IGNORE). A block on the FULL payload of a block whose newPayload call is out waits for
-    /// that call's verdict before its import.
+    /// the caller drops the receiver, the core stops the import: at once while the import waits for
+    /// cl-verify, else at its next check of the caller (IGNORE). A block on the FULL payload of a block
+    /// whose newPayload call is out waits for that call's verdict before its import.
     pub fn import(
         &self,
         block: SignedBeaconBlock<E>,
@@ -1224,7 +1295,7 @@ fn submit_gossip<E: Preset>(
             work,
             deadline,
             reply,
-            _place: place,
+            place,
         }))
     })
 }
@@ -1245,7 +1316,7 @@ async fn wait_gossip<E: Preset>(
         work,
         deadline,
         reply,
-        _place: place,
+        place,
     };
     let permit = permit.map_err(|_| SubmitError::Stopped)?;
     permit.send(GossipQueued::Item(Box::new(item)));
@@ -1272,8 +1343,66 @@ enum Item<E: Preset> {
     Gossip(GossipQueued<E>),
 }
 
+/// An import whose call is at cl-verify (see [A paused import](#a-paused-import)).
+struct Paused<E: Preset> {
+    item: ImportItem<E>,
+    /// The root of its block.
+    root: Root,
+    steps: Steps<E>,
+    call: CallOut,
+    /// The gossip messages that name the block, at most [`MAX_WAITING_GOSSIP`], and with
+    /// [`MAX_WAITING_BYTES`] together.
+    waiting: Vec<GossipItem<E>>,
+}
+
+impl<E: Preset> Paused<E> {
+    /// Waits for the answer of cl-verify. `Err` (why, for the log) if the call is lost, or the caller stopped
+    /// waiting: then the call is over.
+    async fn answer(&mut self) -> Result<Answer, String> {
+        tokio::select! {
+            biased;
+            () = self.item.reply.closed() => {}
+            answer = self.call.answer() => return answer,
+        }
+        self.call.end().await;
+        Err(CALLER_GONE.into())
+    }
+
+    /// Keeps `item` if it names the block of this import. Else, or if it is over at `now` or has no room,
+    /// gives it back. Each call ends the wait of the messages that are over.
+    fn wait(&mut self, item: Box<GossipItem<E>>, now: Instant) -> Option<Box<GossipItem<E>>> {
+        self.drop_over(now);
+        if item.work.block() != Some(self.root) || item.is_over(now) {
+            return Some(item);
+        }
+        let held: usize = self.waiting.iter().map(GossipItem::bytes).sum();
+        let bytes = item.bytes();
+        let has_room = bytes == 0 || held == 0 || held.saturating_add(bytes) <= MAX_WAITING_BYTES;
+        if self.waiting.len() >= MAX_WAITING_GOSSIP || !has_room {
+            return Some(item);
+        }
+        self.waiting.push(*item);
+        None
+    }
+
+    /// Ends the wait of each message that is over at `now`.
+    fn drop_over(&mut self, now: Instant) {
+        if !self.waiting.iter().any(|item| item.is_over(now)) {
+            return;
+        }
+        let waiting = std::mem::take(&mut self.waiting);
+        let (over, waiting): (Vec<_>, _) = waiting.into_iter().partition(|item| item.is_over(now));
+        self.waiting = waiting;
+        for item in over {
+            let _ = item.reply.send(Err(TOO_LATE));
+        }
+    }
+}
+
 /// What a turn of the core serves.
 enum Event<E: Preset> {
+    /// The answer of cl-verify to the paused import, or why there is none.
+    Resume(Result<Answer, String>),
     /// The verdict of a newPayload call that ran off the core.
     Landed(Landed),
     /// A slot start of the wall clock passed, or the store is behind the wall clock.
@@ -1448,6 +1577,10 @@ pub struct ChainCore<E: Preset> {
     landing: mpsc::Receiver<Landed>,
     /// The blocks that waited for a call that is back, to import again.
     retry: VecDeque<ImportItem<E>>,
+    /// The import that waits for cl-verify. At most one.
+    paused: Option<Paused<E>>,
+    /// The gossip messages that waited for the end of an import.
+    freed: VecDeque<GossipItem<E>>,
     clock: UnixClock,
     turns: u64,
     /// The time that the ticks of this turn do not pass, in Unix milliseconds
@@ -1542,6 +1675,8 @@ impl<E: Preset> ChainCore<E> {
             landed,
             landing,
             retry: VecDeque::new(),
+            paused: None,
+            freed: VecDeque::new(),
             clock: steady(),
             turns: 0,
             tick_limit: 0,
@@ -2146,10 +2281,11 @@ impl<E: Preset> ChainCore<E> {
     }
 
     /// Moves the core onto a new OS thread that serves `queue` (see the module docs). Each
-    /// VerifyBls call runs on `runtime`, and the core thread waits for it: the runtime must
-    /// keep running (a current-thread runtime must not block its own thread on the core). Each
-    /// newPayload call runs on `runtime` too, and the core thread does not wait for it: its
-    /// verdict comes back as a later turn. The thread returns the core once each sender of
+    /// VerifyBls call runs on `runtime`, which must keep running (a current-thread runtime must not
+    /// block its own thread on the core). The core thread waits only for the call of an envelope import.
+    /// The answer to the call of a block import comes back as a later turn (see
+    /// [A paused import](crate::core::actor#a-paused-import)), and so does the verdict of a newPayload
+    /// call. The thread returns the core once each sender of
     /// `queue` is gone, the queues are empty and no newPayload call is out.
     pub fn spawn<V: BlsVerifier + 'static>(
         self,
@@ -2170,6 +2306,8 @@ impl<E: Preset> ChainCore<E> {
     ) -> Self {
         // `false` once each sender is gone and the queues are empty: the calls out still land.
         let mut open = true;
+        // `true` once that is so for the queues that a paused import leaves open. The others can have items.
+        let mut drained = false;
         let mut slot_start = self.next_slot_start(runtime);
         // `true` while the cap on the ticks of a turn leaves the store behind the wall clock.
         let mut behind = false;
@@ -2182,38 +2320,57 @@ impl<E: Preset> ChainCore<E> {
             self.need_payload(anchor);
             self.report_lost();
         }
-        while open || !self.calls.is_empty() || !self.retry.is_empty() || self.park.has_turn() {
+        while open
+            || self.paused.is_some()
+            || !self.freed.is_empty()
+            || !self.calls.is_empty()
+            || !self.retry.is_empty()
+            || self.park.has_turn()
+        {
+            drained &= self.paused.is_some();
             self.shuffle_ahead(runtime);
             let kept = self.park.next_turn(self.room_for_calls());
-            let confirm = self.is_confirm_due(None);
+            // The block of a paused import goes before the update, as each block that waits.
+            let confirm = self.is_confirm_due(None) && self.paused.is_none();
             let landing = &mut self.landing;
             let mut waits = Waits {
+                paused: self.paused.as_mut(),
                 retry: &mut self.retry,
+                freed: &mut self.freed,
                 kept,
                 item_first,
                 confirm,
                 statuses: &mut self.statuses_watch,
             };
-            let next = next_event(landing, &mut waits, &mut queue, open, slot_start, behind);
+            let reads = open && !drained;
+            let next = next_event(landing, &mut waits, &mut queue, reads, slot_start, behind);
             let Some(event) = runtime.block_on(next) else {
                 if !open {
                     // No verdict can come: the core holds a sender of them.
                     break;
                 }
-                open = false;
+                if self.paused.is_some() {
+                    // The stop: nobody waits for an import of the anchor. The others have a caller.
+                    drained = true;
+                    self.anchor.drop_imports();
+                } else {
+                    open = false;
+                }
                 continue;
             };
             let turn = self.begin_turn();
+            // A core that stops does not stay up for another newPayload call.
+            let stops = drained || queue.import.is_closed();
             match event {
                 Event::Kept(_) => item_first = true,
                 Event::Item(_) | Event::Backfill(_) => item_first = false,
                 _ => {}
             }
             match event {
+                Event::Resume(answer) => self.resume(answer, turn, verifier, runtime),
                 Event::Landed(landed) => {
                     self.land(landed, turn);
-                    // A core that stops does not stay up for another call.
-                    if open {
+                    if !stops {
                         self.wake_park(Wake::Call);
                     }
                 }
@@ -2224,7 +2381,10 @@ impl<E: Preset> ChainCore<E> {
                     if self.has_new_slot() {
                         self.refresh();
                     }
-                    if open {
+                    if let Some(paused) = &mut self.paused {
+                        paused.drop_over(now_on(runtime));
+                    }
+                    if !stops {
                         self.wake_park(Wake::Slot);
                     }
                 }
@@ -2236,12 +2396,19 @@ impl<E: Preset> ChainCore<E> {
                 }
                 Event::Kept(root) => self.try_envelope(root, verifier, runtime),
                 Event::Confirm => self.confirm(),
+                Event::DataReady if stops => {}
                 Event::DataReady => self.wake_park(Wake::Data),
                 Event::Item(Item::Envelope(item)) => {
                     self.answer_envelope(item, turn, verifier, runtime);
                 }
                 Event::Item(Item::Gossip(GossipQueued::Item(item))) => {
-                    self.serve_gossip(*item, runtime);
+                    let item = match &mut self.paused {
+                        Some(paused) => paused.wait(item, now_on(runtime)),
+                        None => Some(item),
+                    };
+                    if let Some(item) = item {
+                        self.serve_gossip(*item, runtime);
+                    }
                 }
                 #[cfg(feature = "test-hooks")]
                 Event::Item(Item::Gossip(GossipQueued::Empty(reply))) => {
@@ -2249,7 +2416,7 @@ impl<E: Preset> ChainCore<E> {
                 }
                 Event::Backfill(item) => self.store_backfill(item),
             }
-            self.settle_anchor(queue.import.is_closed());
+            self.settle_anchor(stops || queue.import.is_closed());
             self.report_lost();
             behind = self.is_behind(behind);
         }
@@ -2290,7 +2457,7 @@ impl<E: Preset> ChainCore<E> {
         self.turns
     }
 
-    /// Imports the block of `item` and answers it in turn `turn`, or holds it.
+    /// Imports the block of `item` and answers it in turn `turn`, or holds it, or pauses the import.
     fn answer_import<V: BlsVerifier + 'static>(
         &mut self,
         item: ImportItem<E>,
@@ -2298,8 +2465,68 @@ impl<E: Preset> ChainCore<E> {
         verifier: &Arc<V>,
         runtime: &Handle,
     ) {
+        let steps = Steps::new(self.deadline(runtime));
+        self.run_import(item, steps, Vec::new(), turn, verifier, runtime);
+    }
+
+    /// The paused import goes on with `answer`, in turn `turn`. `Err` ends it: IGNORE.
+    fn resume<V: BlsVerifier + 'static>(
+        &mut self,
+        answer: Result<Answer, String>,
+        turn: u64,
+        verifier: &Arc<V>,
+        runtime: &Handle,
+    ) {
+        let Some(Paused {
+            item,
+            steps,
+            waiting,
+            ..
+        }) = self.paused.take()
+        else {
+            return;
+        };
+        match answer {
+            Ok(Answer::Proposer(sets, outcome)) => steps.add_proposer(sets, outcome),
+            Ok(Answer::Deposits(judged)) => self.deposits.keep_judged(judged),
+            Ok(Answer::Block(outcome)) => steps.add_block(outcome),
+            Err(why) => {
+                self.freed.extend(waiting);
+                return self::answer(item.reply, turn, Outcome::Ignored(why));
+            }
+        }
+        self.run_import(item, steps, waiting, turn, verifier, runtime);
+    }
+
+    /// Runs the import of `item` from its first check, with what `steps` has. If it needs an answer of
+    /// cl-verify, it pauses, and `waiting` stays with it. Else, or if the caller is gone, it answers or
+    /// holds the block.
+    fn run_import<V: BlsVerifier + 'static>(
+        &mut self,
+        item: ImportItem<E>,
+        steps: Steps<E>,
+        waiting: Vec<GossipItem<E>>,
+        turn: u64,
+        verifier: &Arc<V>,
+        runtime: &Handle,
+    ) {
         let mut waits = None;
-        let outcome = self.import(&item, &mut waits, verifier, runtime);
+        let mut outcome = self.import(&item, &steps, &mut waits, verifier, runtime);
+        if let Some(mut call) = steps.take_call() {
+            if !item.reply.is_closed() {
+                self.paused = Some(Paused {
+                    root: steps.root_of(&item.block),
+                    item,
+                    steps,
+                    call,
+                    waiting,
+                });
+                return;
+            }
+            runtime.block_on(call.end());
+            outcome = Outcome::Ignored(CALLER_GONE.into());
+        }
+        self.freed.extend(waiting);
         let item = match waits {
             Some(block_root) => self.hold(block_root, item),
             None => Some(item),
@@ -2463,17 +2690,12 @@ impl<E: Preset> ChainCore<E> {
             work,
             deadline,
             reply,
-            _place,
+            place: _place,
         } = item;
-        // On the clock of the runtime, as the deadline.
-        let late = {
-            let _context = runtime.enter();
-            Instant::now() >= deadline
-        };
         let mut accepted = None;
         let mut needs = None;
-        let answer = if late {
-            Err("the chain core was busy until the deadline")
+        let answer = if now_on(runtime) >= deadline {
+            Err(TOO_LATE)
         } else if reply.is_closed() {
             Err(CALLER_GONE)
         } else if let Some(why) = self.halted() {
@@ -2885,6 +3107,7 @@ impl<E: Preset> ChainCore<E> {
     fn import<V: BlsVerifier + 'static>(
         &mut self,
         item: &ImportItem<E>,
+        steps: &Steps<E>,
         waits: &mut Option<Root>,
         verifier: &Arc<V>,
         runtime: &Handle,
@@ -2894,7 +3117,7 @@ impl<E: Preset> ChainCore<E> {
             source,
             reply,
         } = item;
-        let deadline = self.deadline(runtime);
+        let deadline = steps.deadline();
         if let Some(why) = self.halted() {
             return Outcome::Ignored(why.into());
         }
@@ -2914,7 +3137,7 @@ impl<E: Preset> ChainCore<E> {
             return Outcome::Ignored(NO_IMPORT_STORE.into());
         }
         // Before the slot checks: a batch that comes again can start below a newer finality.
-        let block_root = block.message.tree_hash_root();
+        let block_root = steps.root_of(block);
         if self.committed.contains(&block_root) {
             return Outcome::AlreadyImported { block_root };
         }
@@ -2942,15 +3165,21 @@ impl<E: Preset> ChainCore<E> {
             return Outcome::Ignored(format!("no pre-state for the parent {parent}"));
         };
         if let Some(floor) = &self.floor {
-            // The states are stored compressed, so this is more than the write.
-            let parent_slot = parent_state.latest_block_header.slot;
-            let opens = opens_epoch(Some(parent_slot), slot, E::slots_per_epoch()).is_some();
-            let state = if opens {
-                parent_state.ssz_bytes_len()
+            // One look at the volume in each import. After it, the gate tells.
+            let room = if steps.looked.replace(true) {
+                floor.gate().check()
             } else {
-                0
+                // The states are stored compressed, so this is more than the write.
+                let parent_slot = parent_state.latest_block_header.slot;
+                let opens = opens_epoch(Some(parent_slot), slot, E::slots_per_epoch()).is_some();
+                let state = if opens {
+                    parent_state.ssz_bytes_len()
+                } else {
+                    0
+                };
+                floor.before_write((block.ssz_bytes_len() + state) as u64)
             };
-            if let Err(why) = floor.before_write((block.ssz_bytes_len() + state) as u64) {
+            if let Err(why) = room {
                 return Outcome::Ignored(why.to_string());
             }
         }
@@ -2991,7 +3220,18 @@ impl<E: Preset> ChainCore<E> {
                 return outcome.clone();
             }
         }
-        let verdict = |sets: Vec<BlsSet>| verify(runtime, verifier, sets, deadline);
+        // The last answer of cl-verify is there, and each check above passed again.
+        if unverified.is_none() {
+            if let Some(imported) = steps.take_imported() {
+                if reply.is_closed() {
+                    return Outcome::Ignored(CALLER_GONE.into());
+                }
+                let imported = imported.and_then(|imported| permit(gate, block).map(|()| imported));
+                return self.finish_import(block, block_root, parent_slot, imported);
+            }
+        }
+        // No verdict yet: the import stops, and runs again with the answer.
+        let verdict = |sets: Vec<BlsSet>| steps.proposer_verdict(sets, verifier, runtime);
         let version = self.config.genesis_fork_version();
         let advanced;
         let pre = if near {
@@ -3020,8 +3260,12 @@ impl<E: Preset> ChainCore<E> {
                 *waits = Some(block_root);
                 return outcome;
             }
-            let sets = deposits::prefetch(parent_state, block, version);
-            self.deposits.fetch(sets, runtime, deadline);
+            if !steps.deposits_asked.replace(true) {
+                let sets = deposits::prefetch(parent_state, block, version);
+                if ask_deposits(&mut self.deposits, sets, steps, runtime) {
+                    return Outcome::Ignored(PAUSED.into());
+                }
+            }
             parent_state
         } else {
             // A block far after its parent: the checks before the walk cost no `process_slots`.
@@ -3079,12 +3323,14 @@ impl<E: Preset> ChainCore<E> {
             // its proposer, and gives nothing back if it stops early. A block
             // over the budget can come again in a later slot, or from a nearer kept state.
             let epochs = gap.div_ceil(E::slots_per_epoch());
-            if !self.budget.take(wall_slot, source, proposer, epochs) {
+            let is_charged = steps.charged.get();
+            if !is_charged && !self.budget.take(wall_slot, source, proposer, epochs) {
                 return Outcome::Ignored(format!(
                     "the walk of {epochs} epochs of proposer {proposer} is over the admission \
                      budget of slot {wall_slot}"
                 ));
             }
+            steps.charged.set(true);
             let hooks = &self.hooks;
             // On the clock of the runtime, as the deadline.
             let stop = |at: Slot| {
@@ -3100,22 +3346,32 @@ impl<E: Preset> ChainCore<E> {
             };
             // From the start of the walk, so that its cap bounds the deposits too.
             let start = walk_start(&self.advanced, parent, parent_state, slot);
-            let sets = deposits::prefetch(start, block, version);
-            self.deposits.fetch(sets, runtime, deadline);
-            let (config, deposits) = (&self.config, &self.deposits);
-            self.committees.lend(start, parent, &mut self.caches);
-            let caches = RefCell::new(&mut self.caches);
-            let walk = |state: &mut BeaconState<E>, to: Slot| {
-                let caches = &mut *caches.borrow_mut();
-                process_empty_slots(state, to, parent_state, config, &verdict, deposits, caches)
+            if !steps.deposits_asked.replace(true) {
+                let sets = deposits::prefetch(start, block, version);
+                if ask_deposits(&mut self.deposits, sets, steps, runtime) {
+                    return Outcome::Ignored(PAUSED.into());
+                }
+            }
+            advanced = if let Some(state) = steps.walked.take() {
+                state
+            } else {
+                let (config, deposits) = (&self.config, &self.deposits);
+                self.committees.lend(start, parent, &mut self.caches);
+                let caches = RefCell::new(&mut self.caches);
+                let walk = |state: &mut BeaconState<E>, to: Slot| {
+                    let caches = &mut *caches.borrow_mut();
+                    let verdict = &no_call;
+                    process_empty_slots(state, to, parent_state, config, verdict, deposits, caches)
+                };
+                let walked = advance(&mut self.advanced, parent, parent_state, slot, &stop, &walk);
+                let state = match walked {
+                    Ok(state) => state,
+                    // No proof about the block, so the refusal is not kept.
+                    Err(why) => return Outcome::Ignored(why),
+                };
+                self.hooks.walk(state.slot);
+                state
             };
-            let walked = advance(&mut self.advanced, parent, parent_state, slot, &stop, &walk);
-            advanced = match walked {
-                Ok(state) => state,
-                // No proof about the block, so the refusal is not kept.
-                Err(why) => return Outcome::Ignored(why),
-            };
-            self.hooks.walk(advanced.slot);
             if reply.is_closed() {
                 return Outcome::Ignored(CALLER_GONE.into());
             }
@@ -3151,6 +3407,7 @@ impl<E: Preset> ChainCore<E> {
                 if let Some(stop) =
                     signature_stop(&mut self.refused, block_root, block, reply, checked)
                 {
+                    steps.walked.set(Some(advanced));
                     return stop;
                 }
             }
@@ -3164,16 +3421,35 @@ impl<E: Preset> ChainCore<E> {
         let caches = &mut self.caches;
         self.committees.lend(pre, parent, caches);
         let deposits = &self.deposits;
+        // The transition does not wait for cl-verify, and nothing leaves `steps` before its answer.
+        let verdict = |sets: Vec<BlsSet>| steps.check_block(sets, verifier, runtime);
         let imported = import_block(pre, block, &self.config, &verdict, deposits, gate, caches);
-        // The same for the VerifyBls call of the block sets, before any change of the core: no
-        // commit and no kept refusal.
+        let failed = steps.keep_transition(imported);
+        // Before any change of the core: no commit and no kept refusal.
         if reply.is_closed() {
             return Outcome::Ignored(CALLER_GONE.into());
         }
+        match failed {
+            None => Outcome::Ignored(PAUSED.into()),
+            Some(failed) => self.finish_import(block, block_root, parent_slot, Err(failed)),
+        }
+    }
+
+    /// Commits `imported`, the transition of `block` after a VALID verdict on its sets, or refuses the
+    /// block. `parent_slot` is the slot of the parent block.
+    fn finish_import(
+        &mut self,
+        block: &SignedBeaconBlock<E>,
+        block_root: Root,
+        parent_slot: Slot,
+        imported: Result<Imported<E>, NotImported>,
+    ) -> Outcome {
+        let slot = block.message.slot;
+        let parent = block.message.parent_root;
         match imported {
             Ok(mut imported) => {
                 // Fork choice first: a block that the store refuses commits nothing.
-                if let Err(why) = self.store_block(block, &imported.post, &verdict) {
+                if let Err(why) = self.store_block(block, &imported.post, &no_call) {
                     // Its tick can have moved the store: the head and the forkchoiceUpdated
                     // follow it. Nothing after a latch (`refresh`).
                     self.refresh();
@@ -3791,7 +4067,7 @@ impl<E: Preset> ChainCore<E> {
         keep_justified(&mut self.store)?;
         on_block(&mut self.store, &CopyPost { post }, block).map_err(|err| err.to_string())?;
         keep_justified(&mut self.store)?;
-        let root = block.message.tree_hash_root();
+        let root = tree_hash::TreeHash::tree_hash_root(&block.message);
         self.votes
             .take_block(&mut self.committees, &mut self.store, block, root);
         if let Some(checkpoint) = finalized_unpruned {
@@ -4959,6 +5235,21 @@ fn signature_stop<E: Preset>(
     }
 }
 
+/// Starts the call of an import for the verdicts of `sets` that `deposits` does not have. `false` if it has
+/// each one, or there is no verifier.
+fn ask_deposits<E: Preset>(
+    deposits: &mut DepositVerdicts,
+    sets: Vec<SignatureSet>,
+    steps: &Steps<E>,
+    runtime: &Handle,
+) -> bool {
+    let Some(call) = deposits.ask(sets, steps.deadline()) else {
+        return false;
+    };
+    steps.start(runtime, async move { Answer::Deposits(call.await) });
+    true
+}
+
 /// The time from `now_ms` (Unix milliseconds) to the start of the next slot, on a chain whose
 /// slot 0 starts at `genesis_time` (Unix seconds) and whose slots last `slot_ms`. Before
 /// genesis, the time to genesis.
@@ -4974,7 +5265,10 @@ fn to_next_slot(now_ms: u128, genesis_time: u64, slot_ms: u64) -> Duration {
 
 /// The queues the core polls besides the three item queues.
 struct Waits<'a, E: Preset> {
+    /// While an import is paused, no other one starts.
+    paused: Option<&'a mut Paused<E>>,
     retry: &'a mut VecDeque<ImportItem<E>>,
+    freed: &'a mut VecDeque<GossipItem<E>>,
     /// The block of the accepted envelope to try next.
     kept: Option<Root>,
     /// An item of the queues goes before `kept`.
@@ -4984,12 +5278,21 @@ struct Waits<'a, E: Preset> {
     statuses: &'a mut Option<watch::Receiver<DaStatuses>>,
 }
 
-/// The next event of the core: the verdict of a newPayload call first, then `slot_start` if it
-/// passed, then a block of `retry`, then an accepted envelope unless an item goes first, then a
-/// data-availability wake, then an item of `queue` while it is `open` (with the update of the fast
-/// confirmation rule before the gossip queue), then that envelope, then at
-/// once the next tick of a store that is
-/// `behind` the wall clock. `None` once the queues are closed and empty and nothing is waiting.
+/// The next event of the core, in this order:
+///
+/// - the verdict of a newPayload call;
+/// - `slot_start`, if it passed;
+/// - the answer to the paused import;
+/// - a block of `retry`, unless an import is paused;
+/// - an accepted envelope, unless an item goes first;
+/// - a data-availability wake;
+/// - a gossip item of `freed`;
+/// - an item of `queue` while it is `open`, with the update of the fast confirmation rule before the gossip
+///   queue;
+/// - that accepted envelope;
+/// - at once the next tick of a store that is `behind` the wall clock.
+///
+/// `None` once the queues are closed and empty and nothing is waiting.
 async fn next_event<'a, E: Preset>(
     landing: &mut mpsc::Receiver<Landed>,
     waits: &mut Waits<'a, E>,
@@ -4998,6 +5301,7 @@ async fn next_event<'a, E: Preset>(
     slot_start: Instant,
     behind: bool,
 ) -> Option<Event<E>> {
+    let imports = waits.paused.is_none();
     let passed = poll_fn(|_| {
         if Instant::now() < slot_start {
             Poll::Pending
@@ -5009,13 +5313,19 @@ async fn next_event<'a, E: Preset>(
         biased;
         Some(landed) = landing.recv() => Some(Event::Landed(landed)),
         () = passed => Some(Event::SlotStart),
+        Some(answer) = resumed(&mut waits.paused) => Some(Event::Resume(answer)),
         // Polled, and so popped, only if no verdict landed.
-        Some(item) = async { waits.retry.pop_front() } => Some(Event::Item(Item::Import(item))),
+        Some(item) = async { waits.retry.pop_front() }, if imports => {
+            Some(Event::Item(Item::Import(item)))
+        }
         Some(root) = ready(waits.kept), if !waits.item_first => Some(Event::Kept(root)),
         () = data_changed(waits.statuses) => Some(Event::DataReady),
+        Some(item) = async { waits.freed.pop_front() } => {
+            Some(Event::Item(Item::Gossip(GossipQueued::Item(Box::new(item)))))
+        }
         // `None` once every sender is gone. That is the core's exit, not a disabled arm:
         // a closed channel that only disables its arm would leave the slot timer running.
-        event = queued(queue, waits.confirm), if open => event,
+        event = queued(queue, imports, waits.confirm), if open => event,
         Some(root) = ready(waits.kept) => Some(Event::Kept(root)),
         () = ready(()), if behind => Some(Event::SlotStart),
         // Wakes an idle core: polled only if there is nothing to serve.
@@ -5026,19 +5336,29 @@ async fn next_event<'a, E: Preset>(
 
 /// The next item of `queue`, or a data wake on its channel. With `confirm`, [`Event::Confirm`] goes
 /// before the gossip queue, which can always have an item. `None` once every sender is gone
-/// and the queues are empty. A closed data channel is not a wake.
-async fn queued<E: Preset>(queue: &mut CoreQueue<E>, confirm: bool) -> Option<Event<E>> {
+/// and the queues are empty. A closed data channel is not a wake. Without `imports`, it leaves the blocks
+/// and the envelopes to import in their queues.
+async fn queued<E: Preset>(
+    queue: &mut CoreQueue<E>,
+    imports: bool,
+    confirm: bool,
+) -> Option<Event<E>> {
     tokio::select! {
         biased;
         Some(()) = queue.data_ready.recv() => Some(Event::DataReady),
-        Some(item) = queue.import.recv() => Some(Event::Item(Item::Import(item))),
-        Some(item) = queue.envelope.recv() => Some(Event::Item(Item::Envelope(item))),
+        Some(item) = queue.import.recv(), if imports => Some(Event::Item(Item::Import(item))),
+        Some(item) = queue.envelope.recv(), if imports => Some(Event::Item(Item::Envelope(item))),
         Some(item) = queue.block.recv() => Some(Event::Item(Item::Gossip(item))),
         () = ready(()), if confirm => Some(Event::Confirm),
         Some(item) = queue.gossip.recv() => Some(Event::Item(Item::Gossip(item))),
         Some(item) = queue.backfill.recv() => Some(Event::Backfill(item)),
         else => None,
     }
+}
+
+/// The answer to the import `paused`. `None` if no import is paused.
+async fn resumed<E: Preset>(paused: &mut Option<&mut Paused<E>>) -> Option<Result<Answer, String>> {
+    Some(paused.as_mut()?.answer().await)
 }
 
 /// The next change of `statuses`, or a future that never wakes when there is no watch or the
@@ -5099,8 +5419,8 @@ fn answer(reply: Reply, turn: u64, outcome: Outcome) {
     let _ = reply.send(Served { turn, outcome });
 }
 
-/// The verdict of `verifier` on `sets`, or none by `deadline` ([`verdict_by`]). The call runs on
-/// `runtime`; the core thread waits for it.
+/// The verdict of `verifier` on `sets`, or none by `deadline` ([`verdict_by`]): for an envelope import.
+/// The call runs on `runtime`; the core thread waits for it.
 fn verify<V: BlsVerifier + 'static>(
     runtime: &Handle,
     verifier: &Arc<V>,
@@ -5141,8 +5461,23 @@ pub(crate) async fn verdict_by<V: BlsVerifier>(
     }
 }
 
+/// The verdict on a batch of a transition over empty slots: it asks for deposit verdicts only, and the core
+/// has those.
+fn no_call(_: Vec<BlsSet>) -> BlsOutcome {
+    BlsOutcome::NoVerdict("no VerifyBls call in the empty slots".into())
+}
+
+/// The time on the clock of `runtime`, as each deadline.
+pub(super) fn now_on(runtime: &Handle) -> Instant {
+    let _context = runtime.enter();
+    Instant::now()
+}
+
+/// Why a gossip message has no verdict that came to the core, or waited there, past its deadline.
+const TOO_LATE: &str = "the chain core was busy until the deadline";
+
 /// The no-verdict reason of a VerifyBls call without a verdict before its deadline.
-const NO_VERDICT_IN_TIME: &str = "no verdict by the deadline";
+pub(super) const NO_VERDICT_IN_TIME: &str = "no verdict by the deadline";
 
 /// The IGNORE reason of each import once the EL contradicted itself.
 const EL_CONTRADICTION: &str = "the EL contradicted itself: no import until manual intervention";
@@ -5213,29 +5548,34 @@ mod tests {
         ChainCore::from_anchor(state, block, pinned.config.clone()).unwrap()
     }
 
-    /// A backfill that came first still waits for each other item.
+    /// A backfill that came first still waits for each other item. An import that cannot start in a pause
+    /// does not hold it.
     #[tokio::test]
     async fn the_blocks_of_a_backfill_come_last() {
-        let (sender, mut queue) = queue::<Minimal>(1);
-        let mut store = pin!(sender.store_backfill(|reply| BackfillItem {
-            blocks: Vec::new(),
-            window_start: 1,
-            reply,
-        }));
-        tokio::select! {
-            biased;
-            stored = &mut store => panic!("no core serves it: {stored:?}"),
-            () = ready(()) => {}
+        for is_paused in [false, true] {
+            let (sender, mut queue) = queue::<Minimal>(1);
+            let mut store = pin!(sender.store_backfill(|reply| BackfillItem {
+                blocks: Vec::new(),
+                window_start: 1,
+                reply,
+            }));
+            tokio::select! {
+                biased;
+                stored = &mut store => panic!("no core serves it: {stored:?}"),
+                () = ready(()) => {}
+            }
+            let block = p2p_wire::testkit::gloas_block::<Minimal>(1);
+            let _import = sender.import(block).unwrap();
+            sender.notify_data();
+            let first = queued(&mut queue, !is_paused, false).await;
+            assert!(matches!(first, Some(Event::DataReady)));
+            if !is_paused {
+                let next = queued(&mut queue, true, false).await;
+                assert!(matches!(next, Some(Event::Item(Item::Import(_)))));
+            }
+            let last = queued(&mut queue, !is_paused, false).await;
+            assert!(matches!(last, Some(Event::Backfill(_))));
         }
-        let block = p2p_wire::testkit::gloas_block::<Minimal>(1);
-        let _import = sender.import(block).unwrap();
-        sender.notify_data();
-        let first = queued(&mut queue, false).await;
-        assert!(matches!(first, Some(Event::DataReady)));
-        let next = queued(&mut queue, false).await;
-        assert!(matches!(next, Some(Event::Item(Item::Import(_)))));
-        let last = queued(&mut queue, false).await;
-        assert!(matches!(last, Some(Event::Backfill(_))));
     }
 
     #[test]
@@ -5347,7 +5687,7 @@ mod tests {
         let mut slots = Vec::new();
         for _ in 0..=MAX_BLOCK_CHECKS_PER_PEER {
             let Some(Event::Item(Item::Gossip(GossipQueued::Item(item)))) =
-                queued(&mut items, false).await
+                queued(&mut items, true, false).await
             else {
                 panic!("a gossip item");
             };
@@ -5358,6 +5698,78 @@ mod tests {
         }
         assert_eq!(slots.last(), Some(&10));
         check("a", 9).await.expect("the share is back");
+    }
+
+    /// The messages that wait for a paused import are bounded, in number and in decoded bytes. One whose
+    /// caller left, or past its deadline, makes room and does not wait itself.
+    #[tokio::test]
+    async fn the_messages_that_wait_for_an_import_are_bounded() {
+        let root = Root::repeat_byte(1);
+        let mut child = gloas_block(9, &[]).0;
+        child.message.parent_root = root;
+        let child = Arc::new(child);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let with = |place| {
+            let (reply, answer) = oneshot::channel();
+            let item = GossipItem {
+                work: GossipWork::Check(Arc::clone(&child)),
+                deadline: later,
+                reply,
+                place,
+            };
+            (Box::new(item), answer)
+        };
+        let message = || with(None);
+        let steps = Steps::new(now);
+        steps.start(&Handle::current(), std::future::pending());
+        let call = steps.take_call().unwrap();
+        let mut paused = Paused::<Spec> {
+            item: ImportItem {
+                block: Arc::clone(&child),
+                source: Source::Sync,
+                reply: oneshot::channel().0,
+            },
+            root,
+            steps,
+            call,
+            waiting: Vec::new(),
+        };
+        let mut answers = Vec::new();
+        for _ in 0..MAX_WAITING_GOSSIP {
+            let (item, answer) = message();
+            assert!(paused.wait(item, now).is_none());
+            answers.push(answer);
+        }
+        let (item, _answer) = message();
+        let item = paused.wait(item, now).expect("no room");
+        answers.pop();
+        assert!(paused.wait(item, now).is_none(), "room again");
+        assert!(paused.wait(message().0, now).is_some(), "its caller left");
+        // A message that names another block ends the wait of the late ones too.
+        paused.root = Root::repeat_byte(2);
+        assert!(paused.wait(message().0, later).is_some());
+        paused.root = root;
+        assert!(paused.waiting.is_empty());
+        assert_eq!(answers[0].try_recv(), Ok(Err(TOO_LATE)));
+        let (item, _late) = message();
+        assert!(paused.wait(item, later).is_some(), "past its deadline");
+
+        let (core, _items) = queue::<Spec>(64);
+        let mut places = Vec::new();
+        for (peer, bytes) in [("a", 1), ("b", MAX_WAITING_BYTES + 1), ("c", 1)] {
+            let place = core.gossip_place(PeerKey::new(peer), bytes, later).await;
+            places.push(with(Some(place.unwrap())));
+        }
+        let [(small, _a), (large, _b), (last, _c)] = places.try_into().ok().unwrap();
+        assert!(paused.wait(small, now).is_none());
+        let large = paused.wait(large, now).expect("more than half together");
+        assert!(paused.wait(last, now).is_none());
+        paused.waiting.clear();
+        assert!(paused.wait(large, now).is_none(), "one alone");
+        paused.root = Root::repeat_byte(2);
+        let (item, _answer) = message();
+        assert!(paused.wait(item, now).is_some(), "another block");
     }
 
     /// One peer has only its share of the envelopes too. The envelope of another peer has a place, and goes
@@ -5386,7 +5798,7 @@ mod tests {
         assert_eq!(refused, Some(SubmitError::PeerShare));
         check("b", 10).await.expect("a place of another peer");
         for _ in 0..=MAX_BLOCK_CHECKS_PER_PEER {
-            let next = queued(&mut items, false).await;
+            let next = queued(&mut items, true, false).await;
             let Some(Event::Item(Item::Gossip(GossipQueued::Item(item)))) = next else {
                 panic!("an envelope goes first");
             };
@@ -5424,7 +5836,7 @@ mod tests {
             });
         }
         for _ in 0..4 {
-            assert!(queued(&mut items, false).await.is_some());
+            assert!(queued(&mut items, true, false).await.is_some());
         }
         let ended = calls.join_all().await;
         let refused = ended.iter().filter(|e| **e == Some(SubmitError::Full));

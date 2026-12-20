@@ -158,6 +158,16 @@ pub(super) fn check_column<E: Preset>(
 }
 
 impl<E: Preset> Operation<E> {
+    /// The block that a vote names.
+    pub(super) fn block(&self) -> Option<Root> {
+        match self {
+            Self::Aggregate(signed) => Some(signed.message.aggregate.data.beacon_block_root),
+            Self::Attestation { attestation, .. } => Some(attestation.data.beacon_block_root),
+            Self::PayloadAttestation(message) => Some(message.data.beacon_block_root),
+            Self::VoluntaryExit(_) | Self::ProposerSlashing(_) | Self::AttesterSlashing(_) => None,
+        }
+    }
+
     /// What the message does once it is ACCEPT, where cl-verify found each of `sets` VALID.
     pub(crate) fn effect(self, sets: Vec<SignatureSet>) -> Option<Effect<E>> {
         match self {

@@ -12,7 +12,8 @@
 //!
 //! - There is at most one update in each slot, also after an error. A slot that is too late, or that
 //!   passed, is counted and not caught up.
-//! - Each block, envelope and verdict that waits already goes first. Only the gossip queue waits.
+//! - Each block, envelope and verdict that waits already goes first, and so does an import that waits for
+//!   cl-verify. Only the gossip queue waits.
 //! - The head must be of the current or the previous epoch, so `get_pulled_up_head_state` runs
 //!   `process_slots` over at most one start of an epoch.
 //! - An update that takes as long as the time that a slot has for it stops the updates until the last slot

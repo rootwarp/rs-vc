@@ -384,7 +384,8 @@ async fn the_update_takes_the_new_head_also_with_an_error() {
     }
 }
 
-/// A block that waits is imported before the update, and only the gossip queue waits for the update.
+/// A block that waits is imported before the update, also while cl-verify has its signature sets. The gossip
+/// queue waits for the update.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_block_that_waits_goes_before_the_update() {
     let steps = Steps::new(Reply::Valid, false).await.slot(3, 0, 0x33).await;
@@ -392,16 +393,23 @@ async fn a_block_that_waits_goes_before_the_update() {
     let block = steps.child(3, 0x34);
     let core = steps.core.with_fast_confirmation(counts.metrics());
     let (sender, queue) = queue::<Minimal>(QUEUE);
-    let gossip = sender.gossip().unwrap();
     let import = sender.import(block).unwrap();
-    let verify = Arc::clone(&steps.verify);
-    let writer = core.spawn(queue, verify, Handle::current()).unwrap();
-    let (import, gossip) = (import.await.unwrap(), gossip.await.unwrap());
+    let verify = FakeVerify::answers(vec![Answer::Valid, Answer::Held]);
+    let writer = core
+        .spawn(queue, Arc::clone(&verify), Handle::current())
+        .unwrap();
+    let second = tokio::time::timeout(WAIT, verify.has_calls(2)).await;
+    second.expect("no second call");
+    sender.gossip().unwrap().await.unwrap();
+    assert_eq!(counts.updates(), 0, "no update before the block");
+    verify.go.notify_one();
+    let import = import.await.unwrap();
     assert!(
         matches!(import.outcome, Outcome::Committed { .. }),
         "{:?}",
         import.outcome
     );
+    let gossip = sender.gossip().unwrap().await.unwrap();
     assert_eq!(gossip.turn, import.turn + 2, "the update is between them");
     assert_eq!(counts.updates(), 1);
     drop(sender);
@@ -594,15 +602,16 @@ fn follow(chain: &Chain, metrics: Option<ConfirmMetrics>) -> Followed {
         for reply in [
             node.sender.import(block.clone()),
             node.sender.envelope(envelope.clone()),
-            node.sender.gossip(),
         ] {
             let served = runtime.block_on(reply.unwrap()).unwrap();
             let is_done = matches!(
                 served.outcome,
-                Outcome::Committed { .. } | Outcome::PayloadVerified { .. } | Outcome::Ignored(_)
+                Outcome::Committed { .. } | Outcome::PayloadVerified { .. }
             );
             assert!(is_done, "slot {slot}: {:?}", served.outcome);
         }
+        // After the update of the slot.
+        runtime.block_on(node.sender.gossip().unwrap()).unwrap();
     }
     let core = node.stop();
     assert_eq!(core.head().slot, 4);

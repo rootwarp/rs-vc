@@ -4,8 +4,8 @@
 //! boundary, for a pending deposit of a new key, and in the parent payload, for a builder
 //! deposit of a new key. [`prefetch`] lists each set that it can ask for. The chain core sends
 //! them to a [`DepositVerifier`] after the proposer signature and before the first
-//! `process_slot`, and keeps the verdicts in [`DepositVerdicts`]. The transition only reads
-//! that cache: it never waits for cl-verify on a deposit.
+//! `process_slot`, keeps the verdicts in [`DepositVerdicts`], and does other work while it has no
+//! answer. The transition only reads that cache: it never waits for cl-verify on a deposit.
 //!
 //! - A key that fails `KeyValidate` (the identity, off the curve, off the subgroup) or a
 //!   signature that does not decode is `false`, as `bls.Verify` says. cl-verify says the same, but
@@ -112,6 +112,9 @@ pub fn prefetch<E: Preset>(
     sets
 }
 
+/// Deposit sets, each with the answer to it.
+pub(crate) type Judged = Vec<(SignatureSet, BlsOutcome)>;
+
 /// What a verdict is about: the signing root and the signature.
 type Key = (Root, BLSSignature);
 
@@ -125,16 +128,20 @@ pub struct DepositVerdicts {
     /// The keys of `verdicts`, the oldest first.
     order: VecDeque<Key>,
     max: usize,
+    /// The most verdicts until the next fetch: `max`, or the number of sets of the last one.
+    room: usize,
     verifier: Option<Arc<dyn DepositVerifier>>,
 }
 
 impl DepositVerdicts {
     /// Room for `max` verdicts (at least 1), and no verifier.
     pub(crate) fn new(max: usize) -> Self {
+        let max = max.max(1);
         Self {
             verdicts: HashMap::new(),
             order: VecDeque::new(),
-            max: max.max(1),
+            max,
+            room: max,
             verifier: None,
         }
     }
@@ -151,15 +158,29 @@ impl DepositVerdicts {
             .ok_or_else(|| BackendError("no verdict of cl-verify for a deposit".into()))
     }
 
-    /// Gets the verdict of each of `sets` that is missing, by `deadline`: at most
-    /// [`MAX_BLS_SETS`] sets in each call, on `runtime`. The calling thread waits for them.
-    ///
-    /// Each verdict of `sets` is there until the next fetch, also if there are more of them than
-    /// the bound: the import of this fetch needs them all.
+    /// Gets the verdict of each of `sets` that is missing, by `deadline`, on `runtime`. The calling
+    /// thread waits for them ([`Self::ask`]).
     pub(crate) fn fetch(&mut self, sets: Vec<SignatureSet>, runtime: &Handle, deadline: Instant) {
+        if let Some(call) = self.ask(sets, deadline) {
+            let judged = runtime.block_on(runtime.spawn(call));
+            self.keep_judged(judged.unwrap_or_default());
+        }
+    }
+
+    /// The call for the verdict of each of `sets` that is missing, by `deadline`: at most
+    /// [`MAX_BLS_SETS`] sets in each request. `None` if there is nothing to ask. Its answers go to
+    /// [`Self::keep_judged`].
+    ///
+    /// Each verdict of `sets` is there until the next call of this, also if there are more of them
+    /// than the bound: the import of this call needs them all.
+    pub(crate) fn ask(
+        &mut self,
+        sets: Vec<SignatureSet>,
+        deadline: Instant,
+    ) -> Option<Pin<Box<dyn Future<Output = Judged> + Send>>> {
         // The needed ones go last in the order, so that the older ones go first.
         let mut listed: HashSet<Key> = sets.iter().map(key).collect();
-        let room = self.max.max(listed.len());
+        self.room = self.max.max(listed.len());
         let (needed, mut order): (VecDeque<_>, VecDeque<_>) =
             self.order.drain(..).partition(|key| listed.contains(key));
         order.extend(needed);
@@ -173,24 +194,33 @@ impl DepositVerdicts {
             if decodes(&set) {
                 ask.push(set);
             } else {
-                self.keep(key, false, room);
+                self.keep(key, false);
             }
         }
-        let Some(verifier) = self.verifier.clone() else {
-            return;
-        };
-        for batch in ask.chunks(MAX_BLS_SETS) {
-            let answers = call(&verifier, batch.to_vec(), runtime, deadline);
-            if answers.len() != batch.len() {
-                tracing::warn!(sets = batch.len(), "no deposit verdicts from cl-verify");
-                continue;
-            }
-            for (set, answer) in batch.iter().zip(answers) {
-                match answer {
-                    BlsOutcome::Valid => self.keep(key(set), true, room),
-                    BlsOutcome::Invalid => self.keep(key(set), false, room),
-                    BlsOutcome::NoVerdict(why) => tracing::warn!(%why, "no deposit verdict"),
+        let verifier = self.verifier.clone().filter(|_| !ask.is_empty())?;
+        Some(Box::pin(async move {
+            let mut judged = Vec::with_capacity(ask.len());
+            for batch in ask.chunks(MAX_BLS_SETS) {
+                let answers = call(&*verifier, batch.to_vec(), deadline).await;
+                if answers.len() != batch.len() {
+                    tracing::warn!(sets = batch.len(), "no deposit verdicts from cl-verify");
+                    continue;
                 }
+                judged.extend(batch.iter().cloned().zip(answers));
+            }
+            judged
+        }))
+    }
+
+    /// Keeps each verdict of `judged`. A set without one stays missing.
+    pub(crate) fn keep_judged(&mut self, judged: Judged) {
+        // Another call can have made the room smaller since.
+        self.room = self.room.max(judged.len());
+        for (set, answer) in judged {
+            match answer {
+                BlsOutcome::Valid => self.keep(key(&set), true),
+                BlsOutcome::Invalid => self.keep(key(&set), false),
+                BlsOutcome::NoVerdict(why) => tracing::warn!(%why, "no deposit verdict"),
             }
         }
     }
@@ -210,13 +240,13 @@ impl DepositVerdicts {
         valid: impl Fn(&SignatureSet) -> bool,
     ) {
         for set in sets {
-            self.keep(key(&set), valid(&set), self.max);
+            self.keep(key(&set), valid(&set));
         }
     }
 
-    /// Keeps a verdict, and at most `room` of them.
-    fn keep(&mut self, key: Key, valid: bool, room: usize) {
-        while self.order.len() >= room {
+    /// Keeps a verdict, and at most `self.room` of them.
+    fn keep(&mut self, key: Key, valid: bool) {
+        while self.order.len() >= self.room {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
@@ -236,22 +266,17 @@ fn decodes(set: &SignatureSet) -> bool {
 }
 
 /// The answers of `verifier` to `sets` by `deadline`, or none.
-fn call(
-    verifier: &Arc<dyn DepositVerifier>,
+async fn call(
+    verifier: &dyn DepositVerifier,
     sets: Vec<SignatureSet>,
-    runtime: &Handle,
     deadline: Instant,
 ) -> Vec<BlsOutcome> {
-    let verifier = Arc::clone(verifier);
-    let call = runtime.spawn(async move {
-        if Instant::now() >= deadline {
-            return Vec::new();
-        }
-        tokio::time::timeout_at(deadline, verifier.verify_deposits(sets, deadline))
-            .await
-            .unwrap_or_default()
-    });
-    runtime.block_on(call).unwrap_or_default()
+    if Instant::now() >= deadline {
+        return Vec::new();
+    }
+    tokio::time::timeout_at(deadline, verifier.verify_deposits(sets, deadline))
+        .await
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

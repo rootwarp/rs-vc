@@ -118,6 +118,13 @@ pub(crate) struct Place {
     room: Option<OwnedSemaphorePermit>,
 }
 
+impl Place {
+    /// The decoded bytes of its message.
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 impl Drop for Place {
     fn drop(&mut self) {
         let held = self.shares.held.lock();

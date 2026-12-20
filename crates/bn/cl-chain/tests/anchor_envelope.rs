@@ -519,17 +519,18 @@ async fn a_stop_releases_no_block() {
     assert_eq!(core.blocks_on_anchor(), 1);
 }
 
-/// A stop during the import of a released block: that import ends, and the next ones do not run.
+/// A stop during the import of a released block ends it at once, also if cl-verify does not answer, and
+/// the next ones do not run. Each block keeps its place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stop_ends_the_imports_that_wait_for_their_turn() {
+async fn a_stop_ends_the_imports_of_the_released_blocks_at_once() {
     let el = El::start().await;
     let a = Anchor::new();
     let good = a.envelope();
     let blocks = [9, 10, 11].map(|slot| a.full_child(slot, 0x61));
-    // The proposer of each block and the envelope. Then the first import waits for the test.
+    // The proposer of each block and the envelope. Then the first import has no answer.
     let mut answers = vec![Answer::Valid; blocks.len() + 1];
     let import = answers.len();
-    answers.extend([Answer::Held, Answer::Valid]);
+    answers.push(Answer::Never);
     let verify = FakeVerify::answers(answers);
     let items = blocks.iter().map(block_item).collect();
     let (_, core) = serve(ready(a.core, &el), &verify, items).await;
@@ -542,14 +543,15 @@ async fn a_stop_ends_the_imports_that_wait_for_their_turn() {
         assert!(Instant::now() < by, "no import");
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
+    let stop = Instant::now();
     drop(live.sender);
-    verify.go.notify_one();
     let core = join(live.writer).await;
-    let committed = blocks
-        .each_ref()
-        .map(|block| core.is_committed(&root(block)));
-    assert_eq!(committed, [true, false, false]);
-    assert_eq!(core.blocks_on_anchor(), 2);
+    assert!(stop.elapsed() < VERIFY_TIMEOUT / 2, "{:?}", stop.elapsed());
+    for block in &blocks {
+        assert!(!core.is_committed(&root(block)));
+    }
+    assert_eq!(verify.calls().len(), import + 1);
+    assert_eq!(core.blocks_on_anchor(), blocks.len());
 }
 
 /// With no envelope the core asks for one at its start, before a block needs it. Not if it has one, if

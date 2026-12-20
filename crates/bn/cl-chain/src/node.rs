@@ -85,11 +85,12 @@
 //! | `ImportBatch` ([`crate::import::service`]) | 2 frames of 64, 20 for each one's decoded block. A `backfill` batch is the same: it keeps the SSZ of its frame | 168 |
 //! | Blocks that wait for the payload of the anchor (`core/anchor.rs`) | 20 of SSZ, kept decoded | 40 |
 //! | The write of the restart base ([`crate::persist::durable`]) | a piece of 64 KiB. The block is read from the map of the store, and the state is the one of fork choice | 1 |
+//! | The import that waits for cl-verify (`core/pause.rs`) | One post-state, of the part of the states. The messages that wait for it are in the row of `Validate` | 0 |
 //! | Sum of the parts before they are rounded up | | 1,536 |
 //!
 //! A frame is one copy. The decoder of a frame has a second copy while it reads the frame, which is
 //! not in the sum. Nor is a block that gossip accepted and that waits for its import: it has a
-//! signature of its proposer.
+//! signature of its proposer. Nor are the signature sets of the one import that cl-verify has.
 //!
 //! # Not here yet (#1503)
 //!

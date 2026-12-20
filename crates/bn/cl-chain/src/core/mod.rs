@@ -1,6 +1,8 @@
 //! The chain core: the single writer of cl-chain's chain state and fork choice ([`actor`]), its
 //! pre-states ([`snapshot`]), its walks over empty slots ([`advance`]), the blocks it refused
-//! (`seen`), the blocks that wait for the payload of its anchor (`anchor`), the share of each peer in its block queue (`shares`), its wall clock (`clock`), the hooks
+//! (`seen`), the blocks that wait for the payload of its anchor (`anchor`),
+//! the steps of an import that waits for cl-verify (`pause`), the share of each peer in its block queue
+//! (`shares`), its wall clock (`clock`), the hooks
 //! of its envelope import (`envelope`), its gossip items (`gossip`), the updates of its fast
 //! confirmation (`confirm`), and what it tells the other services ([`publish`]).
 
@@ -14,6 +16,7 @@ mod da_metrics;
 mod envelope;
 mod gossip;
 mod park;
+mod pause;
 pub mod publish;
 mod seen;
 mod shares;

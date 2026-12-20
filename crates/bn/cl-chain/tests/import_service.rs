@@ -96,7 +96,7 @@ use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
 use testkit::anchor::load_anchor;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot::error::TryRecvError;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Endpoint;
@@ -456,6 +456,53 @@ async fn a_far_block_gets_its_deposit_verdicts_before_the_walk() {
     assert_eq!(verify.calls().len(), 3);
     let post = core.state(&block.message.tree_hash_root()).unwrap();
     assert_eq!(post.validators.len(), chain.state.validators.len() + 1);
+}
+
+/// A cl-verify that says VALID for the deposits of a block once the test notifies `go`.
+#[derive(Default)]
+struct HeldDeposits {
+    called: Notify,
+    go: Notify,
+}
+
+impl DepositVerifier for HeldDeposits {
+    fn verify_deposits(&self, sets: Vec<SignatureSet>, _: Instant) -> DepositVerdictsFuture<'_> {
+        self.called.notify_one();
+        Box::pin(async move {
+            self.go.notified().await;
+            vec![BlsOutcome::Valid; sets.len()]
+        })
+    }
+}
+
+/// #1863: the core goes on with other work while cl-verify has the deposits of a block, with and without a
+/// walk over empty slots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_deposits_of_a_block_do_not_hold_the_core() {
+    for slot in [8, 20] {
+        let chain = chain_with_pending_deposit();
+        let block = chain.block(slot, requests(vec![]), true);
+        let (verify, held) = (
+            Verify::new(Deposit::Valid),
+            Arc::new(HeldDeposits::default()),
+        );
+        let core = chain
+            .core(ImportStore::memory_only(), &verify)
+            .with_deposit_verifier(Arc::clone(&held) as Arc<dyn DepositVerifier>);
+        let (sender, queue) = queue::<Minimal>(QUEUE);
+        let writer = core.spawn(queue, verify, Handle::current()).unwrap();
+        let mut answer = sender.import(block.clone()).unwrap();
+        let called = tokio::time::timeout(VERIFY_TIMEOUT, held.called.notified()).await;
+        called.expect("no call for the deposits");
+        let other = tokio::time::timeout(VERIFY_TIMEOUT / 2, sender.gossip().unwrap()).await;
+        other.expect("the core must be free").unwrap();
+        assert_eq!(answer.try_recv(), Err(TryRecvError::Empty), "slot {slot}");
+        held.go.notify_one();
+        assert_eq!(answer.await.unwrap().outcome, committed(&block));
+        drop(sender);
+        let stopped = tokio::task::spawn_blocking(move || writer.join().map(drop));
+        assert!(stopped.await.unwrap().is_ok());
+    }
 }
 
 /// The state of a justified checkpoint past a deposit needs its verdict too: without it,
