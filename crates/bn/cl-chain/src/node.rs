@@ -245,6 +245,7 @@ pub async fn serve<E: Preset>(
     let (head, head_seen) = watch::channel(None);
     let (finalized, final_seen) = watch::channel(0);
     let (lost, told) = lost_envelopes();
+    let column_publish = crate::gossip::publish::Publisher::new(net.clone());
     let source = {
         let (genesis_ms, slot_ms) = (
             net.genesis().genesis_time.saturating_mul(1000),
@@ -258,6 +259,7 @@ pub async fn serve<E: Preset>(
             gossip_wait: columns::gossip_wait(genesis_ms, slot_ms, steady()),
             window: columns::window(clock.clone()),
             reconstruct: settings.reconstruct,
+            publisher: column_publish.clone(),
         }
     };
 
@@ -463,10 +465,12 @@ pub async fn serve<E: Preset>(
     // The backbone has the custody columns, which can change.
     let subscriptions = Subscriptions::new(net, Vec::new());
     let backbone = StoreBackbone::<E>::new(Arc::clone(&columns.custody));
-    let gossip = GossipServer::new(link.clone(), dispatch, stopped.clone()).with_subscriptions(
-        subscriptions.with_backbone(Arc::new(backbone)),
-        Arc::new(system_ms),
-    );
+    let gossip = GossipServer::new(link.clone(), dispatch, stopped.clone())
+        .with_subscriptions(
+            subscriptions.with_backbone(Arc::new(backbone)),
+            Arc::new(system_ms),
+        )
+        .with_publish(column_publish);
     let backfill = Backfill::new(
         core.clone(),
         Arc::clone(&env),

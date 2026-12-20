@@ -490,15 +490,24 @@ pub async fn serve<E: EthSpec>(
         subs_tx,
         stop.clone(),
     ));
+    let (publish_tx, publish_rx) = mpsc::channel(64);
+    let watching_publish = tokio::spawn(watch_publish(
+        chain.clone(),
+        link.clone(),
+        publish_tx,
+        stop.clone(),
+    ));
     let first = tokio::select! {
         () = &mut hooks.shutdown => {
             watching_subs.abort();
+            watching_publish.abort();
             return Ok(());
         }
         first = tokio::time::timeout(wait, subs_rx.recv()) => first,
     };
     let Ok(Some(first)) = first else {
         watching_subs.abort();
+        watching_publish.abort();
         return Err(ServeError::Unavailable(
             "no custody subscriptions from cl-chain within chain_wait_ms".into(),
         ));
@@ -507,6 +516,7 @@ pub async fn serve<E: EthSpec>(
         Ok(groups) => groups,
         Err(e) => {
             watching_subs.abort();
+            watching_publish.abort();
             return Err(ServeError::Config(e.to_string()));
         }
     };
@@ -520,6 +530,7 @@ pub async fn serve<E: EthSpec>(
             let store = tokio::select! {
                 () = &mut hooks.shutdown => {
                     watching_subs.abort();
+                    watching_publish.abort();
                     return Ok(());
                 }
                 store = connect => store.map_err(|e| store_unreachable(socket, &e))?,
@@ -683,6 +694,7 @@ pub async fn serve<E: EthSpec>(
         known: std::collections::HashMap::new(),
         health,
         target_peers: settings.target_peers,
+        publishes: publish_rx,
     };
     let driving = tokio::spawn(fail_on(fatal, owner.drive(candidates, subs_rx, stop)));
 
@@ -720,6 +732,7 @@ pub async fn serve<E: EthSpec>(
             let _ = watching_peers.await;
             let _ = telling_record.await;
             let _ = watching_subs.await;
+            let _ = watching_publish.await;
             futures::future::join_all(handing_off).await;
         },
         limit,
@@ -913,6 +926,71 @@ async fn read_subscriptions(
     Ok(())
 }
 
+/// Reads cl-chain's `WatchPublish` over `chain` into `bodies` until `stop` turns true or its
+/// sender goes, or `bodies` closes, opening it again after each end or failure.
+pub async fn watch_publish(
+    chain: Channel,
+    link: Link,
+    bodies: mpsc::Sender<pb::WatchPublishResponseBody>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut backoff = backoff::Backoff::default();
+    loop {
+        if *stop.borrow_and_update() {
+            return;
+        }
+        let mut delivered = 0usize;
+        let read = read_publish(&chain, &link, &bodies, &mut delivered);
+        let ended = tokio::select! {
+            ended = read => ended,
+            _ = stop.changed() => return,
+        };
+        match ended {
+            Ok(()) => tracing::info!(bodies = delivered, "cl-chain's WatchPublish stream ended"),
+            Err(e) => tracing::warn!(error = %e, bodies = delivered,
+                "cl-chain's WatchPublish stream failed"),
+        }
+        if bodies.is_closed() {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(backoff.after(delivered > 0)) => {}
+            _ = stop.changed() => return,
+        }
+    }
+}
+
+/// One `WatchPublish` stream into `bodies`.
+async fn read_publish(
+    chain: &Channel,
+    link: &Link,
+    bodies: &mpsc::Sender<pb::WatchPublishResponseBody>,
+    delivered: &mut usize,
+) -> Result<(), String> {
+    let stream = GossipServiceClient::new(chain.clone())
+        .watch_publish(pb::WatchPublishRequest {
+            hello: Some(link.local()),
+        })
+        .await
+        .map_err(|e| format!("WatchPublish: {}", e.message()))?
+        .into_inner();
+    let mut guarded = link
+        .open(Inbound::from_server(stream))
+        .await
+        .map_err(|e| format!("WatchPublish: {e}"))?;
+    while let Some(accepted) = guarded
+        .body()
+        .await
+        .map_err(|e| format!("WatchPublish: {e}"))?
+    {
+        if bodies.send(accepted.body).await.is_err() {
+            return Ok(());
+        }
+        *delivered += 1;
+    }
+    Ok(())
+}
+
 /// The owner of the swarm: it drives it and keeps what it learns (see the module docs).
 pub struct Owner<E: EthSpec> {
     swarm: Swarm<SpecBehaviour<E>>,
@@ -957,6 +1035,8 @@ pub struct Owner<E: EthSpec> {
     health: Arc<crate::chain_link::Health>,
     /// Outbound slots, for the peers restored from the DB.
     target_peers: usize,
+    /// Columns that cl-chain asks us to publish.
+    publishes: mpsc::Receiver<pb::WatchPublishResponseBody>,
 }
 
 impl<E: EthSpec> Owner<E> {
@@ -1012,6 +1092,13 @@ impl<E: EthSpec> Owner<E> {
                         break Err(e);
                     }
                     self.tell_peers(&body);
+                }
+                Some(body) = self.publishes.recv() => {
+                    if let Some(gossip) = self.swarm.behaviour_mut().gossipsub.as_mut() {
+                        if let Err(e) = crate::gossip::publish::publish_body(gossip, &body) {
+                            tracing::warn!(error = %e, "a reconstructed column was not published");
+                        }
+                    }
                 }
                 () = self.graylist.due() => self.cut_graylisted(),
                 _ = dials.tick() => {

@@ -39,7 +39,8 @@ columns. One block root starts at most one reconstruction. A new root is IGNORE 
 2 threads by default (`--lane-threads`). A supernode sets `--lane-threads 4`. Jobs of a block
 that became unavailable, or whose columns finality pruned, are cancelled. `/metrics` shows
 `da_reconstruct_queued`, `da_reconstruct_running`, `da_reconstruct_refused_total` and
-`da_reconstruct_duration_seconds`.
+`da_reconstruct_duration_seconds`. After reconstruction, cl-chain offers each recovered column
+on `WatchPublish`. cl-p2p publishes that column only on a subscribed column subnet.
 
 ## Shipped in v0.9.0 without a release note
 

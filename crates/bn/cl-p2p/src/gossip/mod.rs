@@ -7,7 +7,8 @@
 //!   (StrictNoSign, manual validation, the Altair message-id) and [`WireTransform`], the
 //!   bounded snappy transform from `p2p-wire`.
 //! - [`ignore_all`]: [`IgnoreAll`], the behaviour that wraps gossipsub, reports IGNORE for each
-//!   message, or its verdict, and exposes no way to publish.
+//!   message, or its verdict.
+//! - [`publish`]: [`publish::publish`] sends a reconstructed column on a subscribed subnet.
 //! - [`topics`]: [`TopicList`], the configured topic names (`gossip-topics.toml`),
 //!   each loaded through `GossipTopic::parse`, and their [`ByteBudget`].
 //!
@@ -18,6 +19,7 @@
 pub mod bridge;
 pub mod config;
 pub mod ignore_all;
+pub mod publish;
 pub mod topics;
 
 #[cfg(test)]

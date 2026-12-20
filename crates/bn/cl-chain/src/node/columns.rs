@@ -95,6 +95,8 @@ pub(super) struct Source {
     pub window: Window,
     /// CPU, memory and queue bounds of reconstruction.
     pub reconstruct: ReconstructBounds,
+    /// Offers reconstructed columns to cl-p2p for publish.
+    pub publisher: crate::gossip::publish::Publisher,
 }
 
 /// The open column store and the fetch that fills it.
@@ -138,7 +140,8 @@ impl Columns {
             Arc::clone(&store),
         ));
         let fetcher = Fetcher::<E, _, _>::new(peers, kzg, store, inputs, source.gossip_wait)
-            .with_reconstruct(reconstruct);
+            .with_reconstruct(reconstruct)
+            .with_publisher(source.publisher);
         Ok(Self {
             fetch: fetcher.with_window(source.window).spawn(),
             custody,

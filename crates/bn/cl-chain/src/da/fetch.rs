@@ -1010,6 +1010,7 @@ pub struct Fetcher<E: EthSpec, S, V> {
     reconstruct: Option<Arc<Reconstruct<E>>>,
     reconstruct_waiting: HashSet<Root>,
     reconstruct_metrics: ReconstructMetrics,
+    publisher: Option<crate::gossip::publish::Publisher>,
     #[cfg(test)]
     hold_writes: Option<watch::Receiver<bool>>,
     #[cfg(test)]
@@ -1057,6 +1058,7 @@ where
             reconstruct: None,
             reconstruct_waiting: HashSet::new(),
             reconstruct_metrics: ReconstructMetrics::default(),
+            publisher: None,
             #[cfg(test)]
             hold_writes: None,
             #[cfg(test)]
@@ -1093,6 +1095,13 @@ where
     pub fn with_reconstruct(mut self, reconstruct: Arc<Reconstruct<E>>) -> Self {
         self.reconstruct_metrics = reconstruct.metrics();
         self.reconstruct = Some(reconstruct);
+        self
+    }
+
+    /// The same fetcher, which offers each reconstructed column to `publisher`.
+    #[must_use]
+    pub fn with_publisher(mut self, publisher: crate::gossip::publish::Publisher) -> Self {
+        self.publisher = Some(publisher);
         self
     }
 
@@ -2090,7 +2099,7 @@ where
     /// Applies the result of reconstruction and starts a queued job if a place is free.
     fn on_reconstructed(&mut self, root: Root, outcome: ReconstructOutcome) {
         match outcome {
-            ReconstructOutcome::Reconstructed(_) => {
+            ReconstructOutcome::Reconstructed(recovered) => {
                 self.reconstruct_waiting.remove(&root);
                 if let Ok(columns) = self.store.reader().columns_for_root(&root.0) {
                     if let Some(block) = self.blocks.get(&root) {
@@ -2099,6 +2108,14 @@ where
                                 have.insert(index);
                             }
                         });
+                    }
+                }
+                if let (Some(publisher), Some(block)) =
+                    (self.publisher.as_ref(), self.blocks.get(&root))
+                {
+                    let slot = block.slot;
+                    for (index, ssz) in recovered {
+                        publisher.offer(slot, root, index, ssz);
                     }
                 }
                 let _ = self.finish_if_complete(root);
@@ -3466,5 +3483,38 @@ mod tests {
         );
         // Failed or Skipped must not spawn the same root again.
         assert!(fetcher.tasks.is_empty(), "must not spawn again");
+    }
+
+    /// After reconstruction, each recovered column is offered for publish.
+    #[tokio::test]
+    async fn reconstructed_columns_are_offered_for_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
+        let reconstruct = Arc::new(Reconstruct::<Minimal>::new(
+            ReconstructBounds::default(),
+            Arc::new(FakeRecover),
+            Arc::clone(&store),
+        ));
+        let publisher = crate::gossip::publish::Publisher::new(crate::network::testkit::devnet());
+        let mut offered = publisher.subscribe();
+        let mut fetcher = fetcher_with(Arc::clone(&store), reconstruct).with_publisher(publisher);
+        fetcher.on_committed(commit(ROOT, SLOT));
+        store_n(&store, 64);
+        fetcher.on_stored(ROOT, None, &(0..64).collect::<Vec<_>>(), None);
+        let done = fetcher.tasks.join_next().await.unwrap().unwrap();
+        let Done::Reconstructed(root, outcome) = done else {
+            panic!("reconstruction must finish");
+        };
+        fetcher.on_reconstructed(root, outcome);
+        let mut got = Vec::new();
+        while let Ok(column) = offered.try_recv() {
+            got.push(column.index);
+        }
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            (64..128).collect::<Vec<_>>(),
+            "Each recovered column must be offered for publish."
+        );
     }
 }
