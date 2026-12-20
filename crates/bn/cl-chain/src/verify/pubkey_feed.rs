@@ -77,22 +77,39 @@ pub fn builder_chunks<E: Preset>(
     if start > len {
         return Err(StfError::UnknownBuilder(start));
     }
-    let entries = (start..len)
+    Ok(chunks_of(&entries_of(state)?, start, epochs))
+}
+
+/// The builder registry of `state`, each entry with its key version.
+pub(crate) fn entries_of<E: Preset>(
+    state: &BeaconState<E>,
+) -> Result<Vec<BuilderKeyEntry>, StfError> {
+    (0..state.builders.len() as u64)
         .map(|i| {
             Ok(BuilderKeyEntry {
                 key_version: builder_key_version(state, i)?,
                 pubkey: builder_pubkey(state, i)?.to_vec(),
             })
         })
-        .collect::<Result<Vec<_>, StfError>>()?;
-    if entries.is_empty() {
-        return Ok(vec![frame(start, Vec::new(), epochs)]);
+        .collect()
+}
+
+/// The frames that carry `entries[start..]`, in chunks of [`BUILDER_CHUNK_ENTRIES`]. At the end
+/// of the registry, one empty frame at `start`. All frames carry `epochs`.
+fn chunks_of(
+    entries: &[BuilderKeyEntry],
+    start: u64,
+    epochs: FeedEpochs,
+) -> Vec<BuilderKeyFeedRequestBody> {
+    let from = usize::try_from(start).unwrap_or(usize::MAX);
+    let rest = entries.get(from..).unwrap_or(&[]);
+    if rest.is_empty() {
+        return vec![frame(start, Vec::new(), epochs)];
     }
-    Ok(entries
-        .chunks(BUILDER_CHUNK_ENTRIES)
+    rest.chunks(BUILDER_CHUNK_ENTRIES)
         .zip((start..).step_by(BUILDER_CHUNK_ENTRIES))
         .map(|(chunk, at)| frame(at, chunk.to_vec(), epochs))
-        .collect())
+        .collect()
 }
 
 fn frame(
@@ -177,17 +194,31 @@ impl BuilderFeed {
         finalized: &BeaconState<E>,
         epochs: FeedEpochs,
     ) -> Result<Vec<BuilderKeyFeedRequestBody>, BuilderFeedError> {
+        self.frames_of(&entries_of(finalized)?, epochs)
+    }
+
+    /// The frames that bring cl-verify to `entries`, the builder registry of a finalized state.
+    /// Same rules as [`Self::frames`].
+    pub fn frames_of(
+        &self,
+        entries: &[BuilderKeyEntry],
+        epochs: FeedEpochs,
+    ) -> Result<Vec<BuilderKeyFeedRequestBody>, BuilderFeedError> {
         if !self.started {
             return Err(BuilderFeedError::NotStarted);
         }
         let mut from = self.acked.len() as u64;
         for (i, acked) in (0u64..).zip(&self.acked) {
-            if i >= finalized.builders.len() as u64 || *acked != entry_of(finalized, i)? {
+            let Some(entry) = entries.get(i as usize) else {
+                from = i;
+                break;
+            };
+            if acked.version != entry.key_version || acked.pubkey.as_slice() != entry.pubkey {
                 from = i;
                 break;
             }
         }
-        let mut frames = builder_chunks(finalized, from, epochs)?;
+        let mut frames = chunks_of(entries, from, epochs);
         // Until the last frame lands, cl-verify holds only the registry it had before.
         let before = self.fed_epoch.unwrap_or(0).min(epochs.feed_finalized_epoch);
         if let Some((_, earlier)) = frames.split_last_mut() {

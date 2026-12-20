@@ -1368,7 +1368,10 @@ async fn run_builder_feed<S>(
             },
             None => match inner.apply_builder_frame(body).await {
                 Ok(reply) => reply,
-                Err(err) => return inner.fail(&tx, err).await,
+                Err(err) => {
+                    drop(writer);
+                    return inner.fail_within(&tx, err, CLOSE_SEND).await;
+                }
             },
         };
         match &reply.err {
