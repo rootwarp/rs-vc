@@ -288,6 +288,12 @@ pub struct ClVerify;
 
 impl ClVerify {
     pub fn start() -> Served {
+        Self::start_with_cache(SharedCache::default())
+    }
+
+    /// [`Self::start`] with `cache` already filled. A non-empty cache counts as restored,
+    /// so VerifyBls can resolve a validator index that has no inline key.
+    pub fn start_with_cache(cache: SharedCache) -> Served {
         let (dir, socket, listener) = socket();
         let config = ServerConfig {
             handshake: Handshake::new(hello(), 1),
@@ -297,7 +303,7 @@ impl ClVerify {
             pubkey_snapshot: dir.path().join("pubkeys.bin"),
             snapshot_interval: DEFAULT_SNAPSHOT_INTERVAL,
         };
-        let server = VerifyServer::new(config, SharedCache::default()).unwrap();
+        let server = VerifyServer::new(config, cache).unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         tokio::spawn(serve_uds(listener, server, async {
             let _ = stopped.await;

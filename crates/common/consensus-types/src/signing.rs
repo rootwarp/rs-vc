@@ -6,8 +6,9 @@
 
 use crate::common::{ForkData, SigningData};
 use crate::primitives::{
-    BLSPubkey, BLSSignature, BuilderIndex, Domain, DomainType, Root, ValidatorIndex, Version,
+    BLSPubkey, BLSSignature, BuilderIndex, Domain, DomainType, Epoch, Root, ValidatorIndex, Version,
 };
+use network_config::ForkSchedule;
 use tree_hash::TreeHash;
 
 /// `DOMAIN_BEACON_PROPOSER`.
@@ -71,6 +72,25 @@ pub fn compute_domain(
 /// `compute_signing_root`: `hash_tree_root(SigningData(hash_tree_root(object), domain))`.
 pub fn compute_signing_root<T: TreeHash>(object: &T, domain: Domain) -> Root {
     SigningData { object_root: object.tree_hash_root(), domain }.tree_hash_root()
+}
+
+/// The proposer domain of `epoch`: `compute_domain(DOMAIN_BEACON_PROPOSER, fork_version, gvr)`.
+///
+/// `fork_version` is the version of the fork that `schedule` gives for `epoch`
+/// (`network-config::ForkSchedule::fork_at`). A BPO fork changes the digest, not the
+/// version, so this lookup does not use the digest. `None` before the first fork of
+/// the schedule (Fulu).
+pub fn proposer_domain_at(
+    epoch: Epoch,
+    schedule: &ForkSchedule,
+    genesis_validators_root: Root,
+) -> Option<Domain> {
+    let fork = schedule.fork_at(epoch)?;
+    Some(compute_domain(
+        DOMAIN_BEACON_PROPOSER,
+        schedule.fork_version(fork),
+        genesis_validators_root,
+    ))
 }
 
 /// Who a signature must come from.

@@ -8,7 +8,9 @@
 //!    signature check, so a batch can come again. A batch that does not link has no signature set and no
 //!    call to cl-verify.
 //! 2. **The signatures.** One set for each new block: its proposer, by validator index and with no key, in
-//!    the proposer domain of the fork of its slot. A validator that signed a block below the finalized
+//!    the proposer domain of the fork of its slot
+//!    ([`consensus_types::signing::proposer_domain_at`]). The anchor state's `fork` is
+//!    never used. A validator that signed a block below the finalized
 //!    anchor is in the registry that cl-verify has. The root does not commit to the signature, so a block
 //!    with a good root still needs this. At most [`MAX_BLS_SETS`] sets go in one call, and each call must
 //!    be VALID. There is no state transition.
@@ -50,12 +52,11 @@
 //! A block of a fork before Fulu has no type here. A window that goes below Fulu does not get complete.
 
 use crate::core::CoreSender;
-use crate::import::block::schedule_proposer_domain;
 use crate::network::NetworkParams;
 use crate::verify::client::{BlsOutcome, BlsVerifier, UnixClock, MAX_BLS_SETS};
 use consensus_types::codec::DecodeError;
 use consensus_types::primitives::{Root, Slot};
-use consensus_types::signing::compute_signing_root;
+use consensus_types::signing::{compute_signing_root, proposer_domain_at};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::verify::{BlsSet, KeyNamespace, Signer};
 use network_config::{digest::current_epoch, window::block_serve_window};
@@ -311,7 +312,7 @@ fn proposer_set<E: Preset>(
 ) -> Result<BlsSet, BackfillError> {
     let epoch = E::epoch_at_slot(block.slot());
     let genesis = Root::from(params.genesis.genesis_validators_root);
-    let domain = schedule_proposer_domain(&params.config, epoch, genesis)
+    let domain = proposer_domain_at(epoch, params.config.fork_schedule(), genesis)
         .ok_or_else(|| BackfillError::NoVerdict(format!("no fork at epoch {epoch}")))?;
     Ok(BlsSet {
         signers: vec![Signer {

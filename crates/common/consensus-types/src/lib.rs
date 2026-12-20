@@ -10,7 +10,8 @@
 //! - [`das`]: the custody helpers (`get_custody_groups`, `compute_columns_for_custody_group`,
 //!   `compute_subnet_for_data_column_sidecar`).
 //! - [`forked`]: fork-dispatched enums; the fork comes from the object's slot.
-//! - [`signing`]: `compute_domain`, `compute_signing_root` and signature-set descriptions.
+//! - [`signing`]: `compute_domain`, `compute_signing_root`, `proposer_domain_at` and
+//!   signature-set descriptions.
 
 mod macros;
 
