@@ -111,6 +111,10 @@ impl InstallAnchor for Install {
         }
         Ok(status())
     }
+
+    fn may_have_anchor(&self) -> bool {
+        false
+    }
 }
 
 /// The real cl-chain server with `install`.

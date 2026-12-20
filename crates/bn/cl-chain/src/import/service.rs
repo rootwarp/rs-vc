@@ -152,7 +152,9 @@ impl<E: Preset> ImportServer<E> {
         }
     }
 
-    /// The same server with `GetChainStatus` served from `views`.
+    /// The same server with `GetChainStatus` served from `views`. While the chain has no anchor, it
+    /// fails with `ERROR_CODE_NOT_FOUND`. While it has one and no view, or a `BootstrapStream` runs, it
+    /// fails with `ERROR_CODE_RESOURCE_UNAVAILABLE`, and so it does without [`Self::with_anchor_install`].
     #[must_use]
     pub fn with_status(mut self, views: ChainViews) -> Self {
         self.status = Some(views);
@@ -227,7 +229,18 @@ impl<E: Preset> ImportService for ImportServer<E> {
         let Some(views) = &self.status else {
             return ipc::stub::unary(&self.importer.link, "get_chain_status", &[]);
         };
-        let status = Some((&last_view(views)?).into());
+        let view = last_view(views).map_err(|e| {
+            let bootstrap = self.bootstrap.as_ref();
+            // cl-sync fetches an anchor on NOT_FOUND only, so no other error has that code.
+            let why = if bootstrap.is_none_or(BootstrapServer::may_have_anchor) {
+                let why = "the chain can have an anchor, and its core has no view yet";
+                ContractError::new(ErrorCode::ResourceUnavailable, why)
+            } else {
+                ContractError::new(ErrorCode::NotFound, e.message())
+            };
+            why.to_status()
+        })?;
+        let status = Some((&view).into());
         let backfill = match self.importer.backfill.clone() {
             // It reads the store, which can wait for the disk.
             Some(backfill) => tokio::task::spawn_blocking(move || backfill.progress())

@@ -155,6 +155,10 @@ mod bootstrap {
         fn install(&self, _: pb::BootstrapRequest) -> Result<pb::SyncStatus, BootstrapError> {
             panic!("the suite sends no whole anchor");
         }
+
+        fn may_have_anchor(&self) -> bool {
+            false
+        }
     }
 
     fn served(link: Link) -> Target {

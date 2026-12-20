@@ -8,12 +8,14 @@
 #[allow(dead_code)]
 mod support;
 
+use cl_chain::core::publish::{ChainViews, Publisher};
 use cl_chain::core::{queue, ChainCore, Outcome};
+use cl_chain::events::ChainEvents;
 use cl_chain::import::block::PermitAll;
 use cl_chain::import::bootstrap::{
     BootstrapError, InstallAnchor, IDLE_TIMEOUT, MAX_STATE_BYTES, TRANSFER_TIMEOUT,
 };
-use cl_chain::import::install::{Installer, Parts, MAX_PREFETCH_EPOCHS};
+use cl_chain::import::install::{Installer, Parts, Stage, MAX_PREFETCH_EPOCHS};
 use cl_chain::import::service::ImportServer;
 use cl_chain::import::store::ImportStore;
 use cl_chain::network::{chain_link, system_ms, ChainNetwork};
@@ -151,6 +153,10 @@ impl InstallAnchor for Fake {
             Act::Panic => panic!("the install panics"),
         }
     }
+
+    fn may_have_anchor(&self) -> bool {
+        false
+    }
 }
 
 /// A server of `fake`, and its stop.
@@ -173,7 +179,8 @@ impl Chain {
         let (core, _) = queue::<Minimal>(1);
         let fake = Fake::new(act);
         let imports = ImportServer::new(v1_link(), core, stopped)
-            .with_anchor_install(Arc::clone(&fake) as Arc<dyn InstallAnchor>);
+            .with_anchor_install(Arc::clone(&fake) as Arc<dyn InstallAnchor>)
+            .with_status(no_view());
         let routes = ChainStub::new(v1_link()).routes_importing(imports);
         Self {
             fake,
@@ -207,6 +214,18 @@ impl Chain {
             generation,
         })
     }
+}
+
+/// The views of a chain whose core has none yet.
+fn no_view() -> ChainViews {
+    Publisher::new(ChainEvents::new(SLOTS_PER_EPOCH)).1
+}
+
+/// The code of `GetChainStatus`, which must fail.
+async fn status_code(chain: &Connection) -> ErrorCode {
+    let mut client = ImportServiceClient::new(chain.transport.clone());
+    let status = client.get_chain_status(pb::GetChainStatusRequest {});
+    code(&status.await.unwrap_err())
 }
 
 /// The client side of one stream.
@@ -564,6 +583,26 @@ async fn a_client_that_leaves_installs_nothing() {
     chain.fake.set_open(true);
     drop(open_when_free(&chain).await);
     assert_eq!(chain.fake.got().len(), 1);
+}
+
+/// From the start of a stream to the end of its install the chain can have an anchor, also if the
+/// installer does not know of it and the client is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_bootstrap_counts_as_an_anchor() {
+    let chain = Chain::in_process(Act::Install).await;
+    assert_eq!(status_code(&chain.connection).await, ErrorCode::NotFound);
+    chain.fake.set_open(false);
+    let stream = chain.open().await.unwrap();
+    let unknown = ErrorCode::ResourceUnavailable;
+    assert_eq!(status_code(&chain.connection).await, unknown, "a transfer");
+    hand_over(&stream).await;
+    let Stream { tx, answers, .. } = stream;
+    drop(tx);
+    while chain.fake.got().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    drop(answers);
+    assert_eq!(status_code(&chain.connection).await, unknown, "an install");
 }
 
 /// With the time paused, the wait for the next chunk is over at once.
@@ -1363,11 +1402,44 @@ async fn a_core_that_does_not_start_is_reported_each_time() {
     let no_thread = Err(std::io::Error::other("no thread"));
     let open = |datadir: &Path| FileSet::open(datadir).unwrap();
     let installer = node.installer_on(&anchor, open, no_thread);
+    let server = no_core(Some(Arc::clone(&installer) as Arc<dyn InstallAnchor>)).await;
+    // cl-sync fetches an anchor on this code only.
+    assert_eq!(status_code(&server).await, ErrorCode::NotFound);
     for why in ["no thread", "restart"] {
         let err = install(&installer, anchor.request()).await.unwrap_err();
         assert!(matches!(err, BootstrapError::Unavailable(_)), "{err:?}");
         assert!(err.to_string().contains(why), "{err}");
+        let status = status_code(&server).await;
+        assert_eq!(status, ErrorCode::ResourceUnavailable);
     }
+}
+
+/// A server of `install` with no view.
+async fn no_core(install: Option<Arc<dyn InstallAnchor>>) -> Connection {
+    let (_stop, stopped) = watch::channel(false);
+    let imports = ImportServer::new(v1_link(), queue::<Minimal>(1).0, stopped);
+    let imports = imports.with_status(no_view());
+    let imports = match install {
+        Some(install) => imports.with_anchor_install(install),
+        None => imports,
+    };
+    let server = Server::new(tonic::service::Routes::new(imports.into_service()));
+    Mode::InProcess.connect(server).await
+}
+
+/// `CURRENT` names the anchor and MDBX has nothing of it. A server that cannot know says no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_half_install_counts_as_an_anchor() {
+    let anchor = Anchor::plain();
+    let node = Node::valid();
+    let installer = Arc::into_inner(node.installer(&anchor)).unwrap();
+    let installer = Arc::new(installer.with_stop_at(|stage| stage == Stage::Swapped));
+    let server = no_core(Some(Arc::clone(&installer) as Arc<dyn InstallAnchor>)).await;
+    assert_eq!(status_code(&server).await, ErrorCode::NotFound);
+    install(&installer, anchor.request()).await.unwrap_err();
+    let unknown = ErrorCode::ResourceUnavailable;
+    assert_eq!(status_code(&server).await, unknown);
+    assert_eq!(status_code(&no_core(None).await).await, unknown);
 }
 
 /// The real cl-verify of the network of an anchor, at a socket, with nothing in its cache and no

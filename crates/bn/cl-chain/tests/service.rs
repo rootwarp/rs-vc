@@ -450,6 +450,9 @@ async fn node_mode_tells_its_head_to_its_callers() {
     let channel = connect(&host.socket, &child).await;
     let refused = node::status(&channel).await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused}");
+    // cl-sync fetches an anchor on this code.
+    let why = ipc::ContractError::from_status(&refused);
+    assert_eq!(why.code(), ErrorCode::NotFound, "{refused}");
     let refused = node::head_summary(&channel).await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused}");
     let refused = node::p2p_status(&channel).await.unwrap_err();

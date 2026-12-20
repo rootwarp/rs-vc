@@ -230,6 +230,10 @@ pub trait InstallAnchor: Send + Sync {
     /// `ssz` of `state` is the whole state. Each envelope has the type of its field and the fork
     /// digest of its slot; nothing else of it is checked.
     fn install(&self, anchor: pb::BootstrapRequest) -> Result<pb::SyncStatus, BootstrapError>;
+
+    /// Whether the chain has an anchor, or can have one: an install runs, or one wrote its anchor and
+    /// failed after that. cl-sync fetches no other one then.
+    fn may_have_anchor(&self) -> bool;
 }
 
 /// What serves the `BootstrapStream` calls.
@@ -271,6 +275,12 @@ impl BootstrapServer {
             install,
             place: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    /// [`InstallAnchor::may_have_anchor`], or an anchor is on its way: a stream has the place until its
+    /// install is done.
+    pub(super) fn may_have_anchor(&self) -> bool {
+        self.place.available_permits() == 0 || self.install.may_have_anchor()
     }
 
     /// Serves one stream on its own task, until its end, `stop`, or the client leaves.

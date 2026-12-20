@@ -618,6 +618,12 @@ impl<E: Preset> InstallAnchor for Installer<E> {
         }
         installed.unwrap_or_else(|panic| resume_unwind(panic))
     }
+
+    fn may_have_anchor(&self) -> bool {
+        // An install that runs has the lock, and one that panicked poisoned it.
+        let chain = self.chain.try_lock();
+        !matches!(chain.as_deref(), Ok(Chain::Empty { written: None, .. }))
+    }
 }
 
 impl<E: Preset> Installer<E> {
