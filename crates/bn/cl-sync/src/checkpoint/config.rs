@@ -1,7 +1,7 @@
 //! `anchor-fetch.toml`: the two providers and the download limits.
 //!
 //! ```toml
-//! # max_body_bytes = 1073741824     # cap per SSZ body (default 1 GiB)
+//! # max_body_bytes = 536870912      # cap per SSZ body (default, and at most, 512 MiB)
 //! # request_timeout_secs = 30       # connect, response headers and JSON bodies
 //! # body_timeout_secs = 1800        # one SSZ body download
 //! # min_free_disk_bytes = 2147483648  # what a download leaves free (default 2 GiB)
@@ -50,15 +50,16 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 
-/// Default cap on one SSZ body: 1 GiB. A mainnet-preset Gloas state is a few hundred MiB at
-/// today's validator counts.
-pub const DEFAULT_MAX_BODY_BYTES: u64 = 1 << 30;
+/// The default of `max_body_bytes`, and its largest value: 512 MiB. A mainnet-preset Gloas state has about
+/// 245 MB with 1.75 million validators \[est\]. It is in memory as SSZ and decoded at the same time: the
+/// README of cl-node has the sum.
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 512 << 20;
 /// Default timeout for connecting, for the response headers, and for a whole JSON body.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default timeout for one SSZ body download.
 pub const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(1800);
 /// Default of the free space that a download leaves on the file system of its quarantine: 2 GiB \[est\].
-/// cl-chain writes the anchor a second time after the hand-over, and its state has up to 1 GiB. The
+/// cl-chain writes the anchor a second time after the hand-over, and its state has up to 512 MiB. The
 /// rest is room for what else writes there. It is not the floor of cl-chain (10 GiB or more), which
 /// guards its own volume: a `--check` keeps its bodies in `/tmp`, which can be a small tmpfs. If the
 /// output directory is on the volume of cl-chain, set the floor of cl-chain here too.
@@ -228,6 +229,11 @@ impl Config {
             return Err(AnchorError::Config(
                 "max_body_bytes must be positive".into(),
             ));
+        }
+        if max_body_bytes > DEFAULT_MAX_BODY_BYTES {
+            return Err(AnchorError::Config(format!(
+                "max_body_bytes must be at most {DEFAULT_MAX_BODY_BYTES}"
+            )));
         }
         let min_free_disk_bytes = raw
             .min_free_disk_bytes
@@ -425,7 +431,7 @@ mod tests {
         assert_eq!(c.b.path("/eth/v1/x"), "/beacon/eth/v1/x");
         assert_eq!(c.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
         assert_eq!(c.min_free_disk_bytes, DEFAULT_MIN_FREE_DISK_BYTES);
-        assert_eq!(c.max_body_bytes, 1 << 30);
+        assert_eq!(c.max_body_bytes, 536_870_912);
         assert_eq!(c.min_free_disk_bytes, 2 << 30);
         assert_eq!(c.request_timeout, DEFAULT_REQUEST_TIMEOUT);
         assert_eq!(c.body_timeout, DEFAULT_BODY_TIMEOUT);
@@ -483,6 +489,10 @@ mod tests {
             (("a", " ", "https://a.example"), ""),
             (("B", "A", "https://a.example"), ""),
             (("a", "A", "https://a.example"), "max_body_bytes = 0"),
+            (
+                ("a", "A", "https://a.example"),
+                "max_body_bytes = 536870913",
+            ),
             (("a", "A", "https://a.example"), "min_free_disk_bytes = 0"),
             (("a", "A", "https://a.example"), "request_timeout_secs = 0"),
             (("a", "A", "https://a.example"), "body_timeout_secs = 0"),

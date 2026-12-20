@@ -1655,6 +1655,38 @@ impl Resolve for ChangingResolver {
     }
 }
 
+/// Gives no answer.
+struct SilentResolver;
+
+impl Resolve for SilentResolver {
+    fn resolve<'a>(&'a self, _: &'a str, _: u16) -> Resolution<'a> {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn a_name_lookup_has_the_time_of_a_request() {
+    let a0 = anchor0();
+    let (a, b) = (Node::honest(&a0, 5), Node::honest(&a0, 5));
+    let net = Net::start_with(a, b, ("A", "B"), "request_timeout_secs = 1").await;
+    let chain = fixture_chain();
+    let run = run_with::<Mainnet>(
+        &net.config,
+        &net.out,
+        net.ws,
+        &chain,
+        false,
+        &RealFs,
+        &SilentResolver,
+    );
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(60), run).await;
+    let err = ended
+        .expect("the fetch waits for the resolver")
+        .unwrap_err();
+    net.assert_aborted(&err, "timeout");
+    assert!(net.a.paths().is_empty() && net.b.paths().is_empty());
+}
+
 #[tokio::test]
 async fn the_fetch_dials_exactly_the_addresses_the_independence_check_saw() {
     // After the check, beta.test "moves" onto A's address. The fetch still dials ::1, and the

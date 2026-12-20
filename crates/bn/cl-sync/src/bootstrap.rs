@@ -3,7 +3,7 @@
 //!
 //! [`hand_over`] takes the output directory of the fetch. `anchor.json` is its commit marker, so a
 //! directory without one has no anchor. `block.ssz` and `state.ssz` must have the length and the sha256
-//! that it names. The block is checked before the first byte goes out. A state has up to 1 GiB, so it is
+//! that it names. The block is checked before the first byte goes out. A state has up to 512 MiB, so it is
 //! read once, in chunks, and its last chunk stays here until the hash of all of them is right: cl-chain
 //! installs nothing before that chunk. So the state is never whole in memory here.
 //!

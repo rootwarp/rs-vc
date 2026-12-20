@@ -970,14 +970,19 @@ impl Fetch {
     ) -> Result<std::collections::HashMap<String, Vec<IpAddr>>, AnchorError> {
         let mut sets = Vec::with_capacity(2);
         for p in [&config.a, &config.b] {
+            let path = "(name resolution)";
             let unresolved = |reason: String| AnchorError::Transport {
                 provider: p.name.clone(),
-                path: "(name resolution)".into(),
+                path: path.into(),
                 reason,
             };
-            let mut addrs: Vec<IpAddr> = resolver
-                .resolve(&p.host, p.port)
+            let lookup = resolver.resolve(&p.host, p.port);
+            let mut addrs: Vec<IpAddr> = tokio::time::timeout(config.request_timeout, lookup)
                 .await
+                .map_err(|_| AnchorError::Timeout {
+                    provider: p.name.clone(),
+                    path: path.into(),
+                })?
                 .map_err(|e| unresolved(format!("resolve: {e}")))?
                 .into_iter()
                 .map(|ip| ip.to_canonical())

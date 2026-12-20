@@ -32,7 +32,7 @@ async fn two_matching_providers_give_the_anchor() {
 
 #[tokio::test]
 async fn a_faulty_provider_gives_its_error_and_no_anchor() {
-    const OVER_THE_CAP: u64 = (1 << 30) + 1;
+    const OVER_THE_CAP: u64 = (512 << 20) + 1;
     let other = Mode::MismatchBlockRoot;
     for (a, b, error) in [
         (Mode::Match, other, "providers_disagree"),

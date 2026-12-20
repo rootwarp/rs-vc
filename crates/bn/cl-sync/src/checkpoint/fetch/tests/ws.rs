@@ -249,7 +249,7 @@ async fn the_anchor_records_the_operator_input_and_both_root_pairs() {
 async fn a_state_over_the_default_cap_is_refused_before_it_is_read() {
     let a0 = anchor0();
     let mut b = Node::honest(&a0, 5);
-    b.state = Some((a0.state_root, Reply::Declared((1 << 30) + 1)));
+    b.state = Some((a0.state_root, Reply::Declared(DEFAULT_MAX_BODY_BYTES + 1)));
     let net = Net::start(Node::honest(&a0, 5), b).await;
     let err = net.run().await.unwrap_err();
     assert!(

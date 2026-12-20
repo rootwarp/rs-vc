@@ -10,7 +10,7 @@ bound	inclusive_bound_passes	inclusive bound
 network	wrong_genesis_root	wrong network
 digest	wrong_fork_digest	wrong fork digest
 mismatch	provider_mismatch	provider mismatch
-oversize	over_1gib	> 1 GiB
+oversize	over_512mib	> 512 MiB
 boundary	empty_boundary_starts	empty boundary
 boundary	non_empty_boundary_starts	non-empty boundary
 interrupt	crash_at_download	interrupted install: download

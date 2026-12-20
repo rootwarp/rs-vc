@@ -184,6 +184,11 @@ impl Dir {
         }
     }
 
+    /// Renames `name` to `to_name`, which it replaces.
+    pub fn rename(&self, name: &str, to_name: &str) -> io::Result<()> {
+        Ok(rustix::fs::renameat(&self.fd, name, &self.fd, to_name)?)
+    }
+
     /// Hard-links `name` in this directory to `to_name` in `to`, failing with
     /// `AlreadyExists` rather than replacing it. A symlink at `name` is linked, not followed.
     pub fn link(&self, name: &str, to: &Dir, to_name: &str) -> io::Result<()> {

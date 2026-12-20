@@ -1,10 +1,12 @@
-//! The anchor-fetch run log: one JSON object per line, appended to `<out>/run.log`.
+//! The anchor-fetch run log: one JSON object per line, appended to `<out>/run.log`. A run that finds
+//! [`MAX_RUN_LOG_BYTES`] in it starts a new file, and the full one becomes `run.log.1`, the only older one.
 //!
 //! Every line has `ts` (UTC, RFC 3339) and `event`. A run starts with a `start` line and names
 //! both providers in `provider` lines (`role` `a`/`b`, `name`, `operator`, `url`) before any
 //! request; then come the candidate root, each check's result, and `anchor` or `abort`.
 //! [`verify`] rejects a run (the lines after the last `start`) that does not name both
-//! providers, so an anchor never comes without a record of where it came from.
+//! providers, so an anchor never comes without a record of where it came from. An earlier run can have
+//! a cut line, as its process was killed.
 //!
 //! `anchor-fetch --check` writes no file: its log ([`RunLog::in_memory`]) keeps the lines in
 //! memory for [`RunLog::verify`] and echoes them to stderr.
@@ -15,6 +17,7 @@ use rustix::fs::OFlags;
 use serde_json::{Map, Value};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,6 +25,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const ROLES: [&str; 2] = ["a", "b"];
 /// The fields every provider line must carry, non-empty.
 const PROVIDER_FIELDS: [&str; 3] = ["name", "operator", "url"];
+
+/// The size from which a run starts a new file \[est\]. A run that ends early has about 2 kB.
+pub const MAX_RUN_LOG_BYTES: u64 = 1 << 20;
 
 /// The [`RunLog::path`] of an in-memory log, for messages.
 pub const IN_MEMORY: &str = "(in-memory run log)";
@@ -37,8 +43,8 @@ pub struct RunLog {
 /// Where the lines go besides stderr.
 #[derive(Debug)]
 enum Sink {
-    /// Appended to a file.
-    File(File),
+    /// Appended to a file, in which this run starts at the byte `start`.
+    File { file: File, start: u64 },
     /// Kept in memory (`anchor-fetch --check`, which writes no file).
     Memory(String),
 }
@@ -47,13 +53,31 @@ impl RunLog {
     /// Opens `name` in `dir` for appending (`O_APPEND | O_CREAT | O_NOFOLLOW`, created with
     /// mode 0600): a symlink, a non-regular file, another user's file, or one writable by
     /// group or other is refused with [`AnchorError::UnsafePath`]. With `echo`, every line is
-    /// also written to stderr.
+    /// also written to stderr. The caller holds the lock of `dir`.
     pub fn open_in(dir: &Dir, name: &str, echo: bool) -> Result<Self, AnchorError> {
-        Ok(Self {
-            sink: Sink::File(dir.open_private_file(name, OFlags::RDWR | OFlags::APPEND)?),
-            path: dir.join(name),
-            echo,
-        })
+        let path = dir.join(name);
+        let failed = |source| AnchorError::Io {
+            context: format!("open {}", path.display()),
+            source,
+        };
+        let open = || dir.open_private_file(name, OFlags::RDWR | OFlags::APPEND);
+        let mut file = open()?;
+        let mut start = file.metadata().map_err(failed)?.len();
+        if start >= MAX_RUN_LOG_BYTES {
+            dir.rename(name, &format!("{name}.1")).map_err(failed)?;
+            (file, start) = (open()?, 0);
+        }
+        if let Some(end) = start.checked_sub(1) {
+            let mut last = [0];
+            file.read_exact_at(&mut last, end).map_err(failed)?;
+            if last != *b"\n" {
+                // Ends the line that a killed run cut.
+                file.write_all(b"\n").map_err(failed)?;
+                start += 1;
+            }
+        }
+        let sink = Sink::File { file, start };
+        Ok(Self { sink, path, echo })
     }
 
     /// A run log that writes no file: its lines are kept in memory for [`RunLog::verify`]
@@ -70,7 +94,7 @@ impl RunLog {
     pub fn text(&self) -> &str {
         match &self.sink {
             Sink::Memory(text) => text,
-            Sink::File(_) => "",
+            Sink::File { .. } => "",
         }
     }
 
@@ -79,15 +103,14 @@ impl RunLog {
         &self.path
     }
 
-    /// [`verify`] on this log, read back through its open descriptor.
+    /// [`verify`] on the lines of this run, read back through the open descriptor.
     pub fn verify(&self) -> Result<(), AnchorError> {
-        let file = match &self.sink {
+        let (mut file, start) = match &self.sink {
             Sink::Memory(text) => return Ok(verify(text)?),
-            Sink::File(file) => file,
+            Sink::File { file, start } => (file, *start),
         };
         let mut text = String::new();
-        let mut file = file;
-        file.seek(SeekFrom::Start(0))
+        file.seek(SeekFrom::Start(start))
             .and_then(|_| file.read_to_string(&mut text))
             .map_err(|source| AnchorError::Io {
                 context: format!("read {}", self.path.display()),
@@ -112,7 +135,7 @@ impl RunLog {
         let mut text = Value::Object(line).to_string();
         text.push('\n');
         match &mut self.sink {
-            Sink::File(file) => {
+            Sink::File { file, .. } => {
                 file.write_all(text.as_bytes())?;
                 file.flush()?;
             }
@@ -131,7 +154,7 @@ pub enum RunLogError {
     /// The log has no `start` line.
     #[error("no run in the log (no start line)")]
     NoRun,
-    /// A line is not a JSON object with an `event`.
+    /// A line of the last run is not a JSON object with an `event`.
     #[error("line {line} is not a run-log JSON object")]
     BadLine {
         /// 1-based line number.
@@ -161,23 +184,31 @@ pub enum RunLogError {
 
 /// Checks that the last run in `text` names both providers with their name, operator and URL.
 pub fn verify(text: &str) -> Result<(), RunLogError> {
-    let mut lines = Vec::new();
-    for (i, raw) in text.lines().enumerate() {
-        if raw.trim().is_empty() {
+    verify_bytes(text.as_bytes())
+}
+
+/// [`verify`] on bytes: a killed run can cut a line in the middle of a character.
+fn verify_bytes(log: &[u8]) -> Result<(), RunLogError> {
+    // The lines of the last run, or its first bad one.
+    let mut run: Result<Vec<Value>, RunLogError> = Err(RunLogError::NoRun);
+    for (i, raw) in log.split(|b| *b == b'\n').enumerate() {
+        if raw.trim_ascii().is_empty() {
             continue;
         }
-        let value: Value =
-            serde_json::from_str(raw).map_err(|_| RunLogError::BadLine { line: i + 1 })?;
-        if value.get("event").and_then(Value::as_str).is_none() {
-            return Err(RunLogError::BadLine { line: i + 1 });
-        }
-        lines.push(value);
+        let line = serde_json::from_slice::<Value>(raw).ok();
+        let line = line.filter(|l| l["event"].is_string());
+        let starts = line.as_ref().is_some_and(|l| l["event"] == "start");
+        run = match (run, line) {
+            (_, Some(line)) if starts => Ok(vec![line]),
+            (Ok(mut lines), Some(line)) => {
+                lines.push(line);
+                Ok(lines)
+            }
+            (Ok(_), None) => Err(RunLogError::BadLine { line: i + 1 }),
+            (Err(e), _) => Err(e),
+        };
     }
-    let start = lines
-        .iter()
-        .rposition(|l| l["event"] == "start")
-        .ok_or(RunLogError::NoRun)?;
-    let run = &lines[start..];
+    let run = run?;
     for role in ROLES {
         let mut named = run
             .iter()
@@ -198,11 +229,11 @@ pub fn verify(text: &str) -> Result<(), RunLogError> {
 
 /// [`verify`] on the file at `path`.
 pub fn verify_file(path: &Path) -> Result<(), AnchorError> {
-    let text = std::fs::read_to_string(path).map_err(|source| AnchorError::Io {
+    let log = std::fs::read(path).map_err(|source| AnchorError::Io {
         context: format!("read {}", path.display()),
         source,
     })?;
-    Ok(verify(&text)?)
+    Ok(verify_bytes(&log)?)
 }
 
 /// `t` as `YYYY-MM-DDTHH:MM:SSZ` (UTC, whole seconds; times before 1970 print as the epoch).
@@ -375,6 +406,71 @@ mod tests {
         let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
         assert_eq!(first["event"], "start");
         assert!(first["ts"].as_str().unwrap().ends_with('Z'));
+    }
+
+    fn opened(dir: &Path) -> RunLog {
+        RunLog::open_in(&Dir::open_out(dir).unwrap(), "run.log", false).unwrap()
+    }
+
+    fn record(log: &mut RunLog) {
+        log.event("start", serde_json::json!({})).unwrap();
+        for role in ROLES {
+            let fields =
+                serde_json::json!({"role": role, "name": role, "operator": role, "url": "u"});
+            log.event("provider", fields).unwrap();
+        }
+    }
+
+    /// A killed run can cut its last line. That is no fault of the next one, which reads its own lines.
+    #[test]
+    fn a_run_is_judged_by_its_own_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.log");
+        record(&mut opened(dir.path()));
+        let mut cut = File::options().append(true).open(&path).unwrap();
+        cut.write_all(b"{\"event\":\"caf\xc3").unwrap();
+        let mut log = opened(dir.path());
+        let none = log.verify();
+        assert!(
+            matches!(none, Err(AnchorError::RunLog(RunLogError::NoRun))),
+            "{none:?}"
+        );
+        record(&mut log);
+        log.verify().unwrap();
+        verify_file(&path).unwrap();
+        let lines = std::fs::read(&path).unwrap();
+        assert_eq!(lines.split(|b| *b == b'\n').count(), 3 + 1 + 3 + 1);
+        // The line number counts from the start of this run.
+        cut.write_all(b"not json\n").unwrap();
+        let bad = log.verify();
+        assert!(
+            matches!(
+                bad,
+                Err(AnchorError::RunLog(RunLogError::BadLine { line: 4 }))
+            ),
+            "{bad:?}"
+        );
+    }
+
+    /// A full log is kept once, and the next full one replaces it.
+    #[test]
+    fn a_full_log_starts_a_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, older) = (dir.path().join("run.log"), dir.path().join("run.log.1"));
+        let len = |path: &Path| std::fs::metadata(path).map(|m| m.len()).ok();
+        drop(opened(dir.path()));
+        for (grown, kept) in [
+            (MAX_RUN_LOG_BYTES - 2, None),
+            (MAX_RUN_LOG_BYTES, Some(MAX_RUN_LOG_BYTES)),
+            (MAX_RUN_LOG_BYTES + 1, Some(MAX_RUN_LOG_BYTES + 1)),
+        ] {
+            let file = File::options().write(true).open(&path).unwrap();
+            file.set_len(grown).unwrap();
+            drop(opened(dir.path()));
+            assert_eq!(len(&older), kept, "{grown}");
+            assert_eq!(len(&path) == Some(0), kept.is_some(), "{grown}");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

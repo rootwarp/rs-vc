@@ -197,14 +197,14 @@ async fn provider_mismatch() {
 }
 
 #[tokio::test]
-async fn over_1gib() {
-    let bytes = (1 << 30) + 1;
+async fn over_512mib() {
+    let bytes = (512 << 20) + 1;
     let modes = [Mode::Match, Mode::Match, Mode::Oversize { bytes }];
     let at = (GENESIS, CLOCK);
     let error = assert_refused(modes, at, RefusalReason::Oversize, "body_too_large").await;
     assert!(
         matches!(error, AnchorError::BodyTooLarge { limit, content_length, .. }
-            if limit == 1 << 30 && content_length == Some(bytes)),
+            if limit == 512 << 20 && content_length == Some(bytes)),
         "{error:?}"
     );
 }
