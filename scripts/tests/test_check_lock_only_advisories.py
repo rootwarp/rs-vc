@@ -120,7 +120,7 @@ def test_every_checked_advisory_is_ignored(check, path):
 
 def test_check_job_runs_the_check_after_cargo_deny():
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
-    steps = workflow["jobs"]["check"]["steps"]
+    steps = workflow["jobs"]["check-deps"]["steps"]
     runs = [step.get("run", "").strip() for step in steps]
     assert CHECK_RUN in runs, "the Check job does not run the lock-only advisory check"
     assert DENY_RUN in runs, "the Check job does not run cargo deny"

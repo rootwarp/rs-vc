@@ -129,11 +129,29 @@ jobs:
           toolchain: stable
 
       - name: Cache Rust
+        id: rust-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: test-bn
+          shared-key: test-bn-1
           cache-all-crates: "false"
           save-if: "false"
+
+      # test-bn-1 has no save until the first push to develop. Until then,
+      # restore the cache of the beacon-node test job.
+      - name: Restore the cache of the beacon-node test job
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /home/runner/.cargo/bin
+            /home/runner/.cargo/.crates.toml
+            /home/runner/.cargo/.crates2.json
+            /home/runner/.cargo/registry
+            /home/runner/.cargo/git
+            ${{ github.workspace }}/target
+          key: rust-fallback-test-bn-1
+          restore-keys: |
+            v0-rust-test-bn-Linux-x64-
 
       - name: Install protoc
         uses: ./.github/actions/install-protoc
@@ -257,6 +275,57 @@ jobs:
       # dev-dependencies, as a production build does.
       - name: Run clippy (libraries and binaries, no dev-dependencies)
         run: cargo clippy --locked --workspace --lib --bins -- -D warnings
+
+      # The job deletes nothing from the runner image. This gives the free space.
+      - name: Disk use
+        if: always()
+        run: df -h /
+
+  # rustdoc, dependency hygiene, crate-graph checks and mdbx_chk. The clippy
+  # job is `check`. The two jobs run at the same time.
+  check-deps:
+    name: Check (dependencies and rustdoc)
+    needs: changes
+    if: "needs.changes.outputs.level == 'full'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - name: Cache Rust
+        id: rust-cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: check-deps
+          cache-all-crates: "false"
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
+
+      # check-deps has no save until the first push to develop. Until then,
+      # restore the cache of Check (validator client).
+      - name: Restore the cache of Check (validator client)
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /home/runner/.cargo/bin
+            /home/runner/.cargo/.crates.toml
+            /home/runner/.cargo/.crates2.json
+            /home/runner/.cargo/registry
+            /home/runner/.cargo/git
+            ${{ github.workspace }}/target
+          key: rust-fallback-check-deps
+          restore-keys: |
+            v0-rust-check-Linux-x64-
+
+      - name: Install protoc
+        uses: ./.github/actions/install-protoc
 
       # #949: rustdoc with warnings denied. A doc link to a private, missing or
       # cfg-gated item fails here. Both feature sets: a link to a
@@ -508,8 +577,8 @@ jobs:
   # the group vc, and the two groups would both compile them. Now they both
   # compile four: beacon-api-types, consensus-types, crypto-bls and
   # network-config.
-  # GitHub adds the matrix value to the name: "Test (beacon node)". A skipped
-  # job has the name "Test".
+  # GitHub adds the matrix value to the name: "Test (beacon node 1)". A skipped
+  # job has the name "Test". The beacon-node group is in two shards.
   test-all-features:
     name: Test
     needs: changes
@@ -519,12 +588,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [validator client, beacon node]
+        side: [validator client, beacon node 1, beacon node 2]
     env:
       # About 280 test binaries in each group link faster. A panic message still
       # has its file and line.
       CARGO_PROFILE_DEV_DEBUG: "0"
-      TEST_GROUP: ${{ matrix.side == 'beacon node' && 'bn' || 'vc' }}
+      TEST_GROUP: ${{ matrix.side == 'validator client' && 'vc' || matrix.side == 'beacon node 1' && 'bn-1' || 'bn-2' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -536,11 +605,29 @@ jobs:
           toolchain: stable
 
       - name: Cache Rust
+        id: rust-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test-${{ env.TEST_GROUP }}
           cache-all-crates: "false"
           save-if: ${{ github.ref == 'refs/heads/develop' }}
+
+      # A beacon-node shard key has no save until the first push to develop.
+      # Until then, restore the cache of the beacon-node test job. vc keeps test-vc.
+      - name: Restore the cache of the beacon-node test job
+        if: steps.rust-cache.outputs.cache-hit != 'true' && startsWith(env.TEST_GROUP, 'bn-')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /home/runner/.cargo/bin
+            /home/runner/.cargo/.crates.toml
+            /home/runner/.cargo/.crates2.json
+            /home/runner/.cargo/registry
+            /home/runner/.cargo/git
+            ${{ github.workspace }}/target
+          key: rust-fallback-${{ env.TEST_GROUP }}
+          restore-keys: |
+            v0-rust-test-bn-Linux-x64-
 
       - name: Install protoc
         uses: ./.github/actions/install-protoc
@@ -566,7 +653,7 @@ jobs:
       # A proto package with no crate directory is skipped (ethswarm-proto landed first).
       # The script lists the tests of the run above, so it builds nothing.
       - name: Every landed service runs the ipc contract suite
-        if: ${{ !cancelled() && env.TEST_GROUP == 'bn' }}
+        if: ${{ !cancelled() && startsWith(env.TEST_GROUP, 'bn-') }}
         run: bash scripts/ci-test-group.sh contract
 
       # The job deletes nothing from the runner image. This gives the free space.
@@ -1260,6 +1347,12 @@ jobs:
     if: "needs.changes.outputs.level == 'full'"
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    env:
+      FUZZ_SHARD: ${{ matrix.shard }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1273,12 +1366,30 @@ jobs:
       # each crate of this repository again, because a checkout gives its files a
       # new time. The gates themselves (fuzz-nightly.yml) use no cache.
       - name: Cache Rust
+        id: rust-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
-          shared-key: fuzz
+          shared-key: fuzz-${{ matrix.shard }}
           cache-all-crates: "false"
           save-if: ${{ github.ref == 'refs/heads/develop' }}
+
+      # A fuzz shard key has no save until the first push to develop. Until then,
+      # restore the cache of the fuzz job.
+      - name: Restore the cache of the fuzz job
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /home/runner/.cargo/bin
+            /home/runner/.cargo/.crates.toml
+            /home/runner/.cargo/.crates2.json
+            /home/runner/.cargo/registry
+            /home/runner/.cargo/git
+            ${{ github.workspace }}/fuzz/target
+          key: rust-fallback-fuzz-${{ matrix.shard }}
+          restore-keys: |
+            v0-rust-fuzz-Linux-x64-
 
       - name: Install protoc
         uses: ./.github/actions/install-protoc
@@ -1290,15 +1401,17 @@ jobs:
       - name: fuzz/Cargo.lock resolves every shared crate exactly as Cargo.lock does
         run: bash scripts/tests/check-fuzz-lock.test.sh && bash scripts/check-fuzz-lock.sh
 
-      - name: Build every target as the gates run them
+      - name: Build the targets of the shard as the gates run them
         run: bash scripts/fuzz-ci-build.sh
 
       - name: Seed corpus is what the fuzz package tests build and run
+        if: ${{ matrix.shard == 1 }}
         working-directory: fuzz
         run: cargo test --locked
 
       # Each script works in a git repository of its own under a temporary directory.
       - name: Gate runners and gate file checkers
+        if: ${{ matrix.shard == 2 }}
         run: >-
           bash scripts/run-parallel.sh 4
           scripts/tests/check-m2a-gate.test.sh
@@ -1405,6 +1518,7 @@ jobs:
       - fast-lint
       - fast-tests
       - check
+      - check-deps
       - test-all-features
       - secret-scan
       - spec-vectors
@@ -1440,6 +1554,7 @@ jobs:
       - fast-lint
       - fast-tests
       - check
+      - check-deps
       - test-all-features
       - secret-scan
       - spec-vectors

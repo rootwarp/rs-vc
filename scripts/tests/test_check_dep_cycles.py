@@ -392,7 +392,7 @@ def test_ci_runs_the_cycle_check_in_the_beacon_node_job():
     text = CI.read_text(encoding="utf-8")
     doc = yaml_jobs(text)
     assert "bash scripts/check-dep-cycles.sh" in doc["bn-check"]
-    assert "bash scripts/check-ssz-revs.sh" in doc["check"]
+    assert "bash scripts/check-ssz-revs.sh" in doc["check-deps"]
 
 
 def yaml_jobs(text: str) -> dict[str, str]:

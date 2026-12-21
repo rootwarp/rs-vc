@@ -14,7 +14,9 @@
 #   3. No feature selects a contract test: contract.rs has no `cfg` with a feature, and the
 #      test target has no `required-features`.
 # The list has all features. CI runs this script after the tests of the same packages, so the
-# script builds nothing.
+# script builds nothing. A shard of the beacon-node tests sets NEXTEST_PACKAGES to its crates,
+# and this script then checks only the services of those crates. The two shards together check
+# every landed service.
 # Usage: scripts/check-contract-tests.sh [repo-root]
 # Env: CARGO (default `cargo`), NEXTEST_PACKAGES (the package arguments, default `--workspace`).
 # Works on bash 3.2.
@@ -23,6 +25,20 @@ root=${1:-"$(cd "$(dirname "$0")/.." && pwd)"}
 cargo=${CARGO:-cargo}
 read -r -a packages <<<"${NEXTEST_PACKAGES:---workspace}"
 fail=0
+check_all=1
+selected=" "
+if ((${#packages[@]} > 0)) && [[ ${packages[0]} != --workspace ]]; then
+  check_all=0
+  i=0
+  while ((i < ${#packages[@]})); do
+    if [[ ${packages[$i]} == -p ]] && ((i + 1 < ${#packages[@]})); then
+      selected="$selected${packages[$((i + 1))]} "
+      i=$((i + 2))
+      continue
+    fi
+    i=$((i + 1))
+  done
+fi
 
 rules_file=""
 for group in bn common vc tools; do
@@ -81,6 +97,9 @@ for svc in $services; do
   fi
   if [[ -z $found ]]; then
     echo "skip: $crate is not in this checkout (service package ethswarm.$svc.v1)"
+    continue
+  fi
+  if ((check_all == 0)) && [[ $selected != *" $crate "* ]]; then
     continue
   fi
   file="$found/tests/contract.rs"
@@ -144,5 +163,9 @@ for svc in $services; do
   checked="$checked $svc"
 done
 
+if ((fail == 0 && check_all == 0)) && [[ -z $checked ]]; then
+  echo "ERROR: the package selection has no landed service"
+  fail=1
+fi
 if ((fail == 0)); then echo "contract suites OK:$checked"; fi
 exit $fail

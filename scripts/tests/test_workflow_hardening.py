@@ -1839,6 +1839,11 @@ def test_ci_runs_doctests():
     runs = [str(step.get("run", "")).strip() for step in jobs["test-all-features"]["steps"]]
     part = "bash scripts/ci-test-group.sh doctests"
     assert part in runs, f"The test-all-features job must run {part!r}."
+    assert jobs["test-all-features"]["strategy"]["matrix"]["side"] == [
+        "validator client",
+        "beacon node 1",
+        "beacon node 2",
+    ]
     script = (ROOT / "scripts" / "ci-test-group.sh").read_text(encoding="utf-8")
     assert 'cargo test --locked --all-features --doc "${packages[@]}"' in script
     recipe = _make_recipe("test")

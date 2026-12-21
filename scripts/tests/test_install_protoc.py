@@ -27,6 +27,7 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 # The jobs that compile crates/vc/signer-proto (its build.rs runs protoc).
 PROTOC_JOBS = {
     ("ci.yml", "check"),
+    ("ci.yml", "check-deps"),
     ("ci.yml", "test-all-features"),
     ("ci.yml", "secret-scan"),
     ("coverage.yml", "coverage"),

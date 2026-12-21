@@ -1,4 +1,4 @@
-"""`scripts/ci_test_group.py` and `scripts/ci-test-group.sh`: the two groups of the full test run."""
+"""`scripts/ci_test_group.py` and `scripts/ci-test-group.sh`: the groups of the full test run."""
 
 from __future__ import annotations
 
@@ -46,6 +46,14 @@ def test_a_user_of_a_beacon_node_crate_is_in_its_group():
         "bn": {"mid", "tool", "top"},
         "vc": {"low", "keys"},
     }
+
+
+def test_the_beacon_node_shards_partition_the_group():
+    grouped = ci_test_group.groups(DIRECTORIES, USERS)
+    shards = ci_test_group.bn_shards(grouped["bn"])
+    assert shards["bn-1"] | shards["bn-2"] == grouped["bn"]
+    assert shards["bn-1"] & shards["bn-2"] == set()
+    assert shards["bn-1"] and shards["bn-2"]
 
 
 def test_a_crate_in_no_group_has_its_own_job():
@@ -141,7 +149,7 @@ def test_a_failed_part_fails_the_step(tmp_path: Path, part: str):
 
 
 @pytest.mark.parametrize(
-    "arguments", [("", "tests"), ("vc",), ("vc", "other"), ("other", "tests")]
+    "arguments", [("", "tests"), ("vc",), ("vc", "other"), ("other", "tests"), ("bn", "tests")]
 )
 def test_a_wrong_argument_runs_no_test(tmp_path: Path, arguments: tuple[str, ...]):
     root, env = _repository(tmp_path)
@@ -155,5 +163,5 @@ def test_a_group_without_a_crate_is_an_error(tmp_path: Path):
     metadata = json.loads((tmp_path / "metadata.json").read_text(encoding="utf-8"))
     metadata["workspace_members"] = ["keys"]
     (tmp_path / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
-    assert _run(root, env, "bn", "tests") != 0
+    assert _run(root, env, "bn-1", "tests") != 0
     assert not (tmp_path / "calls").exists()

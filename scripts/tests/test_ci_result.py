@@ -21,6 +21,7 @@ FAST = {
     "fast-tests": "success",
     "scripts": "skipped",
     "check": "skipped",
+    "check-deps": "skipped",
     "test-all-features": "skipped",
 }
 FULL = {job: "success" for job in FAST} | {"fast-lint": "skipped", "fast-tests": "skipped"}
@@ -49,7 +50,9 @@ def test_a_level_passes_when_each_of_its_jobs_succeeded():
 
 
 @pytest.mark.parametrize("result", ["failure", "cancelled", "skipped"])
-@pytest.mark.parametrize("job", ["changes", "proto", "scripts", "check", "test-all-features"])
+@pytest.mark.parametrize(
+    "job", ["changes", "proto", "scripts", "check", "check-deps", "test-all-features"]
+)
 def test_the_full_set_fails_when_one_job_did_not_succeed(job: str, result: str):
     proc = _run("full", "true", FULL | {job: result})
     assert proc.returncode == 1
