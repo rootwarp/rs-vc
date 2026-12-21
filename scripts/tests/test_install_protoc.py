@@ -34,6 +34,7 @@ PROTOC_JOBS = {
     ("ci.yml", "trace-e2e"),
     ("ci.yml", "root-tests"),
     ("ci.yml", "kurtosis-units"),
+    ("ci.yml", "exit8"),
     ("ci.yml", "vc-bn-e2e"),
     ("ci.yml", "bn-check"),
     ("ci.yml", "fuzz-build"),

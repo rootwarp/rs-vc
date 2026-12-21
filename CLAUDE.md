@@ -119,11 +119,12 @@ bash ops/collector/tests/collector-unit.test.sh
 bash ops/tests/early-exit-guard.test.sh
 bash testing/kurtosis/tests/check-devnet.test.sh
 bash testing/kurtosis/tests/run-pair.test.sh
+bash testing/kurtosis/tests/exit8.test.sh
 bash scripts/check-kurtosis-pins.sh
 ETHSWARM_REQUIRE_SYSTEMD_ANALYZE=1 bash crates/bn/cl-node/tests/units-verify.test.sh
 ```
 
-The scripts job runs the first five. The `kurtosis-units` job runs the pin check and the units-verify script. `docs/devnet-testbed.md` is the validator-client Electra testbed (`scripts/devnet/`). `ops/` and `testing/kurtosis/` stay separate from it.
+The scripts job runs the first six. The `kurtosis-units` job runs the pin check and the units-verify script. `docs/devnet-testbed.md` is the validator-client Electra testbed (`scripts/devnet/`). `ops/` and `testing/kurtosis/` stay separate from it.
 
 ### IPC benchmark (`bench/verify-ipc`)
 
