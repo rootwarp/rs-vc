@@ -11,6 +11,12 @@
 //! of a signature of a slashing. They never select the SSZ schema. That is the fork of the digest
 //! that the message came under, which the caller decodes by before it calls this module.
 //!
+//! The domain of a slashing has the fork version of the epoch of the signed message. That version
+//! comes from the fork schedule of the config, not from `state.fork` of the head. The head can be
+//! from before a fork, and the slashing can be from an epoch after it. `get_domain` on that head
+//! then has no version of the later fork. If the schedule has no fork for the epoch, the answer is
+//! IGNORE ([`IgnoreReason::NoForkVersion`]).
+//!
 //! The domain of an exit has the fork version of Capella for each epoch (EIP-7044).
 //!
 //! # The cost before the signature check
@@ -30,20 +36,29 @@
 //!   list proves the attestation invalid on each state, so no node that follows the spec forwards it.
 //! - A store without its head state ([`IgnoreReason::NoHeadState`]) proves nothing against the
 //!   message: IGNORE.
+//! - A slashing whose epoch has no fork in the schedule is IGNORE
+//!   ([`IgnoreReason::NoForkVersion`]). The schedule cannot give the domain, and the head state
+//!   does not prove the signature invalid.
 
 use crate::payload_attestation::MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS;
 use crate::seen::{Seen, SeenKey};
 use crate::verdict::{Failure, IgnoreReason, RejectReason, Verdict};
 use crate::StoreView;
-use consensus_types::common::{ProposerSlashing, SignedVoluntaryExit};
-use consensus_types::gloas::AttesterSlashing;
-use consensus_types::primitives::{Epoch, ValidatorIndex, Version, FAR_FUTURE_EPOCH};
-use state_transition::accessors::{get_current_epoch, is_active_validator};
-use state_transition::per_block::slashings::{check_attester_slashing, is_slashable_validator};
-use state_transition::signatures::{
-    attester_slashing_signature_sets, proposer_slashing_signature_sets,
-    voluntary_exit_signature_set,
+use consensus_types::common::{ProposerSlashing, SignedBeaconBlockHeader, SignedVoluntaryExit};
+use consensus_types::gloas::{AttesterSlashing, IndexedAttestation};
+use consensus_types::primitives::{
+    Domain, DomainType, Epoch, Root, ValidatorIndex, Version, FAR_FUTURE_EPOCH,
 };
+use consensus_types::signing::{
+    compute_domain, compute_signing_root, SignatureSet, SignerRef, DOMAIN_BEACON_ATTESTER,
+    DOMAIN_BEACON_PROPOSER,
+};
+use consensus_types::ForkSchedule;
+use state_transition::accessors::{get_current_epoch, is_active_validator};
+use state_transition::per_block::slashings::{
+    check_attester_slashing, check_proposer_slashing, is_slashable_validator,
+};
+use state_transition::signatures::voluntary_exit_signature_set;
 use state_transition::{Preset, StfError};
 
 /// `validate_voluntary_exit_gossip` (`deneb/p2p-interface.md` L529-581) up to its signature check.
@@ -113,10 +128,14 @@ where
 
 /// `validate_proposer_slashing_gossip` (`phase0/p2p-interface.md` L882-932) up to its signature
 /// checks, as [`validate_voluntary_exit_gossip`].
+///
+/// Each header uses the proposer domain of the epoch of its slot. `schedule` gives the fork
+/// version of that epoch.
 pub fn validate_proposer_slashing_gossip<E, S>(
     seen: &Seen,
     store: &S,
     proposer_slashing: &ProposerSlashing,
+    schedule: &ForkSchedule,
 ) -> Verdict
 where
     E: Preset,
@@ -131,9 +150,26 @@ where
         let state = store.head_state().ok_or(IgnoreReason::NoHeadState)?;
         // [REJECT] The slots and the proposers match, the headers differ, the index is valid and
         // the proposer is slashable. Then the sets of [REJECT] The signatures are valid.
-        let sets = proposer_slashing_signature_sets(state, proposer_slashing).map_err(failure)?;
+        let proposer_index = check_proposer_slashing(state, proposer_slashing).map_err(failure)?;
+        let set = |header: &SignedBeaconBlockHeader| -> Result<SignatureSet, Failure> {
+            let epoch = E::epoch_at_slot(header.message.slot);
+            let domain = domain_at(
+                schedule,
+                DOMAIN_BEACON_PROPOSER,
+                epoch,
+                state.genesis_validators_root,
+            )?;
+            Ok(SignatureSet::single(
+                SignerRef::Validator(proposer_index),
+                compute_signing_root(&header.message, domain),
+                header.signature,
+            ))
+        };
         Ok(Verdict::Pending {
-            bls_sets: sets.into(),
+            bls_sets: vec![
+                set(&proposer_slashing.signed_header_1)?,
+                set(&proposer_slashing.signed_header_2)?,
+            ],
             seen_key: SeenKey::proposer_slashing(index),
         })
     };
@@ -143,10 +179,14 @@ where
 /// `validate_attester_slashing_gossip` (`phase0/p2p-interface.md` L941-995) up to its signature
 /// checks, as [`validate_voluntary_exit_gossip`]. The key has each validator that is in both
 /// attestations, also one that is not slashable, as the spec marks them.
+///
+/// Each attestation uses the attester domain of its target epoch. `schedule` gives the fork
+/// version of that epoch.
 pub fn validate_attester_slashing_gossip<E, S>(
     seen: &Seen,
     store: &S,
     attester_slashing: &AttesterSlashing<E>,
+    schedule: &ForkSchedule,
 ) -> Verdict
 where
     E: Preset,
@@ -178,13 +218,55 @@ where
             return Err(failure(StfError::NoValidatorSlashed));
         }
         // [REJECT] The signature of each attestation is valid
-        let sets = attester_slashing_signature_sets(state, attester_slashing).map_err(failure)?;
+        let set = |attestation: &IndexedAttestation<E>| -> Result<SignatureSet, Failure> {
+            let domain = domain_at(
+                schedule,
+                DOMAIN_BEACON_ATTESTER,
+                attestation.data.target.epoch,
+                state.genesis_validators_root,
+            )?;
+            let signers = attestation
+                .attesting_indices
+                .iter()
+                .map(|&index| SignerRef::Validator(index))
+                .collect();
+            SignatureSet::aggregate(
+                signers,
+                compute_signing_root(&attestation.data, domain),
+                attestation.signature,
+            )
+            .map_err(|_| failure(StfError::InvalidIndexedAttestation))
+        };
         Ok(Verdict::Pending {
-            bls_sets: sets.into(),
+            bls_sets: vec![
+                set(&attester_slashing.attestation_1)?,
+                set(&attester_slashing.attestation_2)?,
+            ],
             seen_key: SeenKey::attester_slashing(slashable_indices),
         })
     };
     check().unwrap_or_else(Verdict::from)
+}
+
+/// The domain of `domain_type` at `epoch`. The fork version comes from `schedule`.
+///
+/// # Errors
+///
+/// [`IgnoreReason::NoForkVersion`] if `schedule` has no fork at `epoch`.
+fn domain_at(
+    schedule: &ForkSchedule,
+    domain_type: DomainType,
+    epoch: Epoch,
+    genesis_validators_root: Root,
+) -> Result<Domain, Failure> {
+    let fork = schedule
+        .fork_at(epoch)
+        .ok_or(IgnoreReason::NoForkVersion(epoch))?;
+    Ok(compute_domain(
+        domain_type,
+        schedule.fork_version(fork),
+        genesis_validators_root,
+    ))
 }
 
 /// The verdict of a failed check: REJECT only if it proves the operation invalid.
@@ -246,8 +328,8 @@ mod tests {
         compute_domain, compute_signing_root, SignatureSet, SignerRef, DOMAIN_BEACON_ATTESTER,
         DOMAIN_BEACON_PROPOSER, DOMAIN_VOLUNTARY_EXIT,
     };
-    use consensus_types::{EthSpec, Minimal};
-    use state_transition::accessors::get_domain;
+    use consensus_types::{EthSpec, ForkSchedule, Minimal};
+    use network_config::ScheduledFork;
     use state_transition::testing::genesis_state;
     use state_transition::BackendError;
     use std::num::NonZeroU64;
@@ -263,8 +345,42 @@ mod tests {
     /// The epoch of the head state: the first one in which a genesis validator can exit.
     const EPOCH: Epoch = PERIOD;
     const CAPELLA: Version = [3, 0, 0, 1];
+    /// The fork version of each epoch before [`EPOCH`].
+    const BEFORE_FORK: Version = [7; 4];
+    /// The fork version of each epoch from [`EPOCH`] on.
+    const AFTER_FORK: Version = [8; 4];
     /// The size of the registry.
     const VALIDATORS: u64 = 64;
+
+    /// Fulu from epoch 0 with [`BEFORE_FORK`], and Gloas from [`EPOCH`] with [`AFTER_FORK`].
+    fn schedule() -> ForkSchedule {
+        ForkSchedule::new(
+            ScheduledFork {
+                version: BEFORE_FORK,
+                epoch: 0,
+            },
+            ScheduledFork {
+                version: AFTER_FORK,
+                epoch: EPOCH,
+            },
+        )
+        .expect("Gloas is not before Fulu")
+    }
+
+    /// A schedule whose first fork is [`EPOCH`], so epoch 0 has no fork.
+    fn schedule_from_epoch() -> ForkSchedule {
+        ForkSchedule::new(
+            ScheduledFork {
+                version: BEFORE_FORK,
+                epoch: EPOCH,
+            },
+            ScheduledFork {
+                version: AFTER_FORK,
+                epoch: EPOCH,
+            },
+        )
+        .expect("Gloas is not before Fulu")
+    }
 
     /// A store with a head state only: an operation reads nothing else.
     struct Head(Option<BeaconState<E>>);
@@ -316,6 +432,17 @@ mod tests {
             Self(Some(state))
         }
 
+        /// The head state in the last slot of the epoch before [`EPOCH`]. Its `fork` has only
+        /// the version of the fork before [`EPOCH`].
+        fn before_fork() -> Self {
+            let mut state = genesis_state::<E>(&[32_000_000_000; VALIDATORS as usize]);
+            state.slot = E::start_slot_at_epoch(EPOCH) - 1;
+            state.fork.previous_version = [7; 4];
+            state.fork.current_version = [7; 4];
+            state.fork.epoch = 0;
+            Self(Some(state))
+        }
+
         fn state(&self) -> &BeaconState<E> {
             self.0.as_ref().unwrap()
         }
@@ -337,8 +464,12 @@ mod tests {
                 Op::Exit(exit) => {
                     validate_voluntary_exit_gossip(seen, self, exit, time_ms, CAPELLA)
                 }
-                Op::Proposer(slashing) => validate_proposer_slashing_gossip(seen, self, slashing),
-                Op::Attester(slashing) => validate_attester_slashing_gossip(seen, self, slashing),
+                Op::Proposer(slashing) => {
+                    validate_proposer_slashing_gossip(seen, self, slashing, &schedule())
+                }
+                Op::Attester(slashing) => {
+                    validate_attester_slashing_gossip(seen, self, slashing, &schedule())
+                }
             }
         }
 
@@ -375,11 +506,11 @@ mod tests {
         })
     }
 
-    /// Two headers of slot 3 by `proposer_index`, with the signatures `[1; 96]` and `[2; 96]`.
-    fn headers(proposer_index: ValidatorIndex) -> ProposerSlashing {
+    /// Two headers of `slot` by `proposer_index`, with the signatures `[1; 96]` and `[2; 96]`.
+    fn headers_at(proposer_index: ValidatorIndex, slot: Slot) -> ProposerSlashing {
         let header = |n: u8| SignedBeaconBlockHeader {
             message: BeaconBlockHeader {
-                slot: 3,
+                slot,
                 proposer_index,
                 parent_root: Root::ZERO,
                 state_root: Root::ZERO,
@@ -393,17 +524,26 @@ mod tests {
         }
     }
 
-    /// A double vote of target epoch 1: `first` and `second` attest to two blocks, with the
+    /// Two headers of slot 3 by `proposer_index`, with the signatures `[1; 96]` and `[2; 96]`.
+    fn headers(proposer_index: ValidatorIndex) -> ProposerSlashing {
+        headers_at(proposer_index, 3)
+    }
+
+    /// A double vote of `target_epoch`: `first` and `second` attest to two blocks, with the
     /// signatures `[1; 96]` and `[2; 96]`.
-    fn votes(first: &[ValidatorIndex], second: &[ValidatorIndex]) -> AttesterSlashing<E> {
+    fn votes_at(
+        first: &[ValidatorIndex],
+        second: &[ValidatorIndex],
+        target_epoch: Epoch,
+    ) -> AttesterSlashing<E> {
         let vote = |indices: &[ValidatorIndex], n: u8| IndexedAttestation {
             attesting_indices: indices.to_vec().try_into().unwrap(),
             data: AttestationData {
-                slot: E::start_slot_at_epoch(1),
+                slot: E::start_slot_at_epoch(target_epoch),
                 index: 0,
                 beacon_block_root: Root::repeat_byte(n),
-                source: checkpoint(0),
-                target: checkpoint(1),
+                source: checkpoint(target_epoch.saturating_sub(1)),
+                target: checkpoint(target_epoch),
             },
             signature: [n; 96],
         };
@@ -411,6 +551,12 @@ mod tests {
             attestation_1: vote(first, 1),
             attestation_2: vote(second, 2),
         }
+    }
+
+    /// A double vote of target epoch 1: `first` and `second` attest to two blocks, with the
+    /// signatures `[1; 96]` and `[2; 96]`.
+    fn votes(first: &[ValidatorIndex], second: &[ValidatorIndex]) -> AttesterSlashing<E> {
+        votes_at(first, second, 1)
     }
 
     fn checkpoint(epoch: Epoch) -> Checkpoint {
@@ -783,7 +929,11 @@ mod tests {
         let Op::Proposer(slashing) = &proposer else {
             panic!()
         };
-        let domain = get_domain(state, DOMAIN_BEACON_PROPOSER, Some(0));
+        let domain = compute_domain(
+            DOMAIN_BEACON_PROPOSER,
+            BEFORE_FORK,
+            state.genesis_validators_root,
+        );
         let set = |header: &SignedBeaconBlockHeader| {
             let root = compute_signing_root(&header.message, domain);
             SignatureSet::single(signer(5), root, header.signature)
@@ -799,7 +949,11 @@ mod tests {
         let Op::Attester(slashing) = &attester else {
             panic!()
         };
-        let domain = get_domain(state, DOMAIN_BEACON_ATTESTER, Some(1));
+        let domain = compute_domain(
+            DOMAIN_BEACON_ATTESTER,
+            BEFORE_FORK,
+            state.genesis_validators_root,
+        );
         let set = |attestation: &IndexedAttestation<E>, indices: [u64; 2]| {
             let root = compute_signing_root(&attestation.data, domain);
             let signers = indices.map(signer).to_vec();
@@ -866,5 +1020,158 @@ mod tests {
         for op in valid() {
             head.accept(&mut seen, &op);
         }
+    }
+
+    /// The domain of a slashing is the fork of the epoch of the signed message. A head before
+    /// the fork has no version of the later fork, so `get_domain` on that head is the wrong
+    /// domain. The sets must still use the later fork. A valid slashing is then not REJECT.
+    #[test]
+    fn a_slashing_after_the_fork_uses_the_domain_of_its_epoch() {
+        let after = Head::new();
+        let before = Head::before_fork();
+        let proposer = Op::Proposer(headers_at(5, E::start_slot_at_epoch(EPOCH)));
+        let attester = Op::Attester(votes_at(&[2, 5], &[5, 7], EPOCH));
+        let signer = SignerRef::Validator;
+
+        for head in [&before, &after] {
+            let state = head.state();
+            let gvr = state.genesis_validators_root;
+            let (sets, _) = head.pending(&Seen::default(), &proposer);
+            let Op::Proposer(slashing) = &proposer else {
+                panic!("the proposer slashing is missing");
+            };
+            let domain = compute_domain(DOMAIN_BEACON_PROPOSER, AFTER_FORK, gvr);
+            let set = |header: &SignedBeaconBlockHeader| {
+                let root = compute_signing_root(&header.message, domain);
+                SignatureSet::single(signer(5), root, header.signature)
+            };
+            assert_eq!(
+                sets,
+                [
+                    set(&slashing.signed_header_1),
+                    set(&slashing.signed_header_2)
+                ],
+                "The domain of the proposer slashing must be the fork of the header epoch."
+            );
+
+            let (sets, _) = head.pending(&Seen::default(), &attester);
+            let Op::Attester(slashing) = &attester else {
+                panic!("the attester slashing is missing");
+            };
+            let domain = compute_domain(DOMAIN_BEACON_ATTESTER, AFTER_FORK, gvr);
+            let set = |attestation: &IndexedAttestation<E>, indices: [u64; 2]| {
+                let root = compute_signing_root(&attestation.data, domain);
+                let signers = indices.map(signer).to_vec();
+                SignatureSet::aggregate(signers, root, attestation.signature).unwrap()
+            };
+            assert_eq!(
+                sets,
+                [
+                    set(&slashing.attestation_1, [2, 5]),
+                    set(&slashing.attestation_2, [5, 7])
+                ],
+                "The domain of the attester slashing must be the fork of the target epoch."
+            );
+
+            let mut seen = Seen::default();
+            let (_, key) = head.pending(&seen, &attester);
+            assert_eq!(
+                seen.resolve(key, Ok(true)),
+                Verdict::Accept,
+                "A valid attester slashing after the fork must not be REJECT."
+            );
+            let mut seen = Seen::default();
+            let (_, key) = head.pending(&seen, &proposer);
+            assert_eq!(
+                seen.resolve(key, Ok(true)),
+                Verdict::Accept,
+                "A valid proposer slashing after the fork must not be REJECT."
+            );
+        }
+    }
+
+    /// A slashing of an epoch before the fork uses the version of that earlier fork.
+    /// The head can be before the fork or after it.
+    #[test]
+    fn a_slashing_before_the_fork_uses_the_domain_of_its_epoch() {
+        let after = Head::new();
+        let before = Head::before_fork();
+        let proposer = Op::Proposer(headers(5));
+        let attester = Op::Attester(votes(&[2, 5], &[5, 7]));
+        let signer = SignerRef::Validator;
+
+        for head in [&before, &after] {
+            let gvr = head.state().genesis_validators_root;
+            let (sets, _) = head.pending(&Seen::default(), &proposer);
+            let Op::Proposer(slashing) = &proposer else {
+                panic!("the proposer slashing is missing");
+            };
+            let domain = compute_domain(DOMAIN_BEACON_PROPOSER, BEFORE_FORK, gvr);
+            let set = |header: &SignedBeaconBlockHeader| {
+                let root = compute_signing_root(&header.message, domain);
+                SignatureSet::single(signer(5), root, header.signature)
+            };
+            assert_eq!(
+                sets,
+                [
+                    set(&slashing.signed_header_1),
+                    set(&slashing.signed_header_2)
+                ],
+                "The domain of the proposer slashing must be the fork of the header epoch."
+            );
+
+            let (sets, _) = head.pending(&Seen::default(), &attester);
+            let Op::Attester(slashing) = &attester else {
+                panic!("the attester slashing is missing");
+            };
+            let domain = compute_domain(DOMAIN_BEACON_ATTESTER, BEFORE_FORK, gvr);
+            let set = |attestation: &IndexedAttestation<E>, indices: [u64; 2]| {
+                let root = compute_signing_root(&attestation.data, domain);
+                let signers = indices.map(signer).to_vec();
+                SignatureSet::aggregate(signers, root, attestation.signature).unwrap()
+            };
+            assert_eq!(
+                sets,
+                [
+                    set(&slashing.attestation_1, [2, 5]),
+                    set(&slashing.attestation_2, [5, 7])
+                ],
+                "The domain of the attester slashing must be the fork of the target epoch."
+            );
+        }
+    }
+
+    /// A signature that is invalid under the domain of the message epoch stays REJECT.
+    #[test]
+    fn an_invalid_signature_under_the_correct_domain_is_reject() {
+        let head = Head::before_fork();
+        let op = Op::Proposer(headers_at(5, E::start_slot_at_epoch(EPOCH)));
+        let mut seen = Seen::default();
+        let (_, key) = head.pending(&seen, &op);
+        assert_eq!(
+            seen.resolve(key, Ok(false)),
+            Verdict::Reject(RejectReason::InvalidSignature),
+            "An invalid signature under the correct domain must stay REJECT."
+        );
+        assert_eq!(seen, Seen::default());
+    }
+
+    /// If the schedule has no fork for the epoch of the message, the slashing is IGNORE.
+    #[test]
+    fn a_slashing_with_no_fork_in_the_schedule_is_ignore() {
+        let head = Head::new();
+        let schedule = schedule_from_epoch();
+        let proposer = headers(5);
+        let attester = votes(&[2, 5], &[5, 7]);
+        assert_eq!(
+            validate_proposer_slashing_gossip(&Seen::default(), &head, &proposer, &schedule),
+            ignore(IgnoreReason::NoForkVersion(0)),
+            "A proposer slashing with no fork at its epoch must be IGNORE."
+        );
+        assert_eq!(
+            validate_attester_slashing_gossip(&Seen::default(), &head, &attester, &schedule),
+            ignore(IgnoreReason::NoForkVersion(1)),
+            "An attester slashing with no fork at its target epoch must be IGNORE."
+        );
     }
 }

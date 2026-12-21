@@ -185,6 +185,9 @@ pub enum IgnoreReason {
     ExitAlreadyInitiated(ValidatorIndex),
     /// A valid proposer slashing of this proposer is already seen.
     ProposerSlashingAlreadySeen(ValidatorIndex),
+    /// The fork schedule has no fork at this epoch, so the domain of the signature is unknown.
+    /// Not a proof against the message.
+    NoForkVersion(Epoch),
     /// Each validator that is in both attestations of the attester slashing is already seen in a
     /// valid one, or no validator is in both.
     AttesterSlashingAlreadySeen,

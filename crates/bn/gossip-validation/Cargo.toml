@@ -31,6 +31,8 @@ state-transition = { workspace = true, features = ["testing"] }
 crypto-kzg = { workspace = true }
 # The spec fixtures are `.ssz_snappy`.
 snap = { workspace = true }
+# Builds a fork schedule for the slashing-domain tests.
+network-config = { workspace = true }
 
 [[bench]]
 name = "aggregates"
