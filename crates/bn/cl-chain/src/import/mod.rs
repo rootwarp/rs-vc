@@ -71,6 +71,7 @@ pub mod backfill;
 mod base;
 pub mod block;
 pub mod bootstrap;
+pub mod columns;
 pub mod install;
 pub mod service;
 pub mod store;

@@ -160,6 +160,8 @@ async fn run(
         },
         progress,
         start_backfill: Arc::default(),
+        node_id: None,
+        custody_group_count: 4,
     };
     let running = tokio::spawn(sync.run::<Minimal>());
     let synced = |report: &Report| {

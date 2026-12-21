@@ -156,6 +156,8 @@ async fn run_at<F: Future<Output = Report>>(
         },
         progress,
         start_backfill: Arc::default(),
+        node_id: None,
+        custody_group_count: 4,
     };
     tokio::select! {
         report = until(reports.clone()) => report,

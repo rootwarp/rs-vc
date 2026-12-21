@@ -9,6 +9,8 @@ use std::ops::Range;
 /// `MAX_REQUEST_DATA_COLUMN_SIDECARS` (`fulu/p2p-interface.md`).
 pub(crate) const MAX_REQUEST_DATA_COLUMN_SIDECARS: u64 = 16_384;
 
+pub(crate) const MAX_BACKFILL_SIDECARS: u64 = 256;
+
 /// One `DataColumnSidecarsByRange` request: slots `start_slot .. start_slot + count`, each for
 /// every custody index in `columns`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,7 +39,8 @@ pub(crate) fn batches(
     if width == 0 || through < checkpoint {
         return Vec::new();
     }
-    let max_slots = MAX_REQUEST_DATA_COLUMN_SIDECARS / width;
+    let cap = MAX_REQUEST_DATA_COLUMN_SIDECARS.min(MAX_BACKFILL_SIDECARS);
+    let max_slots = cap / width;
     if max_slots == 0 {
         return Vec::new();
     }

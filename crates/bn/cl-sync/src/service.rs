@@ -27,6 +27,7 @@
 //! p2p_uid = 991                           # UID of ethswarm-p2p
 //! ws_checkpoint = "0x<64 hex digits>:<epoch>"
 //! checkpoint_config = "/etc/ethswarm/anchor-fetch.toml"
+//! node_id = "0x<64 hex digits>"           # optional: custody-column backfill
 //! ```
 //!
 //! - **The ACL** must be exactly [`sync_acl`]. A config that leaves out a method, or names another
@@ -240,6 +241,8 @@ pub async fn serve(service: Service, mut hooks: Hooks) -> Result<(), RuntimeErro
         waits: Waits::default(),
         progress: progress.clone(),
         start_backfill: Arc::clone(&start_backfill),
+        node_id: settings.node_id,
+        custody_group_count: settings.custody_group_count,
     };
     let server = SyncServer::new(reports, start_backfill);
     let ready = Arc::new(Notify::new());

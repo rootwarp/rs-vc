@@ -37,6 +37,7 @@ pub(crate) struct Answer {
     pub(crate) columns: Vec<Envelope>,
     pub(crate) invalid: bool,
     pub(crate) dropped: bool,
+    pub(crate) overloaded: bool,
     pub(crate) fault: Option<&'static str>,
 }
 
@@ -62,10 +63,14 @@ pub(crate) enum Imported {
 pub(crate) struct Services<T> {
     link: Link,
     p2p: NetworkServiceClient<T>,
-    verify_tx: mpsc::Sender<VerifyKzgRequest>,
-    verify_in: Inbound<tonic::Streaming<VerifyKzgResponse>>,
-    verify_out: Outstanding,
+    verify: Option<VerifyStream>,
     imports: ImportStream,
+}
+
+struct VerifyStream {
+    tx: mpsc::Sender<VerifyKzgRequest>,
+    inbound: Inbound<tonic::Streaming<VerifyKzgResponse>>,
+    outstanding: Outstanding,
 }
 
 impl<T> Services<T>
@@ -76,17 +81,33 @@ where
     <T::ResponseBody as Body>::Error: Into<StdError> + Send,
 {
     pub(crate) async fn connect(transport: T, link: &Link) -> Result<Self, Error> {
-        let p2p = NetworkServiceClient::new(transport.clone())
+        Self::open(transport.clone(), transport, link, true).await
+    }
+
+    /// cl-p2p and cl-chain on their own sockets. cl-chain checks KZG, so this path skips `VerifyKzg`.
+    pub(crate) async fn connect_split(chain: T, p2p: T, link: &Link) -> Result<Self, Error> {
+        Self::open(chain, p2p, link, false).await
+    }
+
+    async fn open(chain: T, p2p: T, link: &Link, verify: bool) -> Result<Self, Error> {
+        let p2p = NetworkServiceClient::new(p2p)
             .max_decoding_message_size(P2P_MESSAGE_BYTES)
             .max_encoding_message_size(P2P_MESSAGE_BYTES);
-        let (verify_tx, verify_in, verify_out) = open_verify(transport.clone(), link).await?;
-        let imports = ImportStream::open(transport, link).await;
+        let verify = if verify {
+            let (tx, inbound, outstanding) = open_verify(chain.clone(), link).await?;
+            Some(VerifyStream {
+                tx,
+                inbound,
+                outstanding,
+            })
+        } else {
+            None
+        };
+        let imports = ImportStream::open(chain, link).await;
         Ok(Self {
             link: link.clone(),
             p2p,
-            verify_tx,
-            verify_in,
-            verify_out,
+            verify,
             imports: imports.map_err(|err| call("cl-chain", err))?,
         })
     }
@@ -169,15 +190,19 @@ where
                         ));
                     }
                     let code = ErrorCode::try_from(why.code).unwrap_or(ErrorCode::Unspecified);
-                    if code == ErrorCode::Invalid {
+                    if code == ErrorCode::Invalid || code == ErrorCode::Overloaded {
                         return Ok(Answer {
                             columns: Vec::new(),
-                            invalid: true,
+                            invalid: code == ErrorCode::Invalid,
                             dropped: false,
+                            overloaded: code == ErrorCode::Overloaded,
                             fault: None,
                         });
                     }
-                    break;
+                    if code == ErrorCode::ResourceUnavailable {
+                        break;
+                    }
+                    return Err(call("cl-p2p", ContractError::from(why)));
                 }
                 None => {
                     return Err(call(
@@ -191,6 +216,7 @@ where
             columns,
             invalid: false,
             dropped,
+            overloaded: false,
             fault,
         })
     }
@@ -199,8 +225,11 @@ where
         &mut self,
         cells: Vec<verify::KzgCellProof>,
     ) -> Result<Verdict, Error> {
-        let (_tag, body) = self
-            .verify_out
+        let Some(verify) = self.verify.as_mut() else {
+            return Ok(Verdict::Valid);
+        };
+        let (_tag, body) = verify
+            .outstanding
             .issue(|tag| {
                 let body = VerifyKzgRequestBody {
                     request_id: tag.request_id,
@@ -212,19 +241,21 @@ where
                 (body, hashes)
             })
             .map_err(|err| call("cl-verify", err))?;
-        self.verify_tx
+        verify
+            .tx
             .send(VerifyKzgRequest::body(body))
             .await
             .map_err(|_| call("cl-verify", gone("cl-verify")))?;
-        let Some(response) = self
-            .verify_in
+        let Some(response) = verify
+            .inbound
             .body()
             .await
             .map_err(|err| call("cl-verify", err))?
         else {
             return Err(call("cl-verify", gone("cl-verify")));
         };
-        self.verify_out
+        verify
+            .outstanding
             .settle_body(&response)
             .map_err(|err| call("cl-verify", fence(err)))?;
         verdict(response.status).map_err(|err| call("cl-verify", err))

@@ -59,10 +59,10 @@
 //!
 //! # Not served yet
 //!
-//! A batch with `data_columns` (no column import of cl-chain takes them), and one with `backfill`
-//! until [`ImportServer::with_backfill`], gets `ERROR_CODE_RESOURCE_UNAVAILABLE`, and nothing of it is
-//! imported. `Bootstrap` is a
-//! stub. `BootstrapStream` is one too, until [`ImportServer::with_anchor_install`]
+//! A batch with `data_columns` and `backfill` unset, and one with `backfill` until
+//! [`ImportServer::with_backfill`], gets `ERROR_CODE_RESOURCE_UNAVAILABLE`, and nothing of it is
+//! imported. A column batch without [`ImportServer::with_column_import`] gets the same answer.
+//! `Bootstrap` is a stub. `BootstrapStream` is one too, until [`ImportServer::with_anchor_install`]
 //! ([`crate::import::bootstrap`]), and so is `GetChainStatus` until [`ImportServer::with_status`].
 
 use crate::core::publish::ChainViews;
@@ -73,6 +73,7 @@ use crate::fetch::ParentHandle;
 use crate::gossip::server::{stopped, stopping};
 use crate::import::backfill::{Backfill, BackfillError};
 use crate::import::bootstrap::{BootstrapServer, InstallAnchor};
+use crate::import::columns::{ColumnError, ColumnImport};
 use crate::query::{last_view, sync_status};
 use consensus_types::caps::ObjectKind;
 use consensus_types::codec::{decode, DecodeError, Object};
@@ -92,6 +93,8 @@ use pb::import_failed_item::Item;
 use pb::import_service_server::{ImportService, ImportServiceServer};
 use state_transition::Preset;
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
@@ -101,6 +104,8 @@ use tree_hash::TreeHash;
 /// The most blocks of a batch, and the most payload envelopes: `MAX_REQUEST_BLOCKS_DENEB`, the
 /// most blocks of one req/resp answer.
 pub const MAX_BATCH_BLOCKS: usize = 128;
+
+pub const MAX_BATCH_COLUMNS: usize = 16_384;
 
 /// The most bytes of `ImportBatchRequestBody.batch_id`.
 const MAX_BATCH_ID_BYTES: usize = 32;
@@ -145,6 +150,7 @@ impl<E: Preset> ImportServer<E> {
                 columns: None,
                 parents: None,
                 backfill: None,
+                columns_import: None,
                 place: None,
                 decoding: Arc::new(Semaphore::new(1)),
             },
@@ -212,6 +218,15 @@ impl<E: Preset> ImportServer<E> {
     #[must_use]
     pub fn with_backfill(mut self, backfill: Backfill<E>) -> Self {
         self.importer.backfill = Some(Arc::new(backfill));
+        self
+    }
+
+    #[must_use]
+    pub fn with_column_import<V>(mut self, import: ColumnImport<E, V>) -> Self
+    where
+        V: crate::verify::client::KzgVerifier + 'static,
+    {
+        self.importer.columns_import = Some(Arc::new(import));
         self
     }
 
@@ -334,6 +349,22 @@ fn no_verdict(why: impl Into<String>) -> Failure {
     }
 }
 
+type ImportFut<'a> = Pin<Box<dyn Future<Output = Result<(), ColumnError>> + Send + 'a>>;
+
+trait ColumnImporting: Send + Sync {
+    fn import(&self, wires: Vec<ethswarm_proto::common::Envelope>) -> ImportFut<'_>;
+}
+
+impl<E, V> ColumnImporting for ColumnImport<E, V>
+where
+    E: Preset,
+    V: crate::verify::client::KzgVerifier + 'static,
+{
+    fn import(&self, wires: Vec<ethswarm_proto::common::Envelope>) -> ImportFut<'_> {
+        Box::pin(async move { ColumnImport::import(self, wires).await })
+    }
+}
+
 /// What serves the batches of a stream.
 struct Importer<E: Preset> {
     link: Link,
@@ -344,6 +375,8 @@ struct Importer<E: Preset> {
     parents: Option<ParentHandle>,
     /// `None` until [`ImportServer::with_backfill`].
     backfill: Option<Arc<Backfill<E>>>,
+    /// `None` until [`ImportServer::with_column_import`].
+    columns_import: Option<Arc<dyn ColumnImporting>>,
     /// The place of the stream that this one serves. A check of a backfill holds it too: it goes on
     /// with its batch after the stream is closed.
     place: Option<Arc<OwnedSemaphorePermit>>,
@@ -359,6 +392,7 @@ impl<E: Preset> Clone for Importer<E> {
             columns: self.columns.clone(),
             parents: self.parents.clone(),
             backfill: self.backfill.clone(),
+            columns_import: self.columns_import.clone(),
             place: self.place.clone(),
             decoding: Arc::clone(&self.decoding),
         }
@@ -442,6 +476,9 @@ impl<E: Preset> Importer<E> {
         imported: &mut u64,
     ) -> Result<(), Failure> {
         if batch.backfill {
+            if !batch.data_columns.is_empty() {
+                return self.import_columns(batch, dropped).await;
+            }
             return self.import_backfill(batch, dropped, imported).await;
         }
         if !batch.data_columns.is_empty() {
@@ -488,7 +525,7 @@ impl<E: Preset> Importer<E> {
         let Some(backfill) = &self.backfill else {
             return Err(no_verdict("no backfill import here"));
         };
-        if !batch.payload_envelopes.is_empty() || !batch.data_columns.is_empty() {
+        if !batch.payload_envelopes.is_empty() {
             return Err(no_verdict("a backfill batch has blocks only"));
         }
         let mut blocks = Vec::with_capacity(batch.blocks.len());
@@ -504,6 +541,35 @@ impl<E: Preset> Importer<E> {
         backfill.import_holding(blocks, place).await?;
         *imported = count;
         Ok(())
+    }
+
+    async fn import_columns(
+        &self,
+        batch: pb::ImportBatchRequestBody,
+        mut dropped: HashMap<usize, EnvelopeError>,
+    ) -> Result<(), Failure> {
+        if !batch.blocks.is_empty() || !batch.payload_envelopes.is_empty() {
+            return Err(
+                no_verdict("a column backfill batch has columns only").of(Item::DataColumn(0))
+            );
+        }
+        let Some(import) = &self.columns_import else {
+            return Err(no_verdict("no import of data columns yet").of(Item::DataColumn(0)));
+        };
+        let mut wires = Vec::with_capacity(batch.data_columns.len());
+        for (at, wire) in (0u32..).zip(batch.data_columns) {
+            if let Some(why) = dropped.remove(&(at as usize)) {
+                return Err(dropped_for(why).of(Item::DataColumn(at)));
+            }
+            wires.push(wire);
+        }
+        import.import(wires).await.map_err(|error| Failure {
+            item: error.at.map(Item::DataColumn),
+            needs: None,
+            root: None,
+            code: error.code,
+            why: error.why,
+        })
     }
 
     async fn import_block(
@@ -760,6 +826,12 @@ fn check_batch(batch: &pb::ImportBatchRequestBody, last_id: u64) -> Result<(), C
     if most > MAX_BATCH_BLOCKS {
         return violation(format!(
             "{most} blocks or payload envelopes, want at most {MAX_BATCH_BLOCKS}"
+        ));
+    }
+    if batch.data_columns.len() > MAX_BATCH_COLUMNS {
+        return violation(format!(
+            "{} data columns, want at most {MAX_BATCH_COLUMNS}",
+            batch.data_columns.len()
         ));
     }
     Ok(())

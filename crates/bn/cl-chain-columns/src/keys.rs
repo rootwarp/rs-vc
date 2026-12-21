@@ -29,7 +29,8 @@ pub const LINKS_TABLE: &str = store_schema::tables::COLUMN_LINKS;
 /// Small scalar values for this env: the custody record ([`CGC_KEY`], [`CGC_SET_SLOT_KEY`],
 /// [`METADATA_SEQ_KEY`], [`ADVERTISED_CGC_KEY`], [`ATTNETS_KEY`]), [`FINALIZED_SLOT_KEY`],
 /// [`RETAINED_FROM_KEY`], [`FIRST_STORED_SLOT_KEY`], [`CONTIGUOUS_FROM_KEY`],
-/// [`INCOMPLETE_SLOT_KEY`], [`COMPLETE_THROUGH_KEY`] and [`CUSTODY_COLUMNS_KEY`].
+/// [`INCOMPLETE_SLOT_KEY`], [`COMPLETE_THROUGH_KEY`], [`BACKFILL_FROM_KEY`] and
+/// [`CUSTODY_COLUMNS_KEY`].
 pub const META_TABLE: &str = store_schema::tables::META;
 /// The column store's tables, in creation order. The env holds store-schema's other tables too
 /// ([`store_schema::tables::TABLES`]).
@@ -100,6 +101,9 @@ pub const INCOMPLETE_SLOT_KEY: &[u8] = b"incomplete_slot";
 /// slot without a read of the keys at or below this slot. Absent when the bound is not known,
 /// or when the indices are not recorded.
 pub const COMPLETE_THROUGH_KEY: &[u8] = b"complete_through";
+
+/// [`META_TABLE`] key of the lowest slot a custody-complete backfill prefix reached.
+pub const BACKFILL_FROM_KEY: &[u8] = b"backfill_from";
 
 /// How a stored block ties to the stored block before it on its chain, as cl-chain learned when
 /// it stored the block (the parent roots come from the blocks the reference vouched for, through

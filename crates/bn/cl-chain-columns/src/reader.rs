@@ -11,7 +11,7 @@ use crate::{
     error::{Error, Result},
     keys::{
         block_prefix, column_key, decode_column_key, BlockLink, BlockRoot, ADVERTISED_CGC_KEY,
-        ATTNETS_KEY, BLOCK_PREFIX_LEN, CGC_KEY, CGC_SET_SLOT_KEY, COLUMNS_TABLE,
+        ATTNETS_KEY, BACKFILL_FROM_KEY, BLOCK_PREFIX_LEN, CGC_KEY, CGC_SET_SLOT_KEY, COLUMNS_TABLE,
         CONTIGUOUS_FROM_KEY, CUSTODY_COLUMNS_KEY, FINALIZED_SLOT_KEY, FIRST_STORED_SLOT_KEY,
         INCOMPLETE_SLOT_KEY, LINKS_TABLE, METADATA_SEQ_KEY, META_TABLE, RETAINED_FROM_KEY,
         ROOTS_TABLE,
@@ -320,6 +320,11 @@ impl ColumnReader {
         self.snapshot()?.contiguous_from()
     }
 
+    /// The backfill floor, in a transaction of its own.
+    pub fn backfill_from(&self) -> Result<Option<u64>> {
+        self.snapshot()?.backfill_from()
+    }
+
     /// Number of stored columns across all blocks.
     pub fn column_count(&self) -> Result<u64> {
         self.entries(COLUMNS_TABLE)
@@ -439,6 +444,11 @@ impl Snapshot<'_> {
             return after_highest_block(&self.txn);
         }
         meta_u64(&self.txn, CONTIGUOUS_FROM_KEY)
+    }
+
+    /// The backfill floor, or `None` when no complete prefix was recorded.
+    pub fn backfill_from(&self) -> Result<Option<u64>> {
+        meta_u64(&self.txn, BACKFILL_FROM_KEY)
     }
 
     /// The lowest slot in `start_slot..end_slot` of a block that a stored block is
