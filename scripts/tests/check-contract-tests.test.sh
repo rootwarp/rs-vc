@@ -51,12 +51,14 @@ STUB
 }
 
 # check <expect: pass|fail> <description> <root> [real]
+# A fixture has its own crates. The package selection of a caller is for the
+# real workspace, so a fixture case drops NEXTEST_PACKAGES.
 check() {
   local expect=$1 desc=$2 root=$3 rc=0 out
   if [[ ${4:-} == real ]]; then
     out=$(bash "$script" "$root" 2>&1) || rc=$?
   else
-    out=$(env CARGO="$root/bin/cargo" bash "$script" "$root" 2>&1) || rc=$?
+    out=$(env -u NEXTEST_PACKAGES CARGO="$root/bin/cargo" bash "$script" "$root" 2>&1) || rc=$?
   fi
   if { [[ $expect == pass ]] && ((rc == 0)); } || { [[ $expect == fail ]] && ((rc != 0)); }; then
     passed=$((passed + 1)); echo "ok   - $desc"
@@ -128,6 +130,25 @@ check fail "an empty rules file" "$root"
 root=$(fixture no-services)
 rm -r "$root/proto/ethswarm/alpha" "$root/proto/ethswarm/beta"
 check fail "no service packages" "$root"
+
+root=$(fixture shard-skip)
+out=$(env CARGO="$root/bin/cargo" NEXTEST_PACKAGES="-p cl-alpha" bash "$script" "$root" 2>&1) && rc=0 || rc=$?
+if ((rc == 0)) && grep -q 'contract suites OK: alpha' <<<"$out" && ! grep -q 'beta' <<<"$out"; then
+  passed=$((passed + 1)); echo "ok   - a package selection checks only its services"
+else
+  failed=$((failed + 1)); echo "FAIL - a package selection checks only its services (exit $rc)"; printf '%s\n' "$out" | sed 's/^/       /'
+fi
+
+root=$(fixture inherited-selection)
+saved_packages=${NEXTEST_PACKAGES-}
+NEXTEST_PACKAGES="-p cl-api -p cl-chain"
+export NEXTEST_PACKAGES
+check pass "a caller package selection does not change the fixture cases" "$root"
+if [[ -n $saved_packages ]]; then
+  NEXTEST_PACKAGES=$saved_packages
+else
+  unset NEXTEST_PACKAGES
+fi
 
 check pass "real workspace passes" "$repo" real
 

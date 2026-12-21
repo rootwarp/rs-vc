@@ -25,6 +25,7 @@ SUMMARY = ROOT / "scripts" / "coverage-summary.sh"
 SAVE_ON_DEVELOP = "${{ github.ref == 'refs/heads/develop' }}"
 NOT_CANCELLED = "${{ !cancelled() }}"
 TEST_GROUP = "${{ env.TEST_GROUP }}"
+TEST_GROUPS = ("bn-1", "bn-2", "vc")
 
 
 def _load(name: str) -> dict:
@@ -58,7 +59,7 @@ def _cache_steps() -> list:
                 if not str(step.get("uses", "")).startswith("Swatinem/rust-cache@"):
                     continue
                 key = step["with"]["shared-key"]
-                for group in ("bn", "vc") if TEST_GROUP in key else ("",):
+                for group in TEST_GROUPS if TEST_GROUP in key else ("",):
                     options = step["with"] | {"shared-key": key.replace(TEST_GROUP, group)}
                     found.append((path.name, job_id, runs_on, options))
     return found
@@ -73,7 +74,7 @@ def test_the_cache_scan_finds_the_test_job():
     assert runs_on.get(("ci.yml", "fast-tests")) == {"pull request"}
     assert runs_on.get(("replay-nightly.yml", "replay")) == {"main"}
     keys = [step[3]["shared-key"] for step in CACHE_STEPS if step[1] == "test-all-features"]
-    assert keys == ["test-bn", "test-vc"]
+    assert keys == ["test-bn-1", "test-bn-2", "test-vc"]
 
 
 def test_the_fast_tests_have_the_environment_of_the_cache_that_they_restore():
@@ -90,7 +91,14 @@ def test_the_fast_tests_have_the_environment_of_the_cache_that_they_restore():
     )
     assert fast == full
     key = next(step[3]["shared-key"] for step in CACHE_STEPS if step[1] == "fast-tests")
-    assert key == "test-bn"
+    assert key == "test-bn-1"
+    fallback = next(
+        step
+        for step in doc["jobs"]["fast-tests"]["steps"]
+        if step.get("name") == "Restore the cache of the beacon-node test job"
+    )
+    assert fallback["if"] == "steps.rust-cache.outputs.cache-hit != 'true'"
+    assert fallback["with"]["restore-keys"].strip() == "v0-rust-test-bn-Linux-x64-"
 
 
 def _saves_on(runs_on: set[str], options: dict) -> set[str]:
@@ -217,11 +225,16 @@ def test_coverage_runs_the_workspace_tests_with_default_features():
 
 
 def test_the_test_job_runs_each_part_of_the_two_groups():
-    """The two groups have each workspace crate (`test_ci_test_group.py`)."""
+    """The groups have each workspace crate (`test_ci_test_group.py`)."""
     job = _load("ci.yml")["jobs"]["test-all-features"]
     assert job["strategy"]["fail-fast"] is False
-    assert job["strategy"]["matrix"] == {"side": ["validator client", "beacon node"]}
-    group = "${{ matrix.side == 'beacon node' && 'bn' || 'vc' }}"
+    assert job["strategy"]["matrix"] == {
+        "side": ["validator client", "beacon node 1", "beacon node 2"]
+    }
+    group = (
+        "${{ matrix.side == 'validator client' && 'vc'"
+        " || matrix.side == 'beacon node 1' && 'bn-1' || 'bn-2' }}"
+    )
     assert job["env"]["TEST_GROUP"] == group
     assert not any("continue-on-error" in step for step in job["steps"])
     parts = {
@@ -234,8 +247,17 @@ def test_the_test_job_runs_each_part_of_the_two_groups():
         f"{script} tests": None,
         f"{script} doctests": None,
         f"{script} fork-transition": "${{ !cancelled() && env.TEST_GROUP == 'vc' }}",
-        f"{script} contract": "${{ !cancelled() && env.TEST_GROUP == 'bn' }}",
+        f"{script} contract": "${{ !cancelled() && startsWith(env.TEST_GROUP, 'bn-') }}",
     }
+    fallback = next(
+        step
+        for step in job["steps"]
+        if step.get("name") == "Restore the cache of the beacon-node test job"
+    )
+    assert fallback["if"] == (
+        "steps.rust-cache.outputs.cache-hit != 'true' && startsWith(env.TEST_GROUP, 'bn-')"
+    )
+    assert fallback["with"]["restore-keys"].strip() == "v0-rust-test-bn-Linux-x64-"
 
 
 def test_a_short_job_has_the_signer_dvt_gate():
@@ -275,6 +297,65 @@ PARALLEL = {
         "scripts/tests/contracts-gate.test.sh",
     },
 }
+
+
+def test_the_check_job_keeps_clippy_and_the_graph_job_keeps_the_other_gates():
+    jobs = _load("ci.yml")["jobs"]
+    check = [str(step.get("run", "")).strip() for step in jobs["check"]["steps"]]
+    graph = [str(step.get("run", "")).strip() for step in jobs["check-deps"]["steps"]]
+    assert "cargo clippy --locked --workspace --all-targets -- -D warnings" in check
+    assert "cargo clippy --locked --workspace --all-features --all-targets -- -D warnings" in check
+    assert "cargo doc --locked --workspace --no-deps --lib" not in check
+    assert "cargo doc --locked --workspace --no-deps --lib" in graph
+    assert "cargo doc --locked --workspace --all-features --no-deps --lib" in graph
+    assert "cargo --locked audit" in graph
+    assert "cargo --locked deny check advisories bans sources" in graph
+    assert "cargo --locked machete" in graph
+    assert "bash scripts/build-mdbx-chk.sh" in graph
+    keys = {
+        job_id: step["with"]["shared-key"]
+        for job_id in ("check", "check-deps")
+        for step in jobs[job_id]["steps"]
+        if str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
+    }
+    assert keys == {"check": "check", "check-deps": "check-deps"}
+    fallback = next(
+        step
+        for step in jobs["check-deps"]["steps"]
+        if step.get("name") == "Restore the cache of Check (validator client)"
+    )
+    assert fallback["if"] == "steps.rust-cache.outputs.cache-hit != 'true'"
+    assert fallback["with"]["restore-keys"].strip() == "v0-rust-check-Linux-x64-"
+
+
+def test_the_fuzz_job_builds_each_shard_and_keeps_the_lock_check():
+    job = _load("ci.yml")["jobs"]["fuzz-build"]
+    assert job["strategy"]["fail-fast"] is False
+    assert job["strategy"]["matrix"] == {"shard": [1, 2]}
+    runs = [str(step.get("run", "")).strip() for step in job["steps"]]
+    assert "bash scripts/tests/check-fuzz-lock.test.sh && bash scripts/check-fuzz-lock.sh" in runs
+    assert "bash scripts/fuzz-ci-build.sh" in runs
+    keys = [
+        step["with"]["shared-key"]
+        for step in job["steps"]
+        if str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
+    ]
+    assert keys == ["fuzz-${{ matrix.shard }}"]
+    fallback = next(
+        step
+        for step in job["steps"]
+        if step.get("name") == "Restore the cache of the fuzz job"
+    )
+    assert fallback["if"] == "steps.rust-cache.outputs.cache-hit != 'true'"
+    assert fallback["with"]["restore-keys"].strip() == "v0-rust-fuzz-Linux-x64-"
+    seed = next(step for step in job["steps"] if step.get("run") == "cargo test --locked")
+    assert seed.get("if") == "${{ matrix.shard == 1 }}"
+    gates = next(
+        step
+        for step in job["steps"]
+        if str(step.get("run", "")).startswith("bash scripts/run-parallel.sh ")
+    )
+    assert gates.get("if") == "${{ matrix.shard == 2 }}"
 
 
 @pytest.mark.parametrize("job_id", sorted(PARALLEL))
