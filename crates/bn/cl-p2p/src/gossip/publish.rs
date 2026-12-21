@@ -72,7 +72,7 @@ pub fn publish_body(
 mod tests {
     use super::*;
     use crate::gossip::config::GossipConfig;
-    use crate::gossip::{Captured, IgnoreAllEvent};
+    use crate::gossip::{Captured, Handled, IgnoreAllEvent};
     use consensus_types::caps::NetworkCaps;
     use consensus_types::Minimal;
     use futures::StreamExt as _;
@@ -110,7 +110,7 @@ mod tests {
 
     fn swarm(subnet_id: u64) -> Swarm<IgnoreAll> {
         let key = Keypair::generate_secp256k1();
-        let handler: crate::gossip::Handler = Box::new(|_: Captured| true);
+        let handler: crate::gossip::Handler = Box::new(|_: Captured| Handled::Later);
         let gossip = gossip(subnet_id).with_handler(handler);
         SwarmBuilder::with_existing_identity(key)
             .with_tokio()
