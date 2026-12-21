@@ -599,11 +599,24 @@ pub async fn serve<E: EthSpec>(
         &mut hooks.unprefixed,
         &stop,
     );
+    let cap_hits = crate::gossip::CapHits::new(E::slots_per_epoch());
+    let slot_ms = network.config().slot_duration_ms();
+    let genesis_ms = network.genesis().genesis_time.saturating_mul(1000);
+    let limiter = std::sync::Arc::new(std::sync::Mutex::new(crate::gossip::TopicLimiter::new(
+        crate::gossip::RateCaps::spec_derived::<E>(),
+        slot_ms,
+        genesis_ms,
+        &mut hooks.unprefixed,
+    )));
     let gossip = swarm::Gossip {
         topics,
         handler: Some(crate::gossip::bridge::with_prefilter(
             p2p_wire::gossip::Prefilter::<E>::new(network.config(), &network.genesis()),
-            crate::gossip::bridge::with_grace(Arc::clone(&health), handler),
+            crate::gossip::bridge::with_rate_limit(
+                limiter,
+                cap_hits.clone(),
+                crate::gossip::bridge::with_grace(Arc::clone(&health), handler),
+            ),
         )),
         thresholds: settings.score_thresholds,
     };
@@ -698,6 +711,7 @@ pub async fn serve<E: EthSpec>(
         health,
         target_peers: settings.target_peers,
         publishes: publish_rx,
+        cap_hits,
     };
     let driving = tokio::spawn(fail_on(fatal, owner.drive(candidates, subs_rx, stop)));
 
@@ -1040,6 +1054,8 @@ pub struct Owner<E: EthSpec> {
     target_peers: usize,
     /// Columns that cl-chain asks us to publish.
     publishes: mpsc::Receiver<pb::WatchPublishResponseBody>,
+    /// Peers that sent a message past a topic cap, until the penalty is applied.
+    cap_hits: crate::gossip::CapHits,
 }
 
 impl<E: EthSpec> Owner<E> {
@@ -1072,7 +1088,10 @@ impl<E: EthSpec> Owner<E> {
                         break Ok(());
                     }
                 }
-                event = self.swarm.select_next_some() => self.on_event(event),
+                event = self.swarm.select_next_some() => {
+                    self.on_event(event);
+                    self.apply_cap_penalties();
+                }
                 Some(judged) = self.verdicts.recv() => self.report(&judged),
                 Some(call) = self.calls.recv() => {
                     let SpecBehaviour {
@@ -1172,6 +1191,23 @@ impl<E: EthSpec> Owner<E> {
         }
         for peer in connected.into_iter().skip(crate::chain_link::MIN_PEERS) {
             let _ = self.swarm.disconnect_peer_id(peer);
+        }
+    }
+
+    /// Applies the application-score penalty of each peer that sent a message past a cap.
+    fn apply_cap_penalties(&mut self) {
+        let hits = self.cap_hits.drain();
+        if hits.is_empty() {
+            return;
+        }
+        let crate::behaviour::SpecBehaviour {
+            req_resp,
+            gossipsub,
+            ..
+        } = self.swarm.behaviour_mut();
+        for peer in hits {
+            let points = self.cap_hits.penalty_points(peer);
+            req_resp.penalize_cap(gossipsub.as_mut(), peer, points);
         }
     }
 
