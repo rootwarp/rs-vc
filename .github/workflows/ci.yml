@@ -940,8 +940,8 @@ jobs:
           shellcheck -x ops/ref-node/preflight.sh ops/ref-node/setup.sh ops/ref-node/collect-run-log.sh ops/ref-node/lib/common.sh
           shellcheck -x ops/ref-node/tests/ref-node.test.sh ops/collector/tests/collector-unit.test.sh
           shellcheck -x ops/tests/early-exit-guard.sh ops/tests/early-exit-guard.test.sh
-          shellcheck -x testing/kurtosis/check-devnet.sh testing/kurtosis/run-pair.sh testing/kurtosis/stop-killed-run.sh
-          shellcheck testing/kurtosis/tests/check-devnet.test.sh testing/kurtosis/tests/run-pair.test.sh
+          shellcheck -x testing/kurtosis/check-devnet.sh testing/kurtosis/run-pair.sh testing/kurtosis/stop-killed-run.sh testing/kurtosis/exit8.sh
+          shellcheck testing/kurtosis/tests/check-devnet.test.sh testing/kurtosis/tests/run-pair.test.sh testing/kurtosis/tests/exit8.test.sh
 
       # The reference node (Sepolia, Hoodi), the arrival collector, the early-exit
       # pipe guard, the Kurtosis devnet checker and pair runner, and the
@@ -953,6 +953,7 @@ jobs:
           ops/ref-node/tests/ref-node.test.sh
           testing/kurtosis/tests/run-pair.test.sh
           testing/kurtosis/tests/check-devnet.test.sh
+          testing/kurtosis/tests/exit8.test.sh
           ops/collector/tests/collector-unit.test.sh
           ops/tests/early-exit-guard.test.sh
           scripts/tests/compare-build-artifacts.test.sh
@@ -1507,6 +1508,58 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # Issue 1533: exit 8 on the Kurtosis Gloas row. The args file size stays unchanged.
+  exit8:
+    name: Kurtosis exit 8 (per-IP cap and anchor mismatch)
+    needs: changes
+    if: "needs.changes.outputs.level == 'full'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: exit8
+          cache-all-crates: "false"
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
+
+      - name: Install protoc
+        uses: ./.github/actions/install-protoc
+
+      - name: Install build tools and the Kurtosis CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev pkg-config libclang-dev curl
+          # The apt package is 1.15.2. That CLI cannot run the pinned ethereum-package.
+          # 1.22.1 is the CLI of the recorded Gloas runs in testing/kurtosis/README.md.
+          curl -sSfL -o /tmp/kurtosis-cli.tar.gz \
+            https://github.com/kurtosis-tech/kurtosis-cli-release-artifacts/releases/download/1.22.1/kurtosis-cli_1.22.1_linux_amd64.tar.gz
+          echo "d0dc603bafc9faae853e89a7886c4d136c5af2e87661dbc312f1f09c02ea881f  /tmp/kurtosis-cli.tar.gz" | sha256sum -c -
+          sudo tar -xz -C /usr/local/bin -f /tmp/kurtosis-cli.tar.gz kurtosis
+          kurtosis version
+          kurtosis engine start
+
+      - name: Run the exit-8 tests
+        run: sudo --preserve-env=PATH,RUSTUP_HOME,GITHUB_SHA,GITHUB_STEP_SUMMARY bash testing/kurtosis/exit8.sh
+
+      - name: Upload the exit-8 logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: exit8
+          path: target/kurtosis/exit8
+          if-no-files-found: error
+          retention-days: 14
+
   # The result of each level. scripts/ci_result.py fails when a job that the
   # level needs did not succeed, a skipped job too. The names are fixed: GitHub
   # shows the raw expression as the name of a job in a cancelled run. A merge
@@ -1524,6 +1577,7 @@ jobs:
       - spec-vectors
       - scripts
       - kurtosis-units
+      - exit8
       - trace-e2e
       - proto
       - credential-root-tests
@@ -1560,6 +1614,7 @@ jobs:
       - spec-vectors
       - scripts
       - kurtosis-units
+      - exit8
       - trace-e2e
       - proto
       - credential-root-tests

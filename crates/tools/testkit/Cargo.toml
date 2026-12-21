@@ -41,6 +41,16 @@ required-features = ["soak"]
 name = "api-flood"
 path = "src/bin/api-flood.rs"
 
+[[bin]]
+name = "checkpoint-server"
+path = "src/bin/checkpoint-server.rs"
+required-features = ["checkpoint-server"]
+
+[[bin]]
+name = "exit8-dial"
+path = "src/bin/exit8-dial.rs"
+required-features = ["exit8-dial"]
+
 [features]
 # For this crate's tests and its users' tests: write-fault injection (`archive::Fault`: an
 # interrupted write, a full disk), payload fixtures (`archive::fixtures`), and the collector's
@@ -70,6 +80,9 @@ da-peers = ["dep:ipc", "dep:ethswarm-proto", "dep:tonic", "dep:tokio-stream"]
 # Sybil/saturation simulation (`sybil`). Tests opt in.
 sybil = ["dep:cl-p2p"]
 
+# The exit-8 dialer: inbound libp2p connections from one source IP.
+exit8-dial = ["dep:libp2p", "dep:futures"]
+
 [dependencies]
 engine-api = { workspace = true, optional = true }
 # Match the production JWT digest pair without changing archive hashing's sha2 API.
@@ -91,6 +104,8 @@ state-transition = { workspace = true, optional = true }
 # `max_compressed_len`, the gossip snappy bound.
 p2p-wire = { workspace = true }
 cl-p2p = { workspace = true, optional = true }
+libp2p = { workspace = true, optional = true, features = ["secp256k1"] }
+futures = { workspace = true, optional = true }
 tree_hash = { workspace = true }
 # Gossip payloads are snappy block-compressed SSZ; the same crate p2p-wire frames req/resp with.
 snap = { workspace = true }
@@ -116,7 +131,7 @@ ethereum_ssz = { workspace = true }
 ssz_types = { workspace = true, optional = true }
 
 [dev-dependencies]
-testkit = { path = ".", features = ["test-support", "replay", "mock-el", "checkpoint-server", "soak", "da-peers", "sybil"] }
+testkit = { path = ".", features = ["test-support", "replay", "mock-el", "checkpoint-server", "soak", "da-peers", "sybil", "exit8-dial"] }
 tempfile = { workspace = true }
 # The replay fixture chain (tests/support/chain.rs): real validator keys and the test inputs
 # (`genesis_state`, `bid_for_state`). `testing` is dev-only (scripts/check-stf-testing.sh).

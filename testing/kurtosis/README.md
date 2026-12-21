@@ -134,6 +134,36 @@ kurtosis enclave rm -f ethswarm-gloas            # teardown
 kurtosis clean -a                                # also removes stopped enclaves (a clean engine)
 ```
 
+## Exit 8 (issue 1533)
+
+`exit8.sh` starts the unchanged `gloas-genesis.yaml` enclave, launches the node
+with `cl-node launch`, and runs three tests:
+
+1. The 9th inbound connection from one IP is refused. The first 8 stay up.
+2. The inbound connection after the overall cap of 128 is refused.
+3. Two `MismatchStateRoot` providers make the node refuse the anchor install.
+
+The logs and `summary.md` go to `target/kurtosis/exit8` and name the build SHA.
+The CI job installs Kurtosis CLI 1.22.1. The apt package 1.15.2 cannot run the
+pinned ethereum-package.
+
+Run the script on a throwaway host only. The script deletes these paths:
+
+- `/etc/ethswarm`
+- `/run/ethswarm`
+- `/var/lib/ethswarm-chain`
+- `/var/lib/ethswarm-verify`
+- `/var/lib/ethswarm-discv5`
+- `/var/lib/ethswarm-p2p`
+- `/var/lib/ethswarm-sync`
+
+The script exits 2 before it deletes anything when one of these paths exists and `/etc/ethswarm/.exit8-fixture` is absent. The script writes that marker when it creates the tree. A later run can delete the tree it created.
+
+```bash
+sudo bash testing/kurtosis/exit8.sh
+bash testing/kurtosis/tests/exit8.test.sh
+```
+
 ## QUIC matrix (issue 1558)
 
 `quic-matrix.yaml` starts two Lighthouse + Geth pairs. `quic-matrix.sh` starts or reuses the

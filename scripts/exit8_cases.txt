@@ -1,0 +1,4 @@
+# The exit-8 cases of issue 1533. One name per line: id then name.
+1 per_ip_cap
+2 overall_cap
+3 anchor_mismatch
