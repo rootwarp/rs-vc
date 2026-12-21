@@ -504,12 +504,17 @@ fn corrupt() -> Error {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::fs;
     use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     use libmdbx::WriteFlags;
+    use network_config::ChainConfig;
     use ssz::Encode;
+    use state_transition::testing::{genesis_state, signed_block};
     use store_schema::budget::stored;
     use store_schema::env::{open_writer, WriterOptions, MIN_MAX_SIZE};
     use store_schema::keys::{decode_epoch_state_key, epoch_state_key};
@@ -523,8 +528,11 @@ mod tests {
     use crate::core::ChainCore;
     use crate::import::store::{EpochSnap, ImportStore};
     use crate::persist::budget::{Branch, Budget, Caps, Kind, Usage};
-    use crate::persist::durable::FileSet;
-    use crate::persist::verdict_frame::{chained, child, clock_at, drive_and, restart, Drive};
+    use crate::persist::durable::{BaseFiles, Checkpoint, FileSet};
+    use crate::persist::verdict_frame::{
+        apply_block, bind_anchor_bid, chained, child, clock_at, clock_of, drive_and,
+        gloas_at_genesis, produce, restart, Drive, BALANCE, GENESIS_TIME, VALIDATORS,
+    };
     use crate::testing::{self, Spec};
     use crate::verify::pubkey_feed::test_state::state_with_builders;
     use consensus_types::primitives::Root;
@@ -1473,6 +1481,173 @@ mod tests {
             "hoodi_size_value_put_time uncompressed={uncompressed} compressed={} put_us={put_us} commit_us={commit_us}",
             compressed.len()
         );
+    }
+
+    /// Times 100 imports on the minimal preset with snapshot writes on.
+    ///
+    /// The [5.28] config uses this preset. A slot lasts 6 s. An epoch has 8 slots.
+    /// The test builds each block before the timer starts.
+    /// The timed window runs one state transition of that block and hashes the post-state.
+    /// Then the import writes the block.
+    /// The first block of an epoch also writes that epoch's post-state.
+    /// Signature checks of cl-verify stay outside this path.
+    /// Run once:
+    /// `cargo nextest run --locked -p cl-chain --all-features --release --run-ignored ignored-only import_p99_with_snapshot_writes --no-capture`
+    #[test]
+    #[ignore = "times 100 imports with snapshot writes; records p99 for #1539"]
+    fn import_p99_with_snapshot_writes() {
+        const SLOTS: u64 = 100;
+        let yaml = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../testing/replay/config.yaml"),
+        )
+        .expect("the replay config file");
+        let config = ChainConfig::from_devnet_yaml(&yaml).expect("the minimal 6 s config");
+        assert_eq!(
+            config.preset_base(),
+            "minimal",
+            "the preset must be minimal"
+        );
+        assert_eq!(
+            config.slot_duration_ms(),
+            6_000,
+            "a slot must last 6 s, as on the [5.28] config"
+        );
+        assert_eq!(
+            Spec::slots_per_epoch(),
+            8,
+            "an epoch must have 8 slots, as on the [5.28] config"
+        );
+        let schedule = gloas_at_genesis(&config);
+        let mut state = genesis_state::<Spec>(&[BALANCE; VALIDATORS]);
+        state.genesis_time = GENESIS_TIME;
+        let mut anchor = signed_block::<Spec>(0, 0);
+        bind_anchor_bid(&mut anchor, &mut state, true);
+        anchor.message.state_root = state_transition::state_root(&mut state).expect("anchor root");
+        let anchor_state = state.clone();
+        let anchor_root = anchor.message.tree_hash_root();
+
+        let dir = tempfile::tempdir().unwrap();
+        let env = Arc::new(
+            open_writer(
+                &dir.path().join("env"),
+                WriterOptions {
+                    max_size: MIN_MAX_SIZE,
+                },
+            )
+            .unwrap(),
+        );
+        let txn = txn::begin(&env).unwrap();
+        let (slot, root) =
+            store_schema::blocks::put::<Spec>(&txn, &schedule, &anchor.as_ssz_bytes()).unwrap();
+        txn::commit(
+            txn,
+            Update::New(Stamp {
+                head_seq: 1,
+                head_root: root,
+                head_slot: slot,
+                finalized_root: root,
+                finalized_slot: slot,
+            }),
+        )
+        .unwrap();
+        let mut files = FileSet::open(dir.path()).unwrap().0;
+        files
+            .install_anchor(
+                Checkpoint {
+                    root: anchor_root.0,
+                    epoch: 0,
+                },
+                &BaseFiles {
+                    block: &anchor.as_ssz_bytes(),
+                    state: &anchor_state.as_ssz_bytes(),
+                    envelope: None,
+                },
+            )
+            .unwrap();
+        let imports = ImportStore::new(Arc::clone(&env), files, schedule).unwrap();
+        let genesis_ms = GENESIS_TIME.saturating_mul(1000);
+        let slot_ms = config.slot_duration_ms();
+        let millis = Arc::new(AtomicU64::new(genesis_ms));
+        let clock = clock_of(Arc::clone(&millis));
+        let budget = Arc::new(Budget::new(Caps::unlimited()));
+        let mut core = ChainCore::from_anchor(anchor_state.clone(), anchor.clone(), config.clone())
+            .expect("anchor")
+            .with_clock(clock)
+            .with_import_store(imports)
+            .with_disk_budget(Arc::clone(&budget));
+        core.mark_anchor_payload_for_test();
+
+        let mut parent_slot = 0u64;
+        let mut previous = anchor
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .block_hash;
+        let mut post = anchor_state;
+        let mut all_us = Vec::with_capacity(SLOTS as usize);
+        let mut epoch_us = Vec::new();
+        for slot in 1..=SLOTS {
+            millis.store(genesis_ms + slot * slot_ms, Ordering::Relaxed);
+            let (block, _) = produce(&post, slot, &config, previous, false);
+            let started = Instant::now();
+            let next = apply_block(&post, &block, &config);
+            assert_eq!(
+                next.slot, slot,
+                "the timed transition must advance the state to the block slot"
+            );
+            core.import_prepared_for_test(&block, &next, parent_slot, None)
+                .unwrap_or_else(|err| panic!("slot {slot}: {err}"));
+            let elapsed = started.elapsed().as_micros();
+            all_us.push(elapsed);
+            if opens_epoch(Some(parent_slot), slot, Spec::slots_per_epoch()).is_some() {
+                epoch_us.push(elapsed);
+            }
+            core.note_payload_for_test(block.message.tree_hash_root(), false)
+                .unwrap_or_else(|err| panic!("verdict {slot}: {err}"));
+            previous = block
+                .message
+                .body
+                .signed_execution_payload_bid
+                .message
+                .block_hash;
+            parent_slot = slot;
+            post = next;
+        }
+
+        let rows = state_rows(&env);
+        assert!(
+            !rows.is_empty(),
+            "the import must store at least one states row"
+        );
+        let last_epoch = SLOTS / Spec::slots_per_epoch();
+        assert!(
+            rows.iter().any(|row| row.0 == last_epoch),
+            "the last epoch snapshot must stay in the states table"
+        );
+
+        all_us.sort_unstable();
+        epoch_us.sort_unstable();
+        println!(
+            "import_p99_with_snapshot_writes slots={SLOTS} samples={} p50_us={} p95_us={} p99_us={} max_us={} epoch_open_samples={} epoch_open_p99_us={} states_rows={}",
+            all_us.len(),
+            nearest_rank(&all_us, 50),
+            nearest_rank(&all_us, 95),
+            nearest_rank(&all_us, 99),
+            all_us.last().copied().unwrap_or(0),
+            epoch_us.len(),
+            nearest_rank(&epoch_us, 99),
+            rows.len()
+        );
+    }
+
+    /// Nearest-rank percentile of a sorted sample. `p` is in 1..=100.
+    fn nearest_rank(sorted: &[u128], p: u64) -> u128 {
+        if sorted.is_empty() {
+            return 0;
+        }
+        let rank = (p as usize * sorted.len()).div_ceil(100).max(1);
+        sorted[rank.min(sorted.len()) - 1]
     }
 
     /// Knuth's 64-bit LCG: the runs of a seed are the same on each host.
