@@ -38,8 +38,8 @@ use crate::persist::durable::{BaseFiles, Checkpoint, FileSet, Loaded, PayloadSta
 use crate::testing::Spec;
 use crate::verify::client::UnixClock;
 
-const VALIDATORS: usize = 64;
-const BALANCE: u64 = 32_000_000_000;
+pub(crate) const VALIDATORS: usize = 64;
+pub(crate) const BALANCE: u64 = 32_000_000_000;
 pub(crate) const GENESIS_TIME: u64 = 1_700_000_000;
 
 /// The one signature that the chain of a test finds invalid.
@@ -524,7 +524,7 @@ fn stamp_anchor(
     .unwrap();
 }
 
-fn bind_anchor_bid(
+pub(crate) fn bind_anchor_bid(
     anchor: &mut consensus_types::gloas::SignedBeaconBlock<Spec>,
     state: &mut consensus_types::gloas::BeaconState<Spec>,
     chain: bool,
@@ -602,6 +602,33 @@ pub(crate) fn produce(
     });
     block.message.state_root = state_root(&mut post).expect("post-state root");
     (block, post)
+}
+
+/// Runs one state transition of `block` from `state`, then hashes the post-state.
+///
+/// The hash must equal `block.state_root`. Signature checks stay off.
+pub(crate) fn apply_block(
+    state: &consensus_types::gloas::BeaconState<Spec>,
+    block: &consensus_types::gloas::SignedBeaconBlock<Spec>,
+    config: &ChainConfig,
+) -> consensus_types::gloas::BeaconState<Spec> {
+    let mut post = state.clone();
+    with_xor(config, |bls| {
+        state_transition_with(
+            &mut post,
+            block,
+            false,
+            bls,
+            &mut TransitionCaches::default(),
+        )
+        .unwrap_or_else(|err| panic!("slot {} apply: {err}", block.message.slot));
+    });
+    let computed = state_root(&mut post).expect("post-state root");
+    assert_eq!(
+        computed, block.message.state_root,
+        "the timed transition must match the block state root"
+    );
+    post
 }
 
 fn with_xor<R>(config: &ChainConfig, body: impl FnOnce(&BlsContext<'_>) -> R) -> R {
