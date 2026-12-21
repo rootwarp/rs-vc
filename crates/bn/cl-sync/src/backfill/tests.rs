@@ -1,7 +1,7 @@
 //! `custody_columns`: from a checkpoint, a 64-epoch window, with one scripted peer that skips a column.
 
-use super::plan::{batches, MAX_REQUEST_DATA_COLUMN_SIDECARS};
-use super::{run, Error, Job, KnownBlock, Progress};
+use super::plan::{batches, MAX_BACKFILL_SIDECARS, MAX_REQUEST_DATA_COLUMN_SIDECARS};
+use super::{run, run_peers, run_peers_filled, Error, Job, KnownBlock, Progress};
 use consensus_types::caps::NetworkCaps;
 use consensus_types::primitives::Root;
 use consensus_types::{gloas, Mainnet};
@@ -57,8 +57,16 @@ struct State {
     imported: Mutex<Vec<(u64, u64)>>,
     clean_import: AtomicBool,
     reports: Mutex<Vec<(String, i32, String)>>,
+    /// When set, a peer returns only these column indexes.
+    hold: Mutex<BTreeMap<String, HashSet<u64>>>,
     bad_cell: AtomicBool,
     column_code: AtomicI32,
+    /// A peer in this map returns this error code and no columns.
+    peer_code: Mutex<BTreeMap<String, i32>>,
+    /// The first column answer whose index is at least this value is `OVERLOADED`. `0` never fires.
+    overload_at: AtomicUsize,
+    asked: Mutex<Vec<String>>,
+    column_answers: AtomicUsize,
     verify_status: AtomicI32,
     import_code: AtomicI32,
     extra: AtomicUsize,
@@ -87,8 +95,13 @@ impl State {
             imported: Mutex::new(Vec::new()),
             clean_import: AtomicBool::new(true),
             reports: Mutex::new(Vec::new()),
+            hold: Mutex::new(BTreeMap::new()),
             bad_cell: AtomicBool::new(false),
             column_code: AtomicI32::new(-1),
+            peer_code: Mutex::new(BTreeMap::new()),
+            overload_at: AtomicUsize::new(0),
+            asked: Mutex::new(Vec::new()),
+            column_answers: AtomicUsize::new(0),
             verify_status: AtomicI32::new(-1),
             import_code: AtomicI32::new(-1),
             extra: AtomicUsize::new(0),
@@ -204,7 +217,17 @@ impl NetworkService for Net {
             {
                 return;
             }
-            let column_code = state.column_code.load(Ordering::Relaxed);
+            state.asked.lock().unwrap().push(peer.clone());
+            let nth = state.column_answers.fetch_add(1, Ordering::Relaxed) + 1;
+            let overload_at = state.overload_at.load(Ordering::Relaxed);
+            let peer_code = state.peer_code.lock().unwrap().get(&peer).copied();
+            let column_code = if overload_at > 0 && nth >= overload_at {
+                ErrorCode::Overloaded as i32
+            } else if let Some(code) = peer_code {
+                code
+            } else {
+                state.column_code.load(Ordering::Relaxed)
+            };
             if column_code >= 0 {
                 let item = pb::ResponseChunk {
                     peer: Some(PeerId { id: peer }),
@@ -223,6 +246,16 @@ impl NetworkService for Net {
             let mut missing = false;
             for slot in start..start.saturating_add(count) {
                 for index in &columns {
+                    if state
+                        .hold
+                        .lock()
+                        .unwrap()
+                        .get(&peer)
+                        .is_some_and(|held| !held.contains(index))
+                    {
+                        missing = true;
+                        continue;
+                    }
                     if state.omit.lock().unwrap().contains(&(slot, *index)) {
                         missing = true;
                         continue;
@@ -555,6 +588,7 @@ fn window() -> Result<Job, Error> {
                 slot,
                 KnownBlock {
                     root: [0; 32],
+                    parent: [0; 32],
                     commitments: vec![commitment],
                 },
             )
@@ -581,14 +615,22 @@ fn covered(requests: &[Seen]) -> Vec<u64> {
 fn a_request_stays_within_the_sidecar_cap() {
     let columns: Vec<u64> = (0..128).collect();
     let planned = batches(0, 199, &columns, |_| true);
-    assert_eq!(planned.len(), 2);
-    assert_eq!(planned[0].start_slot, 72);
-    assert_eq!(planned[0].count, 128);
-    assert_eq!(planned[1].start_slot, 0);
-    assert_eq!(planned[1].count, 72);
+    assert_eq!(
+        planned.len(),
+        100,
+        "128 columns fill two slots of the pool cap"
+    );
+    assert_eq!(planned[0].start_slot, 198);
+    assert_eq!(planned[0].count, 2);
+    assert_eq!(planned[99].start_slot, 0);
+    assert_eq!(planned[99].count, 2);
     for batch in &planned {
         let sidecars = batch.count * columns.len() as u64;
         assert!(sidecars <= MAX_REQUEST_DATA_COLUMN_SIDECARS);
+        assert!(
+            sidecars <= MAX_BACKFILL_SIDECARS,
+            "a backfill request stays inside the cl-p2p column pool"
+        );
     }
 }
 
@@ -676,20 +718,230 @@ async fn custody_columns() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_invalid_column_answer_is_a_call_error() {
+    for code in [ErrorCode::Overloaded] {
+        let link = v1_link();
+        let state = Arc::new(State::new(link.clone(), HashSet::new()));
+        state.column_code.store(code as i32, Ordering::Relaxed);
+        let conn = serve(Arc::clone(&state)).await;
+        let job = one_block();
+        let err = run::<Mainnet, _>(
+            &job,
+            Progress::start(&job),
+            &link,
+            &NetworkCaps::PRESET_BOUND,
+            conn.transport,
+            "a",
+        )
+        .await
+        .expect_err("a non-invalid column error is not a short answer");
+        let Error::Call(service, why) = err else {
+            panic!("the stream did not fail as a call");
+        };
+        assert_eq!(service, "cl-p2p", "{code:?}");
+        assert_eq!(why.code(), code, "{code:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_peer_does_not_stop_the_round() {
+    let link = v1_link();
+    let state = Arc::new(State::new(link.clone(), HashSet::new()));
+    state
+        .peer_code
+        .lock()
+        .unwrap()
+        .insert("a".into(), ErrorCode::DeadlineExceeded as i32);
+    let conn = serve(Arc::clone(&state)).await;
+    let job = Job::new(CHECKPOINT, COLUMNS, one_block_map()).unwrap();
+    let progress = run_peers::<Mainnet, _>(
+        &job,
+        Progress::start(&job),
+        &link,
+        &NetworkCaps::PRESET_BOUND,
+        conn.transport,
+        &["a", "b"],
+    )
+    .await
+    .expect("one peer deadline does not stop the round");
+    assert_eq!(
+        progress.earliest_available_slot, CHECKPOINT,
+        "the next peer fills the slot"
+    );
+    assert_eq!(
+        state.asked.lock().unwrap().as_slice(),
+        ["a", "b"],
+        "the round asks the peer after the deadline"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_complete_batch_does_not_ask_the_next_peer() {
+    let link = v1_link();
+    let state = Arc::new(State::new(link.clone(), HashSet::new()));
+    state
+        .peer_code
+        .lock()
+        .unwrap()
+        .insert("b".into(), ErrorCode::DeadlineExceeded as i32);
+    let conn = serve(Arc::clone(&state)).await;
+    let job = Job::new(CHECKPOINT, COLUMNS, one_block_map()).unwrap();
+    let progress = run_peers::<Mainnet, _>(
+        &job,
+        Progress::start(&job),
+        &link,
+        &NetworkCaps::PRESET_BOUND,
+        conn.transport,
+        &["a", "b"],
+    )
+    .await
+    .expect("a full answer ends the peer list");
+    assert_eq!(progress.earliest_available_slot, CHECKPOINT);
+    assert_eq!(
+        state.asked.lock().unwrap().as_slice(),
+        ["a"],
+        "a complete batch does not ask the next peer"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_round_keeps_the_imported_columns() {
+    let link = v1_link();
+    let state = Arc::new(State::new(link.clone(), HashSet::new()));
+    state.overload_at.store(2, Ordering::Relaxed);
+    let conn = serve(Arc::clone(&state)).await;
+    let block = KnownBlock {
+        root: [0; 32],
+        parent: [0; 32],
+        commitments: vec![[0x11; 48]],
+    };
+    let blocks = BTreeMap::from([(CHECKPOINT, block.clone()), (CHECKPOINT + 2, block)]);
+    let job = Job::new(CHECKPOINT, [COLUMNS[0]], blocks).unwrap();
+    let filled = run_peers_filled::<Mainnet, _>(
+        &job,
+        Progress::start(&job),
+        &link,
+        &NetworkCaps::PRESET_BOUND,
+        conn.transport,
+        &["a"],
+    )
+    .await;
+    let why = filled.error.expect("the one-slot overload stops the round");
+    let Error::Call(service, error) = why else {
+        panic!("the overload is a call error");
+    };
+    assert_eq!(service, "cl-p2p");
+    assert_eq!(error.code(), ErrorCode::Overloaded);
+    assert!(
+        filled
+            .progress
+            .imported
+            .contains(&(CHECKPOINT + 2, COLUMNS[0])),
+        "the slot imported before the overload stays in the progress"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_peers_together_fill_one_slot() {
+    let link = v1_link();
+    let state = Arc::new(State::new(link.clone(), HashSet::new()));
+    {
+        let mut hold = state.hold.lock().unwrap();
+        hold.insert("a".into(), HashSet::from([COLUMNS[0]]));
+        hold.insert("b".into(), HashSet::from([COLUMNS[1]]));
+    }
+    let conn = serve(Arc::clone(&state)).await;
+    let job = Job::new(CHECKPOINT, COLUMNS, one_block_map()).unwrap();
+    let progress = run_peers::<Mainnet, _>(
+        &job,
+        Progress::start(&job),
+        &link,
+        &NetworkCaps::PRESET_BOUND,
+        conn.transport,
+        &["a", "b"],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        progress.earliest_available_slot, CHECKPOINT,
+        "the slot is complete when the two peers together hold each custody column"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_progress_asks_only_the_incomplete_slot() {
+    let link = v1_link();
+    let state = Arc::new(State::new(
+        link.clone(),
+        HashSet::from([(CHECKPOINT, COLUMNS[0])]),
+    ));
+    let conn = serve(Arc::clone(&state)).await;
+    let job = Job::new(CHECKPOINT, COLUMNS, one_block_map()).unwrap();
+    let network = NetworkCaps::PRESET_BOUND;
+    let progress = run::<Mainnet, _>(
+        &job,
+        Progress::start(&job),
+        &link,
+        &network,
+        conn.transport.clone(),
+        "a",
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("column-backfill.json");
+    progress.save(&path, CHECKPOINT).unwrap();
+    let loaded = Progress::load(&path, CHECKPOINT).unwrap().unwrap();
+    assert_eq!(
+        loaded, progress,
+        "loaded progress matches the saved progress"
+    );
+    state.omit.lock().unwrap().clear();
+    let before = state.requests.lock().unwrap().len();
+    run::<Mainnet, _>(&job, loaded, &link, &network, conn.transport, "a")
+        .await
+        .unwrap();
+    let again = covered(&state.requests.lock().unwrap()[before..]);
+    assert_eq!(
+        again,
+        vec![CHECKPOINT],
+        "only the incomplete slot is asked again"
+    );
+}
+
+#[test]
+fn resumed_progress_keeps_a_new_head_slot_incomplete() {
+    let first = one_block();
+    let mut saved = Progress::start(&first);
+    saved.complete.insert(CHECKPOINT);
+    saved.imported.insert((CHECKPOINT, COLUMNS[0]));
+    saved.earliest_available_slot = CHECKPOINT;
+    let block = KnownBlock {
+        root: [0; 32],
+        parent: [0; 32],
+        commitments: vec![[0x11; 48]],
+    };
+    let next = Job::new(
+        CHECKPOINT,
+        [COLUMNS[0]],
+        BTreeMap::from([(CHECKPOINT, block.clone()), (CHECKPOINT + 1, block)]),
+    )
+    .unwrap();
+    let resumed = Progress::on_job(&next, saved);
+    assert_eq!(
+        resumed.earliest_available_slot,
+        CHECKPOINT + 2,
+        "a new head slot stays incomplete after resume"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rejected_proof_does_not_move_the_claim() {
     let link = v1_link();
     let state = Arc::new(State::new(link.clone(), HashSet::new()));
     state.reject_all.store(true, Ordering::Relaxed);
     let conn = serve(Arc::clone(&state)).await;
-    let mut blocks = BTreeMap::new();
-    blocks.insert(
-        CHECKPOINT,
-        KnownBlock {
-            root: [0; 32],
-            commitments: vec![[0x11; 48]],
-        },
-    );
-    let job = Job::new(CHECKPOINT, [COLUMNS[0]], blocks).unwrap();
+    let job = one_block();
     let network = NetworkCaps::PRESET_BOUND;
     let progress = run::<Mainnet, _>(
         &job,
@@ -708,17 +960,19 @@ async fn a_rejected_proof_does_not_move_the_claim() {
     assert_eq!(reports, vec![("a".to_string(), -1, "kzg".to_string())]);
 }
 
-fn one_block() -> Job {
-    let block = KnownBlock {
-        root: [0; 32],
-        commitments: vec![[0x11; 48]],
-    };
-    Job::new(
+fn one_block_map() -> BTreeMap<u64, KnownBlock> {
+    BTreeMap::from([(
         CHECKPOINT,
-        [COLUMNS[0]],
-        BTreeMap::from([(CHECKPOINT, block)]),
-    )
-    .unwrap()
+        KnownBlock {
+            root: [0; 32],
+            parent: [0; 32],
+            commitments: vec![[0x11; 48]],
+        },
+    )])
+}
+
+fn one_block() -> Job {
+    Job::new(CHECKPOINT, [COLUMNS[0]], one_block_map()).unwrap()
 }
 
 async fn violation(set: impl Fn(&State), service: &str) {
@@ -750,6 +1004,7 @@ async fn a_missed_slot_does_not_freeze_the_claim() {
     let conn = serve(Arc::clone(&state)).await;
     let block = KnownBlock {
         root: [0; 32],
+        parent: [0; 32],
         commitments: vec![[0x11; 48]],
     };
     let blocks = BTreeMap::from([0u64, 1, 2, 4, 5].map(|n| (CHECKPOINT + n, block.clone())));

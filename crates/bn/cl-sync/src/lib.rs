@@ -17,7 +17,8 @@
 //! [`envelopes`] asks for the payload envelopes of one block batch.
 //!
 //! [`backfill`] downloads the blocks below the anchor, and the custody columns of slots whose blocks
-//! are already imported. No binary calls the part for the columns yet.
+//! are already imported. The service fills those columns after the block window is complete, when
+//! `[sync] node_id` names this node.
 
 pub mod backfill;
 pub mod bootstrap;

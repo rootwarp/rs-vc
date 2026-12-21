@@ -11,10 +11,10 @@
 //!   checkpoint until finality moves.
 //! - `head_root`, `head_slot`: the head of fork choice, also while it is optimistic.
 //! - `earliest_available_slot`: the first slot from which the node has the blocks and can serve each sidecar.
-//!   It has the blocks from the anchor on. The slot of the columns is [`ServedColumns::status_floor`]. It is
+//!   The slot of the columns is [`ServedColumns::status_floor`]. It is
 //!   `head_slot + 1` at most, which claims no slot up to the head: the head lacks a custody column, the
-//!   column store cannot be read, or it does not know the chain of the head. The blocks of a backfill
-//!   ([`crate::import::backfill`]) do not lower it: their sidecars are not there.
+//!   column store cannot be read, or it does not know the chain of the head. After a custody-column
+//!   backfill the claim may start below the checkpoint anchor.
 //!
 //! While the chain has no anchor, or before genesis, there is no Status: `UNAVAILABLE`.
 
@@ -94,7 +94,7 @@ impl ViewStatus {
             }),
             head_root: view.head.block_root.to_vec(),
             head_slot: view.head.slot,
-            earliest_available_slot: floor.max(view.anchor_slot).min(after_head),
+            earliest_available_slot: floor.min(after_head),
         })
     }
 }
@@ -207,9 +207,10 @@ pub(super) mod tests {
             assert_eq!(got, want(told, [0xaa; 32], 2), "{anchor} {epoch}");
         }
 
-        // The node has no block before its anchor. The slot after the head claims nothing up to the head.
+        // A column floor below the anchor is claimed: backfill stores those sidecars. The slot
+        // after the head claims nothing up to the head.
         for (held_from, earliest) in [
-            (Some(3), 15),
+            (Some(3), 3),
             (Some(18), 18),
             (Some(HEAD + 1), HEAD + 1),
             (Some(30), HEAD + 1),

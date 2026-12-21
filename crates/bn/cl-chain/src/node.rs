@@ -130,6 +130,7 @@ use crate::gossip::subscriptions::Subscriptions;
 use crate::gossip::{Dispatch, GossipServer, MAX_GOSSIP_IMPORTS};
 use crate::import::backfill::Backfill;
 use crate::import::block::PermitAll;
+use crate::import::columns::ColumnImport;
 use crate::import::install::{Installer, Parts};
 use crate::import::service::{ImportServer, MAX_IMPORT_STREAMS};
 use crate::network::{chain_link, system_ms, ChainNetwork};
@@ -266,6 +267,7 @@ pub async fn serve<E: Preset>(
 
     // A client of its own: a late verdict closes no stream of the fetch.
     let kzg = Arc::new(verify_client(net, verify.clone()));
+    let kzg_import = Arc::clone(&kzg);
     let verify = VerifyServiceClient::new(verify);
     // Not the stop of the streams: the imports of the drain still need the keys.
     let (_feeding, fed) = watch::channel(false);
@@ -491,7 +493,14 @@ pub async fn serve<E: Preset>(
         settings.verify_timeout,
         Arc::new(system_ms),
     );
-    let imports = ImportServer::new(link.clone(), core, stopped.clone()).with_backfill(backfill);
+    let imports = ImportServer::new(link.clone(), core, stopped.clone())
+        .with_backfill(backfill)
+        .with_column_import(ColumnImport::<E, _>::new(
+            Arc::clone(&env),
+            Arc::clone(&columns.writer),
+            kzg_import,
+            settings.verify_timeout,
+        ));
     let installer = installer.with_on_dead(move || {
         dead.send_replace(Some(Err("the anchor is on disk and no core runs")));
     });

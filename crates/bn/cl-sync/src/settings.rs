@@ -9,6 +9,8 @@
 //! data_dir = "/var/lib/ethswarm-sync"                    # optional, this default
 //! ws_checkpoint = "0x<64 hex digits>:<epoch>"            # optional, with checkpoint_config
 //! checkpoint_config = "/etc/ethswarm/anchor-fetch.toml"  # optional, with ws_checkpoint
+//! node_id = "0x<64 hex digits>"                          # optional: custody-column backfill
+//! custody_group_count = 4                                # optional, this default
 //! ```
 //!
 //! An unknown key is refused. Each path is absolute and below `/`, with no `..` and no NUL.
@@ -30,6 +32,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use consensus_types::das::{CUSTODY_REQUIREMENT, NUMBER_OF_CUSTODY_GROUPS};
+use consensus_types::primitives::U256;
 use serde::{de::Error as _, Deserialize, Deserializer};
 use svc_runtime::{config::path_fault, owned::read_root_owned_secret, Config};
 
@@ -72,6 +76,14 @@ pub struct SyncSettings {
     /// Whether two services may have one UID.
     #[serde(default)]
     pub allow_shared_uid_without_caller_separation: bool,
+    #[serde(default, deserialize_with = "node_id")]
+    pub node_id: Option<U256>,
+    #[serde(default = "default_custody_groups")]
+    pub custody_group_count: u64,
+}
+
+fn default_custody_groups() -> u64 {
+    CUSTODY_REQUIREMENT
 }
 
 fn default_chain_socket() -> PathBuf {
@@ -90,6 +102,22 @@ fn ws_checkpoint<'de, D: Deserializer<'de>>(text: D) -> Result<Option<WsCheckpoi
     let ws = String::deserialize(text)?.parse::<WsCheckpoint>();
     ws.map(Some)
         .map_err(|e| D::Error::custom(format!("ws_checkpoint: {e}")))
+}
+
+fn node_id<'de, D: Deserializer<'de>>(text: D) -> Result<Option<U256>, D::Error> {
+    let text = String::deserialize(text)?;
+    parse_node_id(&text)
+        .map(Some)
+        .map_err(|why| D::Error::custom(format!("node_id: {why}")))
+}
+
+fn parse_node_id(text: &str) -> Result<U256, &'static str> {
+    let hex = text.strip_prefix("0x").ok_or("want 0x and 64 hex digits")?;
+    let bytes: [u8; 32] = alloy_primitives::hex::decode(hex)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or("want 0x and 64 hex digits")?;
+    Ok(U256::from_be_bytes(bytes))
 }
 
 /// Where the anchor comes from: `ws_checkpoint`, and the providers of `checkpoint_config`.
@@ -130,6 +158,12 @@ impl SyncSettings {
             return Err(SettingsError(
                 "[sync] give ws_checkpoint and checkpoint_config together".into(),
             ));
+        }
+        let groups = settings.custody_group_count;
+        if !(CUSTODY_REQUIREMENT..=NUMBER_OF_CUSTODY_GROUPS).contains(&groups) {
+            return Err(SettingsError(format!(
+                "[sync] custody_group_count {groups} is not {CUSTODY_REQUIREMENT} to {NUMBER_OF_CUSTODY_GROUPS}"
+            )));
         }
         settings.check_uids(config)?;
         Ok(settings)
@@ -220,12 +254,16 @@ mod tests {
             ws_checkpoint: None,
             checkpoint_config: None,
             allow_shared_uid_without_caller_separation: false,
+            node_id: None,
+            custody_group_count: 4,
         };
         assert_eq!(load(LEAST).unwrap(), least);
         let ws = format!("0x{}:9", "ab".repeat(32));
         let full = format!(
             "{LEAST}{SHARED}chain_socket = \"/x/c\"\np2p_socket = \"/x/p\"\n\
-             data_dir = \"/x/d\"\nws_checkpoint = \"{ws}\"\ncheckpoint_config = \"/x/a\"\n"
+             data_dir = \"/x/d\"\nws_checkpoint = \"{ws}\"\ncheckpoint_config = \"/x/a\"\n\
+             node_id = \"0x{}\"\ncustody_group_count = 8\n",
+            "07".repeat(32)
         );
         let want = SyncSettings {
             chain_socket: "/x/c".into(),
@@ -234,6 +272,8 @@ mod tests {
             ws_checkpoint: Some(ws.parse().unwrap()),
             checkpoint_config: Some("/x/a".into()),
             allow_shared_uid_without_caller_separation: true,
+            node_id: Some(U256::from_be_bytes([0x07; 32])),
+            custody_group_count: 8,
             ..least
         };
         assert_eq!(load(&full).unwrap(), want);
@@ -257,6 +297,15 @@ mod tests {
             (
                 format!("{LEAST}ws_checkpoint = \"0xab:9\"\ncheckpoint_config = \"/x/a\"\n"),
                 "ws_checkpoint: want BLOCK_ROOT:EPOCH",
+            ),
+            (format!("{LEAST}node_id = \"0x07\"\n"), "node_id"),
+            (
+                format!("{LEAST}custody_group_count = 0\n"),
+                "custody_group_count",
+            ),
+            (
+                format!("{LEAST}custody_group_count = 129\n"),
+                "custody_group_count",
             ),
         ];
         for key in [

@@ -1389,6 +1389,7 @@ name = "cl-sync"
 version = "0.9.0"
 dependencies = [
  "alloy-primitives",
+ "bs58",
  "bytes",
  "cl-chain",
  "cl-sync",

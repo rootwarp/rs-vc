@@ -1,13 +1,12 @@
 //! The backfill of the service: the blocks below the anchor, from the peers to cl-chain.
 //!
 //! [`Backfill`] gets the blocks, and each answer that links goes to cl-chain in `ImportBatch` requests
-//! with `backfill` set, the newest blocks first and one request at a time. Only the blocks: cl-chain takes
-//! no `data_columns` yet.
+//! with `backfill` set, the newest blocks first and one request at a time. When the block window is
+//! complete and `[sync] node_id` is set, the same round fills the custody columns of that window.
 //!
 //! # Where it starts
 //!
-//! `GetChainStatus` says how far down the stored blocks go. So nothing is written to disk here, and a
-//! restart goes on from there.
+//! `GetChainStatus` says how far down the stored blocks go. Column progress is kept in `data_dir`.
 //!
 //! # What goes first
 //!
@@ -42,14 +41,19 @@
 //! `StartBackfill` ends each wait, and a stop too.
 
 use super::blocks::{stop_slot, Backfill, BackfillError, Linked, Load, Lowest, SlotClock};
+use super::{run_on_chain_custody, Job, KnownBlock, Progress, Sources};
 use crate::import::ImportStream;
 use crate::range::batch::Batch;
+use crate::range::budget::Budget;
+use crate::range::coupling::custody_indices;
 use crate::range::download::{report, Clock};
 use crate::range::finalized::{is_transient, of_chain, peers, IMPORT_BYTES};
 use crate::range::p2p::P2p;
 use crate::range::peers::{PeerId, PeerView};
 use crate::range::validate::RangeFault;
 use crate::sync_loop::{chain_status, Report, SyncLoop, Waits};
+use consensus_types::caps::NetworkCaps;
+use consensus_types::gloas::SignedBeaconBlock;
 use consensus_types::primitives::Slot;
 use consensus_types::EthSpec;
 use ethswarm_proto::chain as pb;
@@ -58,9 +62,11 @@ use ethswarm_proto::common::{Envelope, ErrorCode};
 use ethswarm_proto::sync::SyncState;
 use ipc::ContractError;
 use pb::import_failed_item::Item;
-use std::collections::BTreeSet;
+use ssz::Decode;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -68,6 +74,7 @@ use tokio::time::{sleep, timeout};
 use tonic::client::GrpcService;
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::{Body, Bytes, StdError};
+use tree_hash::TreeHash;
 
 /// The time for one `ImportBatch` request \[est\]. A busy cl-chain can need long for it.
 const IMPORT_TIME: Duration = Duration::from_secs(300);
@@ -193,9 +200,13 @@ where
         // The peers that cl-chain proved wrong.
         let mut out = BTreeSet::new();
         let mut backoff = Backoff::new(self.sync.waits);
+        let mut columns = ColumnHold::default();
         loop {
             self.room(load).await;
-            let why = match self.round::<E>(load, &out, &mut backoff).await {
+            let why = match self
+                .round::<E>(load, &out, &mut backoff, &mut columns)
+                .await
+            {
                 Ok(()) => {
                     self.tell("");
                     backoff.reset();
@@ -227,10 +238,11 @@ where
         load: &watch::Receiver<Load>,
         out: &BTreeSet<PeerId>,
         backoff: &mut Backoff,
+        columns: &mut ColumnHold,
     ) -> Result<(), End> {
         let (from, is_complete) = self.lowest().await?;
         if is_complete {
-            return Ok(());
+            return self.fill_columns::<E>(columns).await;
         }
         self.give::<E>(from, load, out, backoff).await?;
         self.room(load).await;
@@ -437,6 +449,292 @@ where
     fn tell(&self, why: &str) {
         let _ = self.why.send_replace(why.to_owned());
     }
+
+    async fn fill_columns<E: EthSpec>(&self, hold: &mut ColumnHold) -> Result<(), End> {
+        let Some(node_id) = self.sync.node_id else {
+            return Ok(());
+        };
+        let later = |why: String| End::Later(why);
+        let custody = custody_indices(node_id, self.sync.custody_group_count)
+            .map_err(|why| End::Stop(why.to_string()))?;
+        let now = self.sync.slot().unwrap_or_default();
+        let epochs = self
+            .sync
+            .config
+            .required_uint("MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS")
+            .map_err(|why| End::Stop(why.to_string()))?;
+        let slots = E::slots_per_epoch();
+        let checkpoint = (now / slots).saturating_sub(epochs).saturating_mul(slots);
+        let head = match &*self.sync.progress.borrow() {
+            Ok(progress) => progress.head_slot,
+            Err(_) => return Ok(()),
+        };
+        if head < checkpoint {
+            return Ok(());
+        }
+        let view = peers(self.p2p)
+            .await
+            .map_err(|why| later(why.to_string()))?;
+        let mut covering: Vec<PeerId> = view
+            .into_peers()
+            .into_iter()
+            .filter(|(_, s)| s.earliest_available_slot <= checkpoint && s.head_slot >= head)
+            .map(|(peer, _)| peer)
+            .collect();
+        if covering.is_empty() {
+            return Err(later(
+                "no peer can serve the custody columns of the window".into(),
+            ));
+        }
+        let rotate = hold.rotate % covering.len();
+        covering.rotate_left(rotate);
+        hold.rotate = hold.rotate.wrapping_add(1);
+        if hold.progress.is_none() {
+            if let Some(path) = progress_path(&self.sync.anchor_dir) {
+                hold.progress = Progress::load(&path, checkpoint).ok().flatten();
+            }
+        }
+        hold.blocks
+            .retain(|slot, _| *slot >= checkpoint && *slot <= head);
+        if let Some((start, last)) = next_block_fetch(hold.head, checkpoint, head) {
+            let peer = covering[0].clone();
+            let more = self
+                .known_blocks::<E>(&peer, start, last)
+                .await
+                .map_err(later)?;
+            take_block_answer(hold, more, checkpoint, head, &peer);
+        }
+        let covered = hold.head == Some(head);
+        let job = Job::new(checkpoint, custody, hold.blocks.clone())
+            .map_err(|why| End::Stop(why.to_string()))?;
+        let progress = match hold.progress.clone() {
+            Some(saved) => Progress::merge(&job, saved, covered),
+            None => Progress::census(&job, covered),
+        };
+        let network = NetworkCaps::from_config(&self.sync.config);
+        let names: Vec<String> = covering.iter().map(ToString::to_string).collect();
+        let before = progress.imported.len();
+        let sources = Sources {
+            peers: &names,
+            custody_group_count: Some(self.sync.custody_group_count),
+        };
+        let anchor = self.sync.anchor_dir.clone();
+        let filled = run_on_chain_custody::<E, _, _>(
+            &job,
+            progress,
+            self.p2p.link(),
+            &network,
+            self.sync.chain.clone(),
+            self.sync.p2p.clone(),
+            sources,
+            |progress| remember_progress(&anchor, checkpoint, progress),
+        )
+        .await;
+        remember_progress(&self.sync.anchor_dir, checkpoint, &filled.progress);
+        hold.progress = Some(filled.progress.clone());
+        let progress = match filled.error {
+            Some(why) => return Err(later(why.to_string())),
+            None => filled.progress,
+        };
+        if progress.imported.len() == before {
+            hold.rotate = hold.rotate.wrapping_add(1);
+        }
+        if hold.head != Some(head) {
+            return Err(later("the block answer does not cover the window".into()));
+        }
+        let done = progress.earliest_available_slot <= checkpoint;
+        if done {
+            Ok(())
+        } else {
+            Err(later(
+                "the custody columns of the window are not complete".into(),
+            ))
+        }
+    }
+
+    async fn known_blocks<E: EthSpec>(
+        &self,
+        peer: &PeerId,
+        checkpoint: Slot,
+        head: Slot,
+    ) -> Result<BTreeMap<u64, KnownBlock>, String> {
+        let budget = Budget::backfill();
+        let mut known = BTreeMap::new();
+        let mut start = checkpoint;
+        while start <= head {
+            let last = start.saturating_add(127).min(head);
+            let batch = Batch::from_slots(start, last)
+                .ok_or_else(|| "a block batch with no slot".to_owned())?;
+            self.take_blocks::<E>(peer, &batch, &budget, &mut known)
+                .await?;
+            start = last.saturating_add(1);
+        }
+        Ok(known)
+    }
+
+    async fn take_blocks<E: EthSpec>(
+        &self,
+        peer: &PeerId,
+        batch: &Batch,
+        budget: &Budget,
+        known: &mut BTreeMap<u64, KnownBlock>,
+    ) -> Result<(), String> {
+        let share = budget
+            .reserve(batch, true)
+            .map_err(|need| format!("backfill: {need} bytes must be free for a block answer"))?;
+        let answer = self
+            .p2p
+            .blocks_by_range(peer, batch, share)
+            .await
+            .map_err(|why| format!("{why:?}"))?;
+        for envelope in answer.iter() {
+            if let Some(block) = known_of::<E>(envelope) {
+                known.insert(envelope.slot, block);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn progress_path(anchor_dir: &Path) -> Option<PathBuf> {
+    anchor_dir
+        .parent()
+        .map(|dir| dir.join("column-backfill.json"))
+}
+
+/// Writes `progress` under the data directory. A failed round uses the same path as a
+/// finished one, so imported columns stay on disk.
+fn remember_progress(anchor_dir: &Path, checkpoint: u64, progress: &Progress) {
+    if let Some(path) = progress_path(anchor_dir) {
+        let _ = progress.save(&path, checkpoint);
+    }
+}
+
+/// Stores `blocks`. The held head is the end of the parent-linked prefix.
+/// It reaches `head` only when every later block names the previous block's root.
+/// A prefix that starts after the window is not held until its first block names the nearest
+/// block at or below the checkpoint, or a second peer reports that same first block. One peer's empty
+/// leading chunk does not mark those slots complete.
+fn take_block_answer(
+    hold: &mut ColumnHold,
+    blocks: BTreeMap<u64, KnownBlock>,
+    checkpoint: u64,
+    head: u64,
+    peer: &PeerId,
+) -> bool {
+    let reported = blocks
+        .range(checkpoint..=head)
+        .next()
+        .map(|(slot, block)| (*slot, block.parent));
+    hold.blocks.extend(blocks);
+    let Some(end) = linked_prefix(&hold.blocks, checkpoint, head) else {
+        hold.head = None;
+        return false;
+    };
+    let Some((first_slot, first)) = hold.blocks.range(checkpoint..=head).next() else {
+        hold.head = None;
+        return false;
+    };
+    // Slot 0 is genesis. A window that starts there is anchored at slot 1.
+    let start = checkpoint.max(1);
+    let parent_known = hold
+        .blocks
+        .range(..=checkpoint)
+        .next_back()
+        .is_some_and(|(_, block)| block.root == first.parent);
+    let anchored = *first_slot <= start || parent_known;
+    let agreed = reported.is_some_and(|(slot, parent)| {
+        hold.leading.as_ref().is_some_and(|gap| {
+            gap.peer != *peer && gap.slot == slot && gap.parent == parent && slot == *first_slot
+        })
+    });
+    if !anchored && !agreed {
+        if let Some((slot, parent)) = reported {
+            if slot > start {
+                hold.leading = Some(LeadingGap {
+                    peer: peer.clone(),
+                    slot,
+                    parent,
+                });
+            }
+        }
+        hold.head = None;
+        return false;
+    }
+    hold.leading = None;
+    hold.head = Some(end);
+    end == head
+}
+
+/// The highest slot of the parent-linked run in `from..=to`.
+/// The run starts at the first block in the window: a missed slot at `from` is not a block.
+/// A later block continues the run when its parent is the previous block's root. A broken
+/// parent stops the run before that block.
+fn linked_prefix(blocks: &BTreeMap<u64, KnownBlock>, from: u64, to: u64) -> Option<u64> {
+    let (slot, block) = blocks.range(from..=to).next()?;
+    let mut end = *slot;
+    let mut root = block.root;
+    for (next, block) in blocks.range(end + 1..=to) {
+        if block.parent != root {
+            break;
+        }
+        end = *next;
+        root = block.root;
+    }
+    Some(end)
+}
+
+fn next_block_fetch(fetched: Option<u64>, checkpoint: u64, head: u64) -> Option<(u64, u64)> {
+    // Slot 0 is the genesis block. Nobody serves it.
+    let checkpoint = checkpoint.max(1);
+    let start = fetched
+        .map(|slot| slot.saturating_add(1))
+        .unwrap_or(checkpoint)
+        .max(checkpoint);
+    (start <= head).then_some((start, head))
+}
+
+/// One peer's report that the slots before `slot` hold no block.
+struct LeadingGap {
+    peer: PeerId,
+    slot: u64,
+    parent: [u8; 32],
+}
+
+#[derive(Default)]
+struct ColumnHold {
+    head: Option<u64>,
+    blocks: BTreeMap<u64, KnownBlock>,
+    progress: Option<Progress>,
+    rotate: usize,
+    /// A leading gap that still needs a second peer, or a parent at or below the checkpoint.
+    leading: Option<LeadingGap>,
+}
+
+/// The root and the blob commitments of one Gloas block.
+fn known_of<E: EthSpec>(envelope: &Envelope) -> Option<KnownBlock> {
+    let block = SignedBeaconBlock::<E>::from_ssz_bytes(&envelope.ssz).ok()?;
+    if block.message.slot != envelope.slot {
+        return None;
+    }
+    let commitments = block
+        .message
+        .body
+        .signed_execution_payload_bid
+        .message
+        .blob_kzg_commitments
+        .iter()
+        .map(|commitment| {
+            let mut bytes = [0u8; 48];
+            bytes.copy_from_slice(commitment.as_ref());
+            bytes
+        })
+        .collect();
+    Some(KnownBlock {
+        root: block.message.tree_hash_root().0,
+        parent: block.message.parent_root.0,
+        commitments,
+    })
 }
 
 /// What `report` leaves for the backfill: nothing, if the state is not SYNCED.
@@ -503,7 +801,345 @@ mod tests {
         (0..).zip(sizes).map(block).collect()
     }
 
-    /// cl-chain takes a batch only if its last block is the next one down.
+    #[test]
+    fn a_short_block_answer_does_not_mark_the_window_complete() {
+        let blob = KnownBlock {
+            root: [1; 32],
+            parent: [0; 32],
+            commitments: vec![[2; 48]],
+        };
+        let mut hold = ColumnHold::default();
+        let reached = take_block_answer(
+            &mut hold,
+            BTreeMap::from([(10, blob.clone()), (12, blob.clone())]),
+            10,
+            14,
+            &PeerId::new("a"),
+        );
+        assert!(
+            !reached,
+            "a block answer that omits the last slot does not cover the fetch"
+        );
+        assert_eq!(
+            hold.head,
+            Some(10),
+            "the held head stops at the last linked block"
+        );
+        let job = Job::new(10, [1], hold.blocks.clone()).unwrap();
+        let progress = Progress::census(&job, false);
+        assert!(
+            !progress.complete.contains(&11),
+            "a slot the short answer omitted stays incomplete"
+        );
+        assert!(
+            !progress.complete.contains(&13),
+            "a slot after the last returned block stays incomplete"
+        );
+        let mut saved = progress.clone();
+        saved.complete.insert(11);
+        let mut blocks = hold.blocks.clone();
+        blocks.insert(11, blob);
+        let job = Job::new(10, [1], blocks).unwrap();
+        let merged = Progress::merge(&job, saved, true);
+        assert!(
+            !merged.complete.contains(&11),
+            "a slot that now has a blob block is not complete"
+        );
+    }
+
+    #[test]
+    fn a_truncated_middle_request_leaves_the_omitted_slots_incomplete() {
+        let low = KnownBlock {
+            root: [1; 32],
+            parent: [0; 32],
+            commitments: vec![[2; 48]],
+        };
+        let high = KnownBlock {
+            root: [4; 32],
+            parent: [9; 32],
+            commitments: vec![[2; 48]],
+        };
+        let mut hold = ColumnHold::default();
+        let reached = take_block_answer(
+            &mut hold,
+            BTreeMap::from([(0, low), (255, high)]),
+            0,
+            255,
+            &PeerId::new("a"),
+        );
+        assert!(!reached, "a broken parent does not cover the window head");
+        assert_eq!(hold.head, Some(0), "the next fetch starts at the break");
+        assert_eq!(next_block_fetch(hold.head, 0, 255), Some((1, 255)));
+        let job = Job::new(0, [1], hold.blocks.clone()).unwrap();
+        let progress = Progress::census(&job, false);
+        assert!(
+            !progress.complete.contains(&100),
+            "a slot the short middle answer skipped stays incomplete"
+        );
+        assert!(
+            !progress.complete.contains(&255),
+            "the head block stays incomplete until its parent links"
+        );
+    }
+
+    #[test]
+    fn a_failed_round_stores_the_column_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = dir.path().join("anchor");
+        std::fs::create_dir(&anchor).unwrap();
+        let job = Job::new(
+            10,
+            [1],
+            BTreeMap::from([(
+                10,
+                KnownBlock {
+                    root: [1; 32],
+                    parent: [0; 32],
+                    commitments: vec![[2; 48]],
+                },
+            )]),
+        )
+        .unwrap();
+        let mut progress = Progress::start(&job);
+        progress.imported.insert((10, 1));
+        progress.complete.insert(10);
+        remember_progress(&anchor, 10, &progress);
+        let path = progress_path(&anchor).unwrap();
+        let loaded = Progress::load(&path, 10).unwrap().unwrap();
+        assert!(
+            loaded.imported.contains(&(10, 1)),
+            "the saved file keeps the imported column"
+        );
+        assert!(
+            loaded.complete.contains(&10),
+            "the saved file keeps the complete slot"
+        );
+    }
+
+    #[test]
+    fn a_held_block_window_asks_only_the_new_head() {
+        // An empty hold asks the whole window.
+        assert_eq!(next_block_fetch(None, 10, 12), Some((10, 12)));
+        // A held prefix asks only the new head slot.
+        assert_eq!(next_block_fetch(Some(11), 10, 12), Some((12, 12)));
+        // A complete hold asks no block.
+        assert_eq!(next_block_fetch(Some(12), 10, 12), None);
+        // A later checkpoint still asks only the new head.
+        assert_eq!(next_block_fetch(Some(12), 11, 14), Some((13, 14)));
+        // Genesis is never asked.
+        assert_eq!(next_block_fetch(None, 0, 4), Some((1, 4)));
+    }
+
+    #[test]
+    fn a_missed_checkpoint_slot_still_covers_the_window() {
+        let first = KnownBlock {
+            root: [1; 32],
+            parent: [8; 32],
+            commitments: vec![[2; 48]],
+        };
+        let head = KnownBlock {
+            root: [4; 32],
+            parent: [1; 32],
+            commitments: vec![[2; 48]],
+        };
+        let mut hold = ColumnHold::default();
+        let blocks = BTreeMap::from([(11, first), (14, head)]);
+        let once = take_block_answer(&mut hold, blocks.clone(), 10, 14, &PeerId::new("a"));
+        assert!(!once, "one peer does not settle the empty checkpoint slot");
+        let again = take_block_answer(&mut hold, blocks.clone(), 10, 14, &PeerId::new("a"));
+        assert!(!again, "the same peer does not confirm its own leading gap");
+        let reached = take_block_answer(&mut hold, blocks, 10, 14, &PeerId::new("b"));
+        assert!(reached, "a second peer confirms the missed checkpoint slot");
+        assert_eq!(hold.head, Some(14));
+        let job = Job::new(10, [1], hold.blocks).unwrap();
+        let progress = Progress::census(&job, true);
+        assert!(
+            progress.complete.contains(&10),
+            "the empty checkpoint slot is complete"
+        );
+        assert!(
+            progress.complete.contains(&12),
+            "an empty slot between linked blocks is complete"
+        );
+    }
+
+    #[test]
+    fn a_slot_zero_window_covers_from_the_first_served_block() {
+        let first = KnownBlock {
+            root: [1; 32],
+            parent: [0; 32],
+            commitments: vec![[2; 48]],
+        };
+        let head = KnownBlock {
+            root: [4; 32],
+            parent: [1; 32],
+            commitments: vec![[2; 48]],
+        };
+        let mut hold = ColumnHold::default();
+        let reached = take_block_answer(
+            &mut hold,
+            BTreeMap::from([(1, first), (4, head)]),
+            0,
+            4,
+            &PeerId::new("a"),
+        );
+        assert!(reached, "a window that starts at slot 0 covers from slot 1");
+        assert_eq!(hold.head, Some(4));
+    }
+
+    #[test]
+    fn a_known_parent_below_the_checkpoint_covers_the_gap() {
+        let ancestor = KnownBlock {
+            root: [8; 32],
+            parent: [0; 32],
+            commitments: vec![],
+        };
+        let first = KnownBlock {
+            root: [1; 32],
+            parent: [8; 32],
+            commitments: vec![[2; 48]],
+        };
+        let head = KnownBlock {
+            root: [4; 32],
+            parent: [1; 32],
+            commitments: vec![[2; 48]],
+        };
+        let mut hold = ColumnHold::default();
+        let reached = take_block_answer(
+            &mut hold,
+            BTreeMap::from([(9, ancestor), (11, first), (14, head)]),
+            10,
+            14,
+            &PeerId::new("a"),
+        );
+        assert!(
+            reached,
+            "a parent held below the checkpoint covers the empty slots"
+        );
+        assert_eq!(hold.head, Some(14));
+    }
+
+    #[test]
+    fn a_nearer_block_below_the_checkpoint_is_the_parent() {
+        let older = KnownBlock {
+            root: [8; 32],
+            parent: [0; 32],
+            commitments: vec![],
+        };
+        let nearer = KnownBlock {
+            root: [9; 32],
+            parent: [8; 32],
+            commitments: vec![],
+        };
+        let first = KnownBlock {
+            root: [1; 32],
+            parent: [8; 32],
+            commitments: vec![[2; 48]],
+        };
+        let head = KnownBlock {
+            root: [4; 32],
+            parent: [1; 32],
+            commitments: vec![[2; 48]],
+        };
+        let mut hold = ColumnHold::default();
+        let reached = take_block_answer(
+            &mut hold,
+            BTreeMap::from([(8, older), (9, nearer), (11, first), (14, head)]),
+            10,
+            14,
+            &PeerId::new("a"),
+        );
+        assert!(
+            !reached,
+            "an older matching root does not cover across a nearer block"
+        );
+        assert_ne!(hold.head, Some(14));
+    }
+
+    #[test]
+    fn a_second_peer_confirms_a_checkpoint_before_the_first_block() {
+        let first = KnownBlock {
+            root: [1; 32],
+            parent: [8; 32],
+            commitments: vec![[2; 48]],
+        };
+        let head = KnownBlock {
+            root: [4; 32],
+            parent: [1; 32],
+            commitments: vec![[2; 48]],
+        };
+        let blocks = BTreeMap::from([(40, first), (48, head)]);
+        let mut hold = ColumnHold::default();
+        let once = take_block_answer(&mut hold, blocks.clone(), 8, 48, &PeerId::new("a"));
+        assert!(
+            !once,
+            "one peer does not settle a checkpoint before the first block"
+        );
+        let reached = take_block_answer(&mut hold, blocks, 8, 48, &PeerId::new("b"));
+        assert!(
+            reached,
+            "a second peer confirms the slots before the first block"
+        );
+        assert_eq!(hold.head, Some(48));
+    }
+
+    #[test]
+    fn an_empty_leading_chunk_does_not_cover_the_window() {
+        let tail = KnownBlock {
+            root: [4; 32],
+            parent: [7; 32],
+            commitments: vec![[2; 48]],
+        };
+        let head = KnownBlock {
+            root: [5; 32],
+            parent: [4; 32],
+            commitments: vec![[2; 48]],
+        };
+        let mut hold = ColumnHold::default();
+        let reached = take_block_answer(
+            &mut hold,
+            BTreeMap::from([(138, tail), (400, head)]),
+            10,
+            400,
+            &PeerId::new("a"),
+        );
+        assert!(
+            !reached,
+            "an empty leading chunk does not cover the window head"
+        );
+        assert_ne!(
+            hold.head,
+            Some(400),
+            "the held head stays short of the window head"
+        );
+        let job = Job::new(10, [1], hold.blocks.clone()).unwrap();
+        let progress = Progress::census(&job, hold.head == Some(400));
+        assert!(
+            !progress.complete.contains(&10),
+            "the omitted checkpoint slot stays incomplete"
+        );
+        assert!(
+            !progress.complete.contains(&100),
+            "a slot in the empty leading chunk stays incomplete"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = dir.path().join("anchor");
+        std::fs::create_dir(&anchor).unwrap();
+        remember_progress(&anchor, 10, &progress);
+        let loaded = Progress::load(&progress_path(&anchor).unwrap(), 10)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !loaded.complete.contains(&100),
+            "the saved file leaves the omitted slot incomplete"
+        );
+        assert_eq!(
+            next_block_fetch(hold.head, 10, 400),
+            Some((10, 400)),
+            "the next fetch still asks the leading chunk"
+        );
+    }
+
     #[test]
     fn a_request_has_the_newest_blocks_within_the_byte_limit() {
         let half = IMPORT_BYTES / 2;

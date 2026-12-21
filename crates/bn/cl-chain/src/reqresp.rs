@@ -728,6 +728,14 @@ pub fn columns_by_root(
     Ok(served)
 }
 
+/// A backfill floor below a gap does not lower the serve range.
+fn safe_backfill(from: Option<Slot>, contiguous: Option<Slot>) -> Option<Slot> {
+    match (from, contiguous) {
+        (Some(from), Some(gap)) if from < gap => None,
+        (from, _) => from,
+    }
+}
+
 /// The lowest slot the column store may claim to serve: the highest of `first_stored_slot`
 /// ([`ColumnReader::first_stored_slot`]), `retained_from` ([`ColumnReader::retained_from`]: every
 /// column below it is pruned), `cgc_set_slot` (columns before it are of a smaller custody) and
@@ -930,12 +938,15 @@ impl ColumnServer {
                 let custody = das::custody_columns(self.node_id, record.cgc)
                     .map_err(|e| Refusal::Store(format!("custody: {e:?}")))?;
                 let (first, contiguous) = known_range(reader, chain.as_deref())?;
-                let floor = earliest_servable_slot(
-                    first,
-                    reader.retained_from()?,
-                    record.cgc_set_slot,
-                    contiguous,
-                );
+                let backfill = safe_backfill(reader.backfill_from()?, contiguous);
+                let cgc_set =
+                    backfill.map_or(record.cgc_set_slot, |from| record.cgc_set_slot.min(from));
+                let contiguous = match (contiguous, backfill) {
+                    (Some(slot), Some(from)) => Some(slot.min(from)),
+                    (contiguous, _) => contiguous,
+                };
+                let floor =
+                    earliest_servable_slot(first, reader.retained_from()?, cgc_set, contiguous);
                 // The floor slot is not claimed while a stored block there lacks a custody column.
                 let earliest = claim_from(floor, reader.incomplete_slot()?);
                 // A block between the finalized slot and the first block of the chain known
@@ -1001,7 +1012,11 @@ impl ColumnServer {
             .retained_from()
             .map_err(|e| e.to_string())?
             .unwrap_or(0);
-        Ok(record.cgc_set_slot.max(retained))
+        let contiguous = snapshot.contiguous_from().map_err(|e| e.to_string())?;
+        let backfill = snapshot.backfill_from().map_err(|e| e.to_string())?;
+        let cgc_set = safe_backfill(backfill, contiguous)
+            .map_or(record.cgc_set_slot, |from| record.cgc_set_slot.min(from));
+        Ok(cgc_set.max(retained))
     }
 
     /// The slot columns are served from while they are: `None` while nothing is (or the

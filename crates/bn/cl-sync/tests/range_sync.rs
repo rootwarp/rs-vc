@@ -641,6 +641,8 @@ impl Sync {
             waits,
             progress,
             start_backfill: Arc::clone(&start_backfill),
+            node_id: None,
+            custody_group_count: 4,
         };
         Self {
             state,

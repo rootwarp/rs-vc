@@ -53,6 +53,9 @@ pub enum Error {
     /// and must not come back.
     #[error("slot {slot} is at or below the finalized slot {finalized_slot}")]
     SlotFinalized { slot: u64, finalized_slot: u64 },
+    /// The slot is below the retained-from slot: retention already dropped it.
+    #[error("slot {slot} is below the retained-from slot {retained_from}")]
+    SlotPruned { slot: u64, retained_from: u64 },
     /// The block root was pruned as an orphan
     /// ([`ColumnWriter::prune_orphaned`](crate::ColumnWriter::prune_orphaned)); its columns must
     /// not come back.

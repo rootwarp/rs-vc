@@ -23,10 +23,10 @@ use crate::{
     error::{Error, Result},
     keys::{
         block_prefix, column_key, decode_column_key, BlockLink, BlockRoot, ADVERTISED_CGC_KEY,
-        ATTNETS_KEY, CGC_KEY, CGC_SET_SLOT_KEY, COLUMNS_TABLE, COMPLETE_THROUGH_KEY,
-        CONTIGUOUS_FROM_KEY, CUSTODY_COLUMNS_KEY, FINALIZED_SLOT_KEY, FIRST_STORED_SLOT_KEY,
-        INCOMPLETE_SLOT_KEY, LINKS_TABLE, METADATA_SEQ_KEY, META_TABLE, RETAINED_FROM_KEY,
-        ROOTS_TABLE,
+        ATTNETS_KEY, BACKFILL_FROM_KEY, CGC_KEY, CGC_SET_SLOT_KEY, COLUMNS_TABLE,
+        COMPLETE_THROUGH_KEY, CONTIGUOUS_FROM_KEY, CUSTODY_COLUMNS_KEY, FINALIZED_SLOT_KEY,
+        FIRST_STORED_SLOT_KEY, INCOMPLETE_SLOT_KEY, LINKS_TABLE, METADATA_SEQ_KEY, META_TABLE,
+        RETAINED_FROM_KEY, ROOTS_TABLE,
     },
     reader::{
         meta_u64, read_custody_columns, retained_from, scan_block, stored_link, stored_slot,
@@ -454,7 +454,9 @@ impl ColumnWriter {
     /// - A [`BlockLink::Gap`] or a pending link never replaces a [`BlockLink::Start`] or
     ///   [`BlockLink::Parent`] the block was stored with, a pending link never replaces a gap,
     ///   and a gap never replaces a pending link (a walk that failed once says nothing of the
-    ///   target: [`Self::settle_pending`] decides); any other link replaces the stored one.
+    ///   target: [`Self::settle_pending`] decides). A [`BlockLink::Start`] or
+    ///   [`BlockLink::Parent`] never replaces a stored [`BlockLink::Start`] or
+    ///   [`BlockLink::Parent`]. Any other link replaces the stored one.
     /// - A gap that is kept raises the contiguous-from slot ([`ColumnReader::contiguous_from`])
     ///   to `slot` in the same transaction; a pending link raises nothing.
     /// - Every stored block pending on this block's root links to it, in the same transaction.
@@ -500,6 +502,92 @@ impl ColumnWriter {
         branch: Branch,
         columns: &[Column<'_>],
     ) -> std::result::Result<WriteReport, WriteFailed> {
+        self.write_columns_checked(slot, block_root, link, branch, columns, false)
+    }
+
+    pub fn write_retained_block_columns(
+        &self,
+        slot: u64,
+        block_root: &BlockRoot,
+        link: BlockLink,
+        columns: &[Column<'_>],
+    ) -> std::result::Result<WriteReport, WriteFailed> {
+        self.write_columns_checked(slot, block_root, link, Branch::Finalized, columns, true)
+    }
+
+    /// Records the backfill floor at the start of the custody-complete prefix.
+    /// The prefix does not cross a gap or a pending link. A later gap raises the floor, or
+    /// clears it when the prefix above the gap is not custody-complete.
+    pub fn note_backfill_floor(&self) -> Result<()> {
+        let _ops = lock(&self.column_ops);
+        self.write_txn(Priority::Background, |txn| {
+            let Some(first) = meta_u64(txn, FIRST_STORED_SLOT_KEY)? else {
+                return Ok(Commit::No(()));
+            };
+            let required = read_custody_columns(txn)?;
+            if required.is_empty() {
+                return Ok(Commit::No(()));
+            }
+            let barrier = link_barrier(txn)?;
+            let start = barrier.map_or(first, |slot| first.max(slot));
+            let current = meta_u64(txn, BACKFILL_FROM_KEY)?;
+            if !custody_prefix(txn, start, &required)? {
+                if let Some(held) = current {
+                    if barrier.is_some_and(|slot| held < slot) {
+                        del_meta(txn, BACKFILL_FROM_KEY)?;
+                        return Ok(Commit::Yes(()));
+                    }
+                }
+                return Ok(Commit::No(()));
+            }
+            // A verified floor already sits below this barrier. Raising the backfill key
+            // would pin the serve range on a stale checkpoint gap.
+            if meta_u64(txn, CONTIGUOUS_FROM_KEY)?.is_some_and(|from| from < start) {
+                return Ok(Commit::No(()));
+            }
+            if current == Some(start) {
+                return Ok(Commit::No(()));
+            }
+            put_meta_u64(txn, BACKFILL_FROM_KEY, start)?;
+            Ok(Commit::Yes(()))
+        })
+    }
+
+    /// Lowers the serving floor to `slot` after the caller has verified a contiguous
+    /// custody-complete canonical prefix from `slot`. `links` replace a gap or a pending
+    /// link on that finalized walk with [`BlockLink::Parent`] of the previous blob-carrying
+    /// block. The lowest block stays [`BlockLink::Pending`] until its parent is stored.
+    /// A link above the finalized slot is left unchanged.
+    pub fn record_serving_floor(&self, slot: u64, links: &[(BlockRoot, BlockLink)]) -> Result<()> {
+        let _ops = lock(&self.column_ops);
+        self.write_txn(Priority::Background, |txn| {
+            let required = read_custody_columns(txn)?;
+            if required.is_empty() || !custody_prefix(txn, slot, &required)? {
+                return Ok(Commit::No(()));
+            }
+            apply_finalized_links(txn, slot, links)?;
+            let mut changed = false;
+            if meta_u64(txn, BACKFILL_FROM_KEY)?.is_none_or(|held| slot < held) {
+                put_meta_u64(txn, BACKFILL_FROM_KEY, slot)?;
+                changed = true;
+            }
+            if meta_u64(txn, CONTIGUOUS_FROM_KEY)?.is_some_and(|from| slot < from) {
+                put_meta_u64(txn, CONTIGUOUS_FROM_KEY, slot)?;
+                changed = true;
+            }
+            Ok(if changed { Commit::Yes(()) } else { Commit::No(()) })
+        })
+    }
+
+    fn write_columns_checked(
+        &self,
+        slot: u64,
+        block_root: &BlockRoot,
+        link: BlockLink,
+        branch: Branch,
+        columns: &[Column<'_>],
+        retained: bool,
+    ) -> std::result::Result<WriteReport, WriteFailed> {
         let refused = |error| WriteFailed { committed: WriteReport::default(), error };
         validate_batch(columns).map_err(refused)?;
         let mut orphans = lock(&self.column_ops);
@@ -518,7 +606,13 @@ impl ColumnWriter {
                 orphans.insert(*block_root, Some(slot));
             }
         }
-        if let Some(finalized_slot) = finalized {
+        if retained {
+            if let Some(retained_from) = self.reader.retained_from().map_err(refused)? {
+                if slot < retained_from {
+                    return Err(refused(Error::SlotPruned { slot, retained_from }));
+                }
+            }
+        } else if let Some(finalized_slot) = finalized {
             return Err(refused(Error::SlotFinalized { slot, finalized_slot }));
         }
         if orphaned {
@@ -1116,6 +1210,7 @@ fn write_link(
     let linked = |l: BlockLink| matches!(l, BlockLink::Start | BlockLink::Parent(_));
     let keep = match (stored, link) {
         (Some(s), BlockLink::Gap | BlockLink::Pending(..)) if linked(s) => true,
+        (Some(s), new) if linked(s) && linked(new) => true,
         (Some(BlockLink::Gap), BlockLink::Pending(..))
         | (Some(BlockLink::Pending(..)), BlockLink::Gap) => true,
         _ => false,
@@ -1438,6 +1533,72 @@ fn last_stored_slot(txn: &impl ReadTxn) -> Result<Option<u64>> {
     Ok(Some(slot))
 }
 
+/// Replaces a gap or pending link on the verified finalized walk.
+/// A block above the finalized slot keeps its link.
+fn apply_finalized_links(
+    txn: &RwTxn<'_>,
+    floor: u64,
+    links: &[(BlockRoot, BlockLink)],
+) -> Result<()> {
+    let Some(finalized) = meta_u64(txn, FINALIZED_SLOT_KEY)? else {
+        return Ok(());
+    };
+    for (root, link) in links {
+        let Some(slot) = stored_slot(txn, root)? else {
+            continue;
+        };
+        if slot < floor || slot > finalized {
+            continue;
+        }
+        if matches!(stored_link(txn, root)?, Some(BlockLink::Gap | BlockLink::Pending(..))) {
+            put_link(txn, root, *link)?;
+        }
+    }
+    Ok(())
+}
+
+/// The highest slot of a stored block whose link is a gap or pending.
+fn link_barrier(txn: &impl ReadTxn) -> Result<Option<u64>> {
+    let links = txn.open_table(Some(LINKS_TABLE))?;
+    let mut cursor = txn.cursor(&links)?;
+    let mut barrier = None;
+    let mut row = cursor.first::<Vec<u8>, Vec<u8>>()?;
+    while let Some((key, _)) = row {
+        let root: BlockRoot =
+            key.as_slice().try_into().map_err(|_| Error::Corrupt { table: LINKS_TABLE })?;
+        if let Some(BlockLink::Gap | BlockLink::Pending(..)) = stored_link(txn, &root)? {
+            if let Some(slot) = stored_slot(txn, &root)? {
+                barrier = Some(barrier.map_or(slot, |held: u64| held.max(slot)));
+            }
+        }
+        row = cursor.next::<Vec<u8>, Vec<u8>>()?;
+    }
+    Ok(barrier)
+}
+
+fn custody_prefix(txn: &impl ReadTxn, first: u64, required: &[u64]) -> Result<bool> {
+    let stop = meta_u64(txn, INCOMPLETE_SLOT_KEY)?;
+    if stop == Some(first) {
+        return Ok(false);
+    }
+    let roots = txn.open_table(Some(ROOTS_TABLE))?;
+    let mut cursor = txn.cursor(&roots)?;
+    let mut row = cursor.first::<Vec<u8>, Vec<u8>>()?;
+    while let Some((root, slot_bytes)) = row {
+        let corrupt = || Error::Corrupt { table: ROOTS_TABLE };
+        let slot = u64::from_be_bytes(slot_bytes.as_slice().try_into().map_err(|_| corrupt())?);
+        let root: BlockRoot = root.as_slice().try_into().map_err(|_| corrupt())?;
+        if slot >= first
+            && stop.is_none_or(|hole| slot < hole)
+            && !covers(txn, slot, &root, required)?
+        {
+            return Ok(false);
+        }
+        row = cursor.next::<Vec<u8>, Vec<u8>>()?;
+    }
+    Ok(true)
+}
+
 /// Whether `root` at `slot` holds every index in `required`.
 fn covers(txn: &impl ReadTxn, slot: u64, root: &BlockRoot, required: &[u64]) -> Result<bool> {
     let columns = txn.open_table(Some(COLUMNS_TABLE))?;
@@ -1739,6 +1900,18 @@ mod tests {
         assert_eq!(reader.contiguous_from().unwrap(), None, "a start is no gap");
         write_linked(&writer, 12, &ROOT_B, BlockLink::Parent(ROOT_A));
         assert_eq!(reader.link_of(&ROOT_B).unwrap(), Some(BlockLink::Parent(ROOT_A)));
+        write_linked(&writer, 12, &ROOT_B, BlockLink::Parent([0xee; 32]));
+        assert_eq!(
+            reader.link_of(&ROOT_B).unwrap(),
+            Some(BlockLink::Parent(ROOT_A)),
+            "a stored parent link stays"
+        );
+        write_linked(&writer, 10, &ROOT_A, BlockLink::Parent(ROOT_B));
+        assert_eq!(
+            reader.link_of(&ROOT_A).unwrap(),
+            Some(BlockLink::Start),
+            "a stored start link stays"
+        );
         // A gap moves the contiguous slot up to the block's slot, never down.
         write_linked(&writer, 20, &[0xcc; 32], BlockLink::Gap);
         assert_eq!(reader.contiguous_from().unwrap(), Some(20));
@@ -1975,6 +2148,81 @@ mod tests {
             Err(Error::SlotMismatch { stored: 5, given: 6 })
         ));
         assert_eq!(writer.reader().columns_for_root(&ROOT_A).unwrap().len(), 1);
+    }
+
+    /// A retained write stores a column at a finalized slot. A slot below retained-from is refused.
+    #[test]
+    fn a_retained_write_stores_a_finalized_slot_inside_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+        write_start(&writer, 3, &ROOT_A, &[0]);
+        writer.finalize(3, &HashSet::from([ROOT_A]), 0).unwrap();
+        let ssz = sidecar(3, 1);
+        writer
+            .write_retained_block_columns(
+                3,
+                &ROOT_A,
+                BlockLink::Start,
+                &[Column { index: 1, ssz: &ssz }],
+            )
+            .unwrap();
+        assert_eq!(
+            writer.reader().get(&ROOT_A, 1).unwrap().as_deref(),
+            Some(ssz.as_slice()),
+            "the retained write stores the missing custody column"
+        );
+        writer.prune_before(4).unwrap();
+        let err = writer
+            .write_retained_block_columns(
+                3,
+                &ROOT_A,
+                BlockLink::Start,
+                &[Column { index: 1, ssz: &ssz }],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err.error, Error::SlotPruned { slot: 3, retained_from: 4 }),
+            "a slot below retained-from is refused: {err:?}"
+        );
+    }
+
+    #[test]
+    fn a_later_gap_raises_the_backfill_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+        writer.set_custody_columns(&[1]).unwrap();
+        write_start(&writer, 10, &ROOT_A, &[1]);
+        write_linked(&writer, 11, &ROOT_B, BlockLink::Parent(ROOT_A));
+        writer.note_backfill_floor().unwrap();
+        assert_eq!(writer.reader().backfill_from().unwrap(), Some(10));
+        write_linked(&writer, 20, &[0xcc; 32], BlockLink::Gap);
+        writer.note_backfill_floor().unwrap();
+        let floor = writer.reader().backfill_from().unwrap();
+        assert!(
+            floor.is_none_or(|slot| slot >= 20),
+            "a later gap raises the backfill floor: {floor:?}"
+        );
+        assert_eq!(
+            writer.reader().contiguous_from().unwrap(),
+            Some(20),
+            "the contiguous slot stays at the gap"
+        );
+    }
+
+    #[test]
+    fn a_later_incomplete_slot_still_records_the_backfill_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+        writer.set_custody_columns(&[0, 1]).unwrap();
+        write_start(&writer, 3, &ROOT_A, &[0, 1]);
+        write_linked(&writer, 4, &ROOT_B, BlockLink::Parent(ROOT_A));
+        assert_eq!(writer.reader().incomplete_slot().unwrap(), Some(4));
+        writer.note_backfill_floor().unwrap();
+        assert_eq!(
+            writer.reader().backfill_from().unwrap(),
+            Some(3),
+            "the complete prefix from the first stored slot is the backfill floor"
+        );
     }
 
     #[test]

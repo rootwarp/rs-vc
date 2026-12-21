@@ -77,6 +77,11 @@ impl Batch {
         Some(Self::pending(start_slot, last.min(target)))
     }
 
+    /// Slots `start..=last`. `None` if `last` is before `start`.
+    pub(crate) fn from_slots(start: Slot, last: Slot) -> Option<Self> {
+        (last >= start).then(|| Self::pending(start, last))
+    }
+
     /// The slots after `after`, at most `count` of them and none after `target`. It has no edges, so one
     /// peer can give a short range alone. `None` if no slot is left.
     pub(crate) fn span(after: Slot, target: Slot, count: u64) -> Option<Self> {

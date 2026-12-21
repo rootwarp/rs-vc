@@ -1046,6 +1046,7 @@ name = "cl-sync"
 version = "0.9.0"
 dependencies = [
  "alloy-primitives",
+ "bs58",
  "bytes",
  "consensus-types",
  "ethereum_ssz",

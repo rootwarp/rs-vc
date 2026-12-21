@@ -164,6 +164,8 @@ pub struct SyncLoop<T> {
     pub progress: watch::Sender<Report>,
     /// `StartBackfill`: a backfill that waits or stopped tries again now.
     pub start_backfill: Arc<Notify>,
+    pub node_id: Option<consensus_types::primitives::U256>,
+    pub custody_group_count: u64,
 }
 
 /// The report before the first round.

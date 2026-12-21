@@ -284,6 +284,8 @@ async fn the_loop_gives_a_new_chain_its_anchor() {
         },
         progress,
         start_backfill: Arc::default(),
+        node_id: None,
+        custody_group_count: 4,
     };
     let anchored = reports.wait_for(|report| match report {
         // Then it asks for the peers, and the server has no cl-p2p.

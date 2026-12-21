@@ -1,6 +1,7 @@
 use super::*;
 use crate::canon::{CanonicalChain, ChainView};
 use cl_chain_columns::Column;
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// The custody columns of node `U256::MAX` (`get_custody_groups(U256::MAX, 4)`).
@@ -46,6 +47,17 @@ fn put_root(writer: &ColumnWriter, slot: u64, root: Root, link: BlockLink, indic
 
 /// Stores one linked chain of blocks at `slots` (roots [`root`]), each with `indices`; the
 /// first a start.
+fn put_retained(writer: &ColumnWriter, slot: u64, root: Root, link: BlockLink, indices: &[u64]) {
+    let bytes: Vec<_> = indices.iter().map(|&i| (i, ssz(slot, i))).collect();
+    let columns: Vec<_> = bytes
+        .iter()
+        .map(|(index, ssz)| Column { index: *index, ssz })
+        .collect();
+    writer
+        .write_retained_block_columns(slot, &root, link, &columns)
+        .unwrap();
+}
+
 fn chain(writer: &ColumnWriter, slots: &[u64], indices: &[u64]) {
     let mut link = BlockLink::Start;
     for &slot in slots {
@@ -2283,6 +2295,149 @@ pub(super) mod by_range {
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::Unimplemented);
     }
+}
+
+#[test]
+fn a_complete_backfill_lowers_the_serving_floor() {
+    let (_dir, writer) = store();
+    chain(&writer, &[10, 11, 12], &CUSTODY);
+    let writer = Arc::new(writer);
+    open_custody(&writer, 12);
+    let server = ColumnServer::new(
+        Arc::clone(&writer) as Arc<dyn ColumnStore>,
+        U256::MAX,
+        Arc::new(Fixed),
+        ServeBudget::default(),
+    )
+    .following(following_every_block());
+    assert_eq!(server.earliest_available_slot(), Some(12));
+    writer.note_backfill_floor().unwrap();
+    assert_eq!(
+        server.earliest_available_slot(),
+        Some(10),
+        "a complete backfill lowers earliest_available_slot to the first stored slot"
+    );
+}
+
+#[test]
+fn a_gap_does_not_lower_the_serving_floor() {
+    let (_dir, writer) = store();
+    chain(&writer, &[10, 11], &CUSTODY);
+    put_root(&writer, 13, root(13), BlockLink::Gap, &CUSTODY);
+    put_root(&writer, 14, root(14), BlockLink::Parent(root(13)), &CUSTODY);
+    let writer = Arc::new(writer);
+    open_custody(&writer, 14);
+    let server = ColumnServer::new(
+        Arc::clone(&writer) as Arc<dyn ColumnStore>,
+        U256::MAX,
+        Arc::new(Fixed),
+        ServeBudget::default(),
+    )
+    .following(following_every_block());
+    assert_eq!(server.earliest_available_slot(), Some(14));
+    writer.note_backfill_floor().unwrap();
+    assert_eq!(
+        writer.reader().contiguous_from().unwrap(),
+        Some(13),
+        "a gap keeps the contiguous slot"
+    );
+    let backfill = writer.reader().backfill_from().unwrap();
+    assert!(
+        backfill.is_none_or(|slot| slot >= 13),
+        "the backfill floor does not cross the gap: {backfill:?}"
+    );
+    let earliest = server.earliest_available_slot();
+    assert!(
+        earliest.is_some_and(|slot| slot >= 13),
+        "earliest_available_slot stays at the gap: {earliest:?}"
+    );
+    let answer = server.by_range(12, 1, &CUSTODY, None);
+    assert!(
+        answer.is_err(),
+        "a request for the gap slot is not an empty success: {answer:?}"
+    );
+}
+
+#[test]
+fn a_checkpoint_gap_drops_after_backfill_chunks() {
+    let (_dir, writer) = store();
+    put_root(&writer, 14, root(14), BlockLink::Gap, &CUSTODY);
+    writer
+        .finalize_held(14, &HashSet::from([root(14)]), 14, 14)
+        .unwrap();
+    let writer = Arc::new(writer);
+    open_custody(&writer, 14);
+    let server = ColumnServer::new(
+        Arc::clone(&writer) as Arc<dyn ColumnStore>,
+        U256::MAX,
+        Arc::new(Fixed),
+        ServeBudget::default(),
+    )
+    .following(following_every_block());
+    assert_eq!(server.earliest_available_slot(), Some(14));
+    put_retained(&writer, 10, root(10), BlockLink::Start, &CUSTODY);
+    put_retained(&writer, 11, root(11), BlockLink::Parent(root(10)), &CUSTODY);
+    put_retained(&writer, 12, root(12), BlockLink::Parent(root(11)), &CUSTODY);
+    put_retained(&writer, 13, root(13), BlockLink::Parent(root(12)), &CUSTODY);
+    assert_eq!(
+        server.earliest_available_slot(),
+        Some(14),
+        "a checkpoint gap keeps the serving floor until the prefix is verified"
+    );
+    writer.record_serving_floor(10, &[]).unwrap();
+    writer.note_backfill_floor().unwrap();
+    assert_eq!(
+        server.earliest_available_slot(),
+        Some(10),
+        "a complete backfill below the anchor lowers earliest_available_slot"
+    );
+}
+
+#[test]
+fn a_newest_first_backfill_serves_across_chunk_boundaries() {
+    let (_dir, writer) = store();
+    put_root(&writer, 14, root(14), BlockLink::Gap, &CUSTODY);
+    writer
+        .finalize_held(14, &HashSet::from([root(14)]), 14, 14)
+        .unwrap();
+    let writer = Arc::new(writer);
+    open_custody(&writer, 14);
+    put_retained(
+        &writer,
+        13,
+        root(13),
+        BlockLink::Pending(root(12), 12),
+        &CUSTODY,
+    );
+    writer
+        .record_serving_floor(13, &[(root(14), BlockLink::Parent(root(13)))])
+        .unwrap();
+    put_retained(&writer, 12, root(12), BlockLink::Start, &CUSTODY);
+    writer.record_serving_floor(12, &[]).unwrap();
+    put_root(&writer, 15, root(15), BlockLink::Gap, &CUSTODY);
+    writer.record_serving_floor(12, &[]).unwrap();
+    assert_eq!(
+        writer.reader().link_of(&root(13)).unwrap(),
+        Some(BlockLink::Parent(root(12))),
+        "the older chunk resolves the pending link"
+    );
+    assert_eq!(
+        writer.reader().link_of(&root(15)).unwrap(),
+        Some(BlockLink::Gap),
+        "an unfinalized gap stays a gap"
+    );
+    let server = ColumnServer::new(
+        Arc::clone(&writer) as Arc<dyn ColumnStore>,
+        U256::MAX,
+        Arc::new(Fixed),
+        ServeBudget::default(),
+    );
+    let served = server.by_range(12, 3, &[CUSTODY[0]], None).unwrap();
+    let slots: Vec<u64> = served.iter().map(|column| column.slot).collect();
+    assert!(
+        slots.contains(&12) && slots.contains(&13) && slots.contains(&14),
+        "the range serves both chunks and the anchor: {slots:?}"
+    );
 }
 
 #[test]

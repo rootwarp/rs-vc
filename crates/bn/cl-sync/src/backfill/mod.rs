@@ -8,20 +8,18 @@
 //! [`Job`] has the checkpoint, the custody indexes, and the blocks already imported. Planning
 //! turns that into `DataColumnSidecarsByRange` batches. No batch holds sidecar bytes. [`run`]
 //! holds one answer's SSZ until each complete slot is verified and imported, then drops it.
-//! Nothing here is written to disk, and no task is spawned.
+//! The service keeps [`Progress`] in `data_dir`. No task is spawned.
 //!
 //! A slot is complete when every custody index arrived, each cell's `VerifyKzg` settled `VALID`,
 //! and `ImportBatch` accepted those sidecars (`backfill` set, no blocks). [`Progress::earliest_available_slot`]
 //! starts at the slot after the newest block and steps down only through complete slots. A slot
 //! with no block is complete. A missing column leaves the claim at the slot after the hole.
-//!
-//! No binary calls this. cl-chain's `ImportBatch` still refuses `data_columns`
-//! (`no import of data columns yet`). The caller that accepts the batch is the test's chain.
 
 pub mod blocks;
 mod column;
 pub(crate) mod fill;
-mod plan;
+mod peer;
+pub(crate) mod plan;
 mod rpc;
 mod walk;
 
@@ -31,10 +29,13 @@ use column::Bad;
 use consensus_types::caps::NetworkCaps;
 use consensus_types::das::NUMBER_OF_COLUMNS;
 use consensus_types::EthSpec;
+use ethswarm_proto::common::ErrorCode;
 use ipc::{ContractError, Link};
 use plan::{earliest, Batch};
 use rpc::{Imported, Services, Verdict};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use tonic::client::GrpcService;
 use tonic::codegen::{Body, Bytes, StdError};
 
@@ -49,6 +50,8 @@ const IMPORT_COLUMN_OVERHEAD: usize = 96;
 pub struct KnownBlock {
     /// `beacon_block_root` the sidecar must name.
     pub root: [u8; 32],
+    /// `parent_root` of the block. A later block continues the chain only when it names the previous root.
+    pub parent: [u8; 32],
     /// `blob_kzg_commitments` of the block's bid, one per cell.
     pub commitments: Vec<[u8; 48]>,
 }
@@ -131,10 +134,20 @@ impl Progress {
     /// there is no block.
     #[must_use]
     pub fn start(job: &Job) -> Self {
+        Self::census(job, true)
+    }
+
+    /// A slot with no blob block is complete when `trust_gaps` is set, or when the census holds
+    /// that slot and its block has no blobs. A short block answer keeps `trust_gaps` clear, so
+    /// an omitted slot stays incomplete.
+    pub(crate) fn census(job: &Job, trust_gaps: bool) -> Self {
         let mut complete = BTreeSet::new();
         if let Some(through) = job.through() {
             for slot in job.checkpoint..=through {
-                if job.block(slot).is_none() {
+                if job.block(slot).is_some() {
+                    continue;
+                }
+                if trust_gaps || job.blocks.contains_key(&slot) {
                     complete.insert(slot);
                 }
             }
@@ -145,6 +158,119 @@ impl Progress {
             complete,
         }
     }
+
+    pub(crate) fn save(&self, path: &Path, checkpoint: u64) -> std::io::Result<()> {
+        let saved = Saved {
+            checkpoint,
+            earliest_available_slot: self.earliest_available_slot,
+            imported: self.imported.iter().copied().collect(),
+            complete: self.complete.iter().copied().collect(),
+        };
+        std::fs::write(
+            path,
+            serde_json::to_vec(&saved).map_err(std::io::Error::other)?,
+        )
+    }
+
+    pub(crate) fn load(path: &Path, checkpoint: u64) -> std::io::Result<Option<Self>> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(why) => return Err(why),
+        };
+        let saved: Saved = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+        if saved.checkpoint > checkpoint {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            earliest_available_slot: saved.earliest_available_slot.max(checkpoint),
+            imported: saved
+                .imported
+                .into_iter()
+                .filter(|(s, _)| *s >= checkpoint)
+                .collect(),
+            complete: saved
+                .complete
+                .into_iter()
+                .filter(|s| *s >= checkpoint)
+                .collect(),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_job(job: &Job, saved: Self) -> Self {
+        Self::merge(job, saved, true)
+    }
+
+    /// Keeps imported columns. A saved complete slot stays complete when its columns are in, or
+    /// when it still has no blob block. A slot that now has a blob block, and lacks a column,
+    /// does not stay complete.
+    pub(crate) fn merge(job: &Job, saved: Self, trust_gaps: bool) -> Self {
+        let mut next = Self::census(job, trust_gaps);
+        let through = job.through().unwrap_or(job.checkpoint.saturating_sub(1));
+        let keep = |slot: u64| slot >= job.checkpoint && slot <= through;
+        next.imported = saved
+            .imported
+            .into_iter()
+            .filter(|(slot, _)| keep(*slot))
+            .collect();
+        for slot in saved.complete {
+            if !keep(slot) {
+                continue;
+            }
+            if columns_imported(job, slot, &next.imported) {
+                next.complete.insert(slot);
+                continue;
+            }
+            if job.block(slot).is_some() {
+                continue;
+            }
+            if trust_gaps || job.blocks.contains_key(&slot) {
+                next.complete.insert(slot);
+            }
+        }
+        next.earliest_available_slot = earliest(job.checkpoint, job.through(), &next.complete);
+        next
+    }
+}
+
+/// Every custody column of `slot` is in `imported`.
+fn columns_imported(job: &Job, slot: u64, imported: &BTreeSet<(u64, u64)>) -> bool {
+    !job.columns.is_empty()
+        && job
+            .columns
+            .iter()
+            .all(|index| imported.contains(&(slot, *index)))
+}
+
+/// The progress of one round, and the error that stopped it.
+pub(crate) struct Filled {
+    pub progress: Progress,
+    pub error: Option<Error>,
+}
+
+impl Filled {
+    fn ok(progress: Progress) -> Self {
+        Self {
+            progress,
+            error: None,
+        }
+    }
+
+    fn result(self) -> Result<Progress, Error> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(self.progress),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    checkpoint: u64,
+    earliest_available_slot: u64,
+    imported: Vec<(u64, u64)>,
+    complete: Vec<u64>,
 }
 
 /// Why backfill stopped.
@@ -159,20 +285,9 @@ pub enum Error {
 }
 
 /// Fills `job` from `progress` onward.
-///
-/// `network` caps each sidecar: a column will not decode without one. One peer. A short answer
-/// is not a fault: the missing columns stay incomplete and the next call asks for those slots
-/// again. A sidecar that does not decode, names another block, or fails `VerifyKzg` is one
-/// penalty and does not complete its slot.
-///
-/// # Errors
-///
-/// The stream to cl-p2p, cl-verify, or cl-chain failed. Slots accepted before that stay in the
-/// caller's previous `progress` only when this returns `Err`: import of a later slot is not
-/// rolled back on the chain, and the caller may run again.
 pub async fn run<E, T>(
     job: &Job,
-    mut progress: Progress,
+    progress: Progress,
     link: &Link,
     network: &NetworkCaps,
     transport: T,
@@ -185,40 +300,241 @@ where
     T::ResponseBody: Body<Data = Bytes> + Send + 'static,
     <T::ResponseBody as Body>::Error: Into<StdError> + Send,
 {
+    run_peers::<E, _>(job, progress, link, network, transport, &[peer]).await
+}
+
+pub(crate) async fn run_peers<E, T>(
+    job: &Job,
+    progress: Progress,
+    link: &Link,
+    network: &NetworkCaps,
+    transport: T,
+    peers: &[&str],
+) -> Result<Progress, Error>
+where
+    E: EthSpec,
+    T: GrpcService<tonic::body::Body> + Clone,
+    T::Error: Into<StdError>,
+    T::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <T::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
+    run_peers_filled::<E, _>(job, progress, link, network, transport, peers)
+        .await
+        .result()
+}
+
+pub(crate) async fn run_peers_filled<E, T>(
+    job: &Job,
+    progress: Progress,
+    link: &Link,
+    network: &NetworkCaps,
+    transport: T,
+    peers: &[&str],
+) -> Filled
+where
+    E: EthSpec,
+    T: GrpcService<tonic::body::Body> + Clone,
+    T::Error: Into<StdError>,
+    T::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <T::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
     let batches = job.plan(&progress.complete);
     if batches.is_empty() {
-        return Ok(progress);
+        return Filled::ok(progress);
     }
-    let mut services = Services::connect(transport, link).await?;
-    for batch in &batches {
-        let answer = services.columns(peer, batch).await?;
-        if answer.invalid {
-            services.report(peer, "invalid").await?;
-            continue;
+    let services = match Services::connect(transport, link).await {
+        Ok(services) => services,
+        Err(error) => {
+            return Filled {
+                progress,
+                error: Some(error),
+            }
         }
-        if answer.dropped {
-            services.report(peer, "envelope").await?;
+    };
+    fill::<E, _, _>(job, progress, link, network, services, peers, None, |_| {}).await
+}
+
+pub(crate) struct Sources<'a> {
+    pub peers: &'a [String],
+    pub custody_group_count: Option<u64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_on_chain_custody<E, T, F>(
+    job: &Job,
+    progress: Progress,
+    link: &Link,
+    network: &NetworkCaps,
+    chain: T,
+    p2p: T,
+    sources: Sources<'_>,
+    on_progress: F,
+) -> Filled
+where
+    E: EthSpec,
+    T: GrpcService<tonic::body::Body> + Clone,
+    T::Error: Into<StdError>,
+    T::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <T::ResponseBody as Body>::Error: Into<StdError> + Send,
+    F: FnMut(&Progress),
+{
+    let batches = job.plan(&progress.complete);
+    if batches.is_empty() {
+        return Filled::ok(progress);
+    }
+    let names: Vec<&str> = sources.peers.iter().map(String::as_str).collect();
+    let services = match Services::connect_split(chain, p2p, link).await {
+        Ok(services) => services,
+        Err(error) => {
+            return Filled {
+                progress,
+                error: Some(error),
+            }
         }
-        if let Some(reason) = answer.fault {
-            services.report(peer, reason).await?;
-            continue;
-        }
-        let mut by_slot: BTreeMap<u64, BTreeMap<u64, ethswarm_proto::common::Envelope>> =
+    };
+    fill::<E, _, _>(
+        job,
+        progress,
+        link,
+        network,
+        services,
+        &names,
+        sources.custody_group_count,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fill<E, T, F>(
+    job: &Job,
+    mut progress: Progress,
+    link: &Link,
+    network: &NetworkCaps,
+    services: Services<T>,
+    peers: &[&str],
+    custody_group_count: Option<u64>,
+    mut on_progress: F,
+) -> Filled
+where
+    E: EthSpec,
+    T: GrpcService<tonic::body::Body> + Clone,
+    T::Error: Into<StdError>,
+    T::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <T::ResponseBody as Body>::Error: Into<StdError> + Send,
+    F: FnMut(&Progress),
+{
+    let error = drive::<E, _, _>(
+        job,
+        &mut progress,
+        link,
+        network,
+        services,
+        peers,
+        custody_group_count,
+        &mut on_progress,
+    )
+    .await
+    .err();
+    on_progress(&progress);
+    Filled { progress, error }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive<E, T, F>(
+    job: &Job,
+    progress: &mut Progress,
+    link: &Link,
+    network: &NetworkCaps,
+    mut services: Services<T>,
+    peers: &[&str],
+    custody_group_count: Option<u64>,
+    on_progress: &mut F,
+) -> Result<(), Error>
+where
+    E: EthSpec,
+    T: GrpcService<tonic::body::Body> + Clone,
+    T::Error: Into<StdError>,
+    T::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <T::ResponseBody as Body>::Error: Into<StdError> + Send,
+    F: FnMut(&Progress),
+{
+    let mut pending: Vec<plan::Batch> = job.plan(&progress.complete);
+    pending.reverse();
+    while let Some(batch) = pending.pop() {
+        let mut by_slot: BTreeMap<u64, BTreeMap<u64, (String, ethswarm_proto::common::Envelope)>> =
             BTreeMap::new();
-        for column in answer.columns {
-            let Some(index) = column::peek_index(&column.ssz) else {
-                services.report(peer, Bad::Decode.reason()).await?;
-                continue;
+        let mut overloaded = false;
+        for peer in peers {
+            if batch_full(&batch, &by_slot) {
+                break;
+            }
+            let mut asked = batch.clone();
+            if let Some(cgc) = custody_group_count {
+                if let Some(held) = peer::custody(peer, cgc) {
+                    asked.columns.retain(|index| held.contains(index));
+                    if asked.columns.is_empty() {
+                        continue;
+                    }
+                }
+            }
+            let answer = match services.columns(peer, &asked).await {
+                Ok(answer) => answer,
+                Err(why) if peer_miss(&why) => continue,
+                Err(why) => return Err(why),
             };
-            if !batch.slots().contains(&column.slot) || !batch.columns.contains(&index) {
+            if answer.overloaded {
+                overloaded = true;
+                break;
+            }
+            if answer.invalid {
+                services.report(peer, "invalid").await?;
                 continue;
             }
-            by_slot
-                .entry(column.slot)
-                .or_default()
-                .entry(index)
-                .or_insert(column);
+            if answer.dropped {
+                services.report(peer, "envelope").await?;
+            }
+            if let Some(reason) = answer.fault {
+                services.report(peer, reason).await?;
+                continue;
+            }
+            for column in answer.columns {
+                let Some(index) = column::peek_index(&column.ssz) else {
+                    services.report(peer, Bad::Decode.reason()).await?;
+                    continue;
+                };
+                if !batch.slots().contains(&column.slot) || !asked.columns.contains(&index) {
+                    continue;
+                }
+                by_slot
+                    .entry(column.slot)
+                    .or_default()
+                    .entry(index)
+                    .or_insert(((*peer).to_owned(), column));
+            }
         }
+        if overloaded {
+            if batch.count <= 1 {
+                let why = ContractError::new(
+                    ethswarm_proto::common::ErrorCode::Overloaded,
+                    "the column pool has no room for one slot",
+                );
+                return Err(Error::Call("cl-p2p", why));
+            }
+            let half = batch.count / 2;
+            pending.push(plan::Batch {
+                start_slot: batch.start_slot,
+                count: half,
+                columns: batch.columns.clone(),
+            });
+            pending.push(plan::Batch {
+                start_slot: batch.start_slot.saturating_add(half),
+                count: batch.count.saturating_sub(half),
+                columns: batch.columns,
+            });
+            continue;
+        }
+        let peer = peers.first().copied().unwrap_or("");
         let mut ready = Vec::new();
         for slot in batch.slots().rev() {
             if progress.complete.contains(&slot) {
@@ -236,29 +552,29 @@ where
             let mut columns = Vec::with_capacity(job.columns.len());
             let mut failed = false;
             for index in &job.columns {
-                let envelope = got.remove(index).expect("the custody index was present");
+                let (from, envelope) = got.remove(index).expect("the custody index was present");
                 let decoded = match column::decode::<E>(link, network, &envelope) {
                     Ok(decoded) => decoded,
                     Err(bad) => {
-                        services.report(peer, bad.reason()).await?;
+                        services.report(&from, bad.reason()).await?;
                         failed = true;
                         break;
                     }
                 };
                 if decoded.slot != slot || decoded.index != *index {
-                    services.report(peer, Bad::Slot.reason()).await?;
+                    services.report(&from, Bad::Slot.reason()).await?;
                     failed = true;
                     break;
                 }
                 if decoded.root != block.root {
-                    services.report(peer, Bad::Root.reason()).await?;
+                    services.report(&from, Bad::Root.reason()).await?;
                     failed = true;
                     break;
                 }
                 let proofs = match column::into_proofs(decoded, &block.commitments) {
                     Ok(proofs) => proofs,
                     Err(bad) => {
-                        services.report(peer, bad.reason()).await?;
+                        services.report(&from, bad.reason()).await?;
                         failed = true;
                         break;
                     }
@@ -266,7 +582,7 @@ where
                 match services.verify(proofs).await? {
                     Verdict::Valid => columns.push((*index, envelope)),
                     Verdict::Reject => {
-                        services.report(peer, "kzg").await?;
+                        services.report(&from, "kzg").await?;
                         failed = true;
                         break;
                     }
@@ -280,6 +596,7 @@ where
                 ready.push((slot, columns));
             }
         }
+        let before = progress.imported.len();
         while !ready.is_empty() {
             let chunk = import_chunk(&mut ready);
             if chunk.is_empty() {
@@ -309,8 +626,33 @@ where
             progress.earliest_available_slot =
                 earliest(job.checkpoint, job.through(), &progress.complete);
         }
+        if progress.imported.len() != before {
+            on_progress(progress);
+        }
     }
-    Ok(progress)
+    Ok(())
+}
+
+/// One peer failure is an empty answer from that peer. A contract break still stops the round.
+fn peer_miss(error: &Error) -> bool {
+    match error {
+        Error::Call(_, why) => why.code() != ErrorCode::ContractViolation,
+        Error::Custody(_) => false,
+    }
+}
+
+/// Every slot of `batch` already has each column in `by_slot`.
+fn batch_full(
+    batch: &plan::Batch,
+    by_slot: &BTreeMap<u64, BTreeMap<u64, (String, ethswarm_proto::common::Envelope)>>,
+) -> bool {
+    batch.slots().all(|slot| {
+        batch.columns.iter().all(|index| {
+            by_slot
+                .get(&slot)
+                .is_some_and(|got| got.contains_key(index))
+        })
+    })
 }
 
 /// At most [`IMPORT_SLOTS`] whole slots, under [`IMPORT_FRAME_BYTES`]. A wide slot is split.
