@@ -3076,6 +3076,7 @@ dependencies = [
  "ethereum_hashing",
  "ethereum_ssz",
  "fork-choice",
+ "network-config",
  "snap",
  "ssz_types",
  "state-transition",

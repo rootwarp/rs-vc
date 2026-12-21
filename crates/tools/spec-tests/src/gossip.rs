@@ -345,6 +345,8 @@ struct Setup<E: Preset> {
     bls: Bls,
     /// `GLOAS_FORK_EPOCH` of the `config.yaml`, else `fork.epoch` of the anchor state.
     gloas_fork_epoch: Epoch,
+    /// The Fulu and Gloas versions of the preset, with Gloas at [`Self::gloas_fork_epoch`].
+    fork_schedule: consensus_types::ForkSchedule,
     /// `get_blob_parameters(epoch).max_blobs_per_block`.
     blob_schedule: Box<dyn BlobSchedule>,
     messages: Vec<Yaml>,
@@ -427,10 +429,36 @@ fn setup<E: Preset>(reads: &Reads, case: &Case, slot_duration_ms: u64) -> Result
         topic,
         bls,
         gloas_fork_epoch,
+        fork_schedule: spec_fork_schedule(&case.key.preset, gloas_fork_epoch)?,
         blob_schedule,
         messages: messages.to_vec(),
         preferences: HashMap::new(),
     })
+}
+
+/// The fork schedule of the spec config of `preset`, with Gloas at `gloas_fork_epoch`.
+/// Fulu starts at epoch 0. The versions are those of `configs/{minimal,mainnet}.yaml`.
+fn spec_fork_schedule(
+    preset: &str,
+    gloas_fork_epoch: Epoch,
+) -> Result<consensus_types::ForkSchedule, String> {
+    use network_config::ScheduledFork;
+    let (fulu, gloas) = match preset {
+        "minimal" => ([0x06, 0x00, 0x00, 0x01], [0x07, 0x00, 0x00, 0x01]),
+        "mainnet" => ([0x06, 0x00, 0x00, 0x00], [0x07, 0x00, 0x00, 0x00]),
+        other => return Err(format!("no fork versions for preset {other}")),
+    };
+    consensus_types::ForkSchedule::new(
+        ScheduledFork {
+            version: fulu,
+            epoch: 0,
+        },
+        ScheduledFork {
+            version: gloas,
+            epoch: gloas_fork_epoch,
+        },
+    )
+    .map_err(|e| format!("fork schedule: {e}"))
 }
 
 /// `get_blob_parameters(epoch).max_blobs_per_block` (`fulu/beacon-chain.md` L293-300) of the
@@ -826,12 +854,14 @@ fn validate<E: Preset>(
         }
         (Topic::ProposerSlashing, None) => {
             let slashing: ProposerSlashing = object(reads, case, name)?;
-            let verdict = validate_proposer_slashing_gossip(seen, store, &slashing);
+            let verdict =
+                validate_proposer_slashing_gossip(seen, store, &slashing, &setup.fork_schedule);
             resolve_with_head_keys(setup, seen, verdict)?
         }
         (Topic::AttesterSlashing, None) => {
             let slashing: AttesterSlashing<E> = object(reads, case, name)?;
-            let verdict = validate_attester_slashing_gossip(seen, store, &slashing);
+            let verdict =
+                validate_attester_slashing_gossip(seen, store, &slashing, &setup.fork_schedule);
             resolve_with_head_keys(setup, seen, verdict)?
         }
         (

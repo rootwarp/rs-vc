@@ -301,10 +301,10 @@ impl<E: Preset> Operation<E> {
                 validate_voluntary_exit_gossip(seen, store, exit, now_ms, version)
             }
             Self::ProposerSlashing(slashing) => {
-                validate_proposer_slashing_gossip(seen, store, slashing)
+                validate_proposer_slashing_gossip(seen, store, slashing, config.fork_schedule())
             }
             Self::AttesterSlashing(slashing) => {
-                validate_attester_slashing_gossip(seen, store, slashing)
+                validate_attester_slashing_gossip(seen, store, slashing, config.fork_schedule())
             }
             Self::Aggregate(signed) => {
                 let status = |root| store.payload_status(root);
