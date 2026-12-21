@@ -296,6 +296,107 @@ pub struct GossipConfig {
     pub heartbeat_initial_delay: Duration,
     /// The peer score: its global parameters and its thresholds.
     pub scoring: Scoring,
+    /// The per-peer, per-topic message caps of one slot (AC7). The limiter reads them.
+    pub rate_caps: RateCaps,
+}
+
+/// Flood bound of one peer on `voluntary_exit`, `proposer_slashing`, or
+/// `attester_slashing` in one slot. Gossip has no per-slot inclusion limit on
+/// these operations, so the cap is above an honest burst and still bounds a flood.
+pub const OPERATION_FLOOD_CAP: u32 = 4_096;
+
+/// The messages that one peer may send on one topic in one slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RateCaps {
+    per_kind: Vec<(GossipKind, u32)>,
+}
+
+impl RateCaps {
+    /// The same cap on every topic. Tests use this.
+    #[must_use]
+    pub fn uniform(max_msgs_per_slot: u32) -> Self {
+        Self {
+            per_kind: vec![(GossipKind::BeaconBlock, max_msgs_per_slot.max(1))],
+        }
+    }
+
+    /// Spec-derived maxima of the preset `E`, times a headroom of 2. The Hoodi capture
+    /// of #1550 replaces these values. A mesh peer can forward every message of a
+    /// topic, so the per-peer cap is the honest rate of the topic, not a share of it.
+    ///
+    /// Gossip has no per-slot inclusion limit on exits or slashings. Those three
+    /// topics use [`OPERATION_FLOOD_CAP`], a flood bound that an honest burst does
+    /// not hit. The block inclusion maxima stay on scoring, not on these caps.
+    #[must_use]
+    pub fn spec_derived<E: EthSpec>() -> Self {
+        use typenum::Unsigned as _;
+        const HEADROOM: u32 = 2;
+        const TARGET_AGGREGATORS_PER_COMMITTEE: u32 = 16;
+        const BIDS_PER_SLOT: u32 = 10;
+        let attestations = 1_000_000u32 / u32::try_from(E::slots_per_epoch()).unwrap_or(32);
+        let attestation_subnet = attestations
+            .div_ceil(
+                u32::try_from(p2p_wire::gossip::topic::ATTESTATION_SUBNET_COUNT).unwrap_or(64),
+            )
+            .max(1);
+        let columns = u32::try_from(E::NumberOfColumns::to_u64()).unwrap_or(128);
+        let column_subnet = columns
+            .div_ceil(
+                u32::try_from(p2p_wire::gossip::topic::DATA_COLUMN_SIDECAR_SUBNET_COUNT)
+                    .unwrap_or(128),
+            )
+            .max(1);
+        let aggregates = u32::try_from(E::MaxCommitteesPerSlot::to_u64()).unwrap_or(64)
+            * TARGET_AGGREGATORS_PER_COMMITTEE;
+        Self {
+            per_kind: vec![
+                (GossipKind::BeaconBlock, HEADROOM),
+                (GossipKind::ExecutionPayload, HEADROOM),
+                (GossipKind::ExecutionPayloadBid, BIDS_PER_SLOT * HEADROOM),
+                (
+                    GossipKind::PayloadAttestationMessage,
+                    u32::try_from(E::PtcSize::to_u64()).unwrap_or(512) * HEADROOM,
+                ),
+                (
+                    GossipKind::BeaconAggregateAndProof,
+                    aggregates.saturating_mul(HEADROOM),
+                ),
+                (GossipKind::VoluntaryExit, OPERATION_FLOOD_CAP),
+                (GossipKind::ProposerSlashing, OPERATION_FLOOD_CAP),
+                (GossipKind::AttesterSlashing, OPERATION_FLOOD_CAP),
+                (
+                    GossipKind::BeaconAttestation { subnet_id: 0 },
+                    attestation_subnet.saturating_mul(HEADROOM),
+                ),
+                (
+                    GossipKind::DataColumnSidecar { subnet_id: 0 },
+                    column_subnet.saturating_mul(HEADROOM),
+                ),
+            ],
+        }
+    }
+
+    /// The cap of `kind`. Subnets of one kind share the cap of the first subnet.
+    /// An unknown kind uses the cap of `beacon_block`.
+    #[must_use]
+    pub fn cap(&self, kind: GossipKind) -> u32 {
+        let kind = match kind {
+            GossipKind::BeaconAttestation { .. } => GossipKind::BeaconAttestation { subnet_id: 0 },
+            GossipKind::DataColumnSidecar { .. } => GossipKind::DataColumnSidecar { subnet_id: 0 },
+            other => other,
+        };
+        self.per_kind
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, cap)| *cap)
+            .or_else(|| {
+                self.per_kind
+                    .iter()
+                    .find(|(k, _)| *k == GossipKind::BeaconBlock)
+                    .map(|(_, cap)| *cap)
+            })
+            .unwrap_or(1)
+    }
 }
 
 impl GossipConfig {
@@ -309,6 +410,7 @@ impl GossipConfig {
             heartbeat_interval: HEARTBEAT_INTERVAL,
             heartbeat_initial_delay: HEARTBEAT_INITIAL_DELAY,
             scoring: Scoring::default(),
+            rate_caps: RateCaps::spec_derived::<consensus_types::Mainnet>(),
         }
     }
 
@@ -329,6 +431,7 @@ impl GossipConfig {
                 topics: TopicParams::gloas::<E>(slot_ms, ACTIVE_VALIDATORS),
                 ..Scoring::default()
             },
+            rate_caps: RateCaps::spec_derived::<E>(),
             ..Self::new(topics, caps, seen_ttl(slot_ms, per_epoch))
         }
     }

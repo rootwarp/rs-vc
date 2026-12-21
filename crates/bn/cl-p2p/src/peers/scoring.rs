@@ -243,6 +243,15 @@ pub const TOPIC_SCORE_CAP: f64 = 50.0;
 /// with it until [`PeerPenalties::decay`]. Nothing refuses the dial.
 pub const REPORT_PENALTY_POINTS: f64 = TOPIC_SCORE_CAP + 1.0;
 
+/// One message past a per-topic cap (AC7). The same points as [`REPORT_PENALTY_POINTS`],
+/// so one exceed takes the peer out of every mesh. Repeat offenders accumulate toward
+/// the graylist of [6.16].
+pub const CAP_PENALTY_POINTS: f64 = REPORT_PENALTY_POINTS;
+
+/// A second distinct over-cap slot inside one epoch. One more point than the way
+/// to [`DEFAULT_GRAYLIST_THRESHOLD`], so the peer goes strictly below the graylist.
+pub const CAP_REPEAT_PENALTY_POINTS: f64 = -DEFAULT_GRAYLIST_THRESHOLD + 1.0;
+
 /// A counter below it is 0 (v1.1: "should be close to 0.0"; #1549 sets 0.01).
 pub const DECAY_TO_ZERO: f64 = 0.01;
 

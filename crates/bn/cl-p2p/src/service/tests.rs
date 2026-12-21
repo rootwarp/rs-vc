@@ -363,6 +363,7 @@ pub(super) fn sepolia_owner(
         health: std::sync::Arc::new(crate::chain_link::Health::new(Duration::from_secs(12), 32)),
         target_peers: 1,
         publishes: mpsc::channel(1).1,
+        cap_hits: crate::gossip::CapHits::default(),
     };
     (owner, feed_rx)
 }

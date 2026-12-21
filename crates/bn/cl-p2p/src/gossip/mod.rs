@@ -20,16 +20,18 @@
 pub mod bridge;
 pub mod config;
 pub mod ignore_all;
+pub mod limiter;
 pub mod publish;
 pub mod topics;
 
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use config::{GossipConfig, TopicSet, WireTransform};
+pub use config::{GossipConfig, RateCaps, TopicSet, WireTransform};
 pub use ignore_all::{
     Captured, Handled, Handler, IgnoreAll, IgnoreAllEvent, ProbeGossipsub, ValidationSink,
 };
+pub use limiter::{Admit, CapHits, TopicLimiter, MAX_CAP_OFFENSE_PEERS, MAX_LIMITER_ENTRIES};
 pub use topics::{ByteBudget, TopicList, TopicListError, MAX_FORK_DIGESTS};
 
 use libp2p::gossipsub::{ConfigBuilderError, SubscriptionError};

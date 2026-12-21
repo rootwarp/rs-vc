@@ -1442,6 +1442,16 @@ impl<E: EthSpec> Control<E> {
         self.penalty_decayed = Instant::now();
     }
 
+    /// Takes `points` from `peer` for a message past a topic cap.
+    pub(crate) fn penalize_cap(
+        &mut self,
+        gossip: Option<&mut IgnoreAll>,
+        peer: PeerId,
+        points: f64,
+    ) {
+        self.penalties.record(peer, points, gossip);
+    }
+
     /// Decays penalties once per score interval. No gossip slot means nothing is decayed:
     /// the points stay, and the interval is not consumed.
     pub(crate) fn decay_penalties(&mut self, gossip: Option<&mut IgnoreAll>) {
