@@ -25,7 +25,9 @@
 //!     announced it still meshes with them on the same connection. A whitelisted topic we do
 //!     not subscribe is still refused by the transform before decompression.
 //! - Metric labels for our own topics only ([`metrics_config`]).
-//! - Mesh push only: IHAVE is ignored, so no IWANT is sent (#1955).
+//! - Lazy pull on the service: IHAVE and IWANT with [`MAX_IHAVE_MESSAGES_HEARTBEAT`],
+//!   [`MAX_IHAVE_IDS`] and [`IWANT_FOLLOWUP`]. `devnet-probe` keeps lazy pull off
+//!   (`max_ihave_messages_heartbeat` 0).
 //!
 //! [`GossipConfig::ethereum_profile`] takes `seen_ttl` from a network's [`ChainConfig`].
 
@@ -70,6 +72,39 @@ pub const FANOUT_TTL: Duration = Duration::from_secs(60);
 pub const MCACHE_LEN: usize = 6;
 /// `mcache_gossip`: windows gossiped about.
 pub const MCACHE_GOSSIP: usize = 3;
+
+/// IHAVE messages that the service accepts from one peer in one heartbeat.
+///
+/// The consensus-spec gossipsub parameters (`phase0/p2p-interface.md` "Gossipsub Parameters",
+/// consensus-specs v1.7.1) do not name this limit. Lighthouse v8.3.3 leaves the rust-libp2p
+/// default 10 (`beacon_node/lighthouse_network/src/config.rs`). Prysm v7.4.0 keeps
+/// `MaxIHaveMessages` 10 from go-libp2p-pubsub v0.19.0 (`beacon-chain/p2p/pubsub.go`).
+pub const MAX_IHAVE_MESSAGES_HEARTBEAT: usize = 10;
+
+/// Message ids in one outbound IHAVE, and ids that the service requests from one peer in one
+/// heartbeat.
+///
+/// Lighthouse v8.3.3 sets `max_control_messages_sent` to 500. Prysm v7.4.0 keeps
+/// `MaxIHaveLength` 5000. One IHAVE of 500 Altair ids on the longest topic is 11,071 bytes and
+/// fits [`CONTROL_ALLOWANCE`]. One IHAVE of 5,000 ids is 110,073 bytes and is over
+/// [`MAX_CONTROL_MESSAGE_SIZE`].
+///
+/// The service uses 14, below both clients. gossipsub keeps an IWANT promise for
+/// [`IWANT_FOLLOWUP`] and drops it at the next heartbeat, so a full swarm can hold the ids of
+/// six heartbeats at once. At 500 ids that map is about 295 MiB, past the memory of cl-p2p.
+/// At 14 ids the measured map stays inside [`IWANT_PROMISE_BYTES`].
+pub const MAX_IHAVE_IDS: usize = 14;
+
+/// The most bytes of live IWANT promises of a full swarm: 160 connections, six heartbeats,
+/// and [`MAX_IHAVE_IDS`] new ids from each peer in each heartbeat.
+pub const IWANT_PROMISE_BYTES: usize = 8 << 20;
+
+/// Time that the service waits for a message that it requested with IWANT after an IHAVE.
+///
+/// Lighthouse v8.3.3 and Prysm v7.4.0 both use 3 s. The spec keeps a full message for
+/// `mcache_len` 6 heartbeats of 0.7 s (4.2 s), so a 3 s follow-up ends while the cache still
+/// holds the message.
+pub const IWANT_FOLLOWUP: Duration = Duration::from_secs(3);
 
 /// Topics one Gloas fork digest has: 13 global topics (`beacon_block`,
 /// `beacon_aggregate_and_proof`, `voluntary_exit`, `proposer_slashing`, `attester_slashing`,
@@ -298,6 +333,9 @@ pub struct GossipConfig {
     pub scoring: Scoring,
     /// The per-peer, per-topic message caps of one slot (AC7). The limiter reads them.
     pub rate_caps: RateCaps,
+    /// Whether the node asks for a message that a peer offers with IHAVE. The service sets
+    /// this. `devnet-probe` leaves it off.
+    pub lazy_pull: bool,
 }
 
 /// Flood bound of one peer on `voluntary_exit`, `proposer_slashing`, or
@@ -411,6 +449,7 @@ impl GossipConfig {
             heartbeat_initial_delay: HEARTBEAT_INITIAL_DELAY,
             scoring: Scoring::default(),
             rate_caps: RateCaps::spec_derived::<consensus_types::Mainnet>(),
+            lazy_pull: true,
         }
     }
 
@@ -452,9 +491,13 @@ impl GossipConfig {
             .message_id_fn(message_id)
             .max_transmit_size(max_message_size())
             .max_control_message_size(MAX_CONTROL_MESSAGE_SIZE)
-            // Lazy pull is off: the node asks for no message that a peer announces in IHAVE, and gets
-            // only what its mesh pushes. devnet-probe needs no more. #1955 decides on the service.
-            .max_ihave_messages_heartbeat(0)
+            .max_ihave_messages_heartbeat(if self.lazy_pull {
+                MAX_IHAVE_MESSAGES_HEARTBEAT
+            } else {
+                0
+            })
+            .max_control_messages_sent(MAX_IHAVE_IDS)
+            .iwant_followup_time(IWANT_FOLLOWUP)
             .heartbeat_interval(self.heartbeat_interval)
             .heartbeat_initial_delay(self.heartbeat_initial_delay)
             .mesh_n(MESH_N)
@@ -687,7 +730,12 @@ mod tests {
         assert_eq!(MAX_TOPIC_LEN, 63);
         assert_eq!(MAX_CONTROL_MESSAGE_SIZE, 46_898);
         assert_eq!(metrics_config().max_never_subscribed_topics, 0);
-        assert_eq!(c.max_ihave_messages_heartbeat(), 0);
+        assert_eq!(
+            c.max_ihave_messages_heartbeat(),
+            MAX_IHAVE_MESSAGES_HEARTBEAT
+        );
+        assert_eq!(c.max_control_messages_sent(), MAX_IHAVE_IDS);
+        assert_eq!(c.iwant_followup_time(), IWANT_FOLLOWUP);
         assert_eq!(c.heartbeat_interval(), HEARTBEAT_INTERVAL);
         assert_eq!(c.heartbeat_initial_delay(), HEARTBEAT_INITIAL_DELAY);
         assert_eq!(c.history_length(), MCACHE_LEN);
@@ -769,7 +817,13 @@ mod tests {
                 "{name}: StrictNoSign"
             );
             assert!(c.validate_messages(), "{name}");
-            assert_eq!(c.max_ihave_messages_heartbeat(), 0, "{name}");
+            assert_eq!(
+                c.max_ihave_messages_heartbeat(),
+                MAX_IHAVE_MESSAGES_HEARTBEAT,
+                "{name}"
+            );
+            assert_eq!(c.max_control_messages_sent(), MAX_IHAVE_IDS, "{name}");
+            assert_eq!(c.iwant_followup_time(), IWANT_FOLLOWUP, "{name}");
             assert_eq!(c.max_control_message_size(), 46_898, "{name}");
         }
     }
@@ -1192,5 +1246,53 @@ mod tests {
         let mut c = config();
         c.heartbeat_interval = Duration::ZERO;
         assert!(matches!(c.gossipsub(), Err(GossipError::ZeroHeartbeat)));
+    }
+
+    /// `devnet-probe` keeps lazy pull off: it accepts no IHAVE in a heartbeat.
+    #[test]
+    fn probe_keeps_lazy_pull_off() {
+        let mut c = config();
+        c.lazy_pull = false;
+        let built = c.gossipsub().unwrap();
+        assert_eq!(built.max_ihave_messages_heartbeat(), 0);
+        assert_eq!(built.max_control_messages_sent(), MAX_IHAVE_IDS);
+        assert_eq!(built.iwant_followup_time(), IWANT_FOLLOWUP);
+    }
+
+    /// One IHAVE of [`MAX_IHAVE_IDS`] Altair ids on the longest topic fits
+    /// [`CONTROL_ALLOWANCE`]. One IHAVE of 5,000 ids does not fit
+    /// [`MAX_CONTROL_MESSAGE_SIZE`]. Ten inbound control messages of
+    /// [`MAX_CONTROL_MESSAGE_SIZE`] fit the muxer budget of one connection.
+    #[test]
+    fn an_ihave_of_the_id_limit_fits_the_control_allowance() {
+        fn ihave_rpc_len(ids: usize) -> usize {
+            fn varint_len(mut n: usize) -> usize {
+                let mut len = 1;
+                while n >= 0x80 {
+                    n >>= 7;
+                    len += 1;
+                }
+                len
+            }
+            fn field_len(payload: usize) -> usize {
+                1 + varint_len(payload) + payload
+            }
+            let id_field = field_len(20);
+            let ihave_body = field_len(MAX_TOPIC_LEN) + ids * id_field;
+            field_len(field_len(ihave_body))
+        }
+        assert!(ihave_rpc_len(MAX_IHAVE_IDS) <= CONTROL_ALLOWANCE);
+        assert_eq!(ihave_rpc_len(500), 11_071);
+        assert!(ihave_rpc_len(500) <= CONTROL_ALLOWANCE);
+        assert!(ihave_rpc_len(5_000) > MAX_CONTROL_MESSAGE_SIZE);
+        let inbound = MAX_IHAVE_MESSAGES_HEARTBEAT * MAX_CONTROL_MESSAGE_SIZE;
+        assert!(
+            inbound <= crate::transport::DEFAULT_CONNECTION_BYTES,
+            "Ten control messages of one peer must fit the muxer budget of the connection: {inbound} bytes."
+        );
+        let span = IWANT_FOLLOWUP + HEARTBEAT_INTERVAL;
+        let heartbeats = span.as_millis().div_ceil(HEARTBEAT_INTERVAL.as_millis());
+        assert_eq!(heartbeats, 6);
+        assert_eq!(IWANT_PROMISE_BYTES, 8 << 20);
     }
 }

@@ -93,11 +93,12 @@ pub const MAX_COLUMN_REQUESTS: usize = 32;
 /// | our envelope requests ([`MAX_ENVELOPE_BYTES`](super::envelopes::MAX_ENVELOPE_BYTES)) | 32 MiB |
 /// | their unread stream windows: 32 × 256 KiB of yamux | 8 MiB |
 /// | gossip ([`GOSSIP_BYTES`](crate::service::validate::lanes::GOSSIP_BYTES)) | 419 MiB |
+/// | live IWANT promises of a full swarm ([`IWANT_PROMISE_BYTES`](crate::gossip::config::IWANT_PROMISE_BYTES)) | 8 MiB |
 /// | the AS numbers of the cap per AS ([`TABLE_BYTES`](crate::peers::ip_asn::TABLE_BYTES)); 84 MiB while they are read ([`LOAD_BYTES`](crate::peers::ip_asn::LOAD_BYTES)), before the swarm starts and any other row is used | 49 MiB |
-/// | sum | 1,088 MiB |
+/// | sum | 1,096 MiB |
 ///
 /// The blocks by range are the service's RequestBlocksByRange: two streams, each capped here.
-/// The other 64 MiB are for the rest of the process. The muxer has its own budget for each
+/// The other 56 MiB are for the rest of the process. The muxer has its own budget for each
 /// connection ([`MuxerBudget`](crate::transport::MuxerBudget)), which is not in this sum.
 ///
 /// It is enough for 32 requests of 4 columns, or 10 of 128, at 21 blobs.
@@ -771,14 +772,15 @@ mod tests {
             crate::rpc::envelopes::MAX_ENVELOPE_BYTES,
             windows,
             crate::service::validate::lanes::GOSSIP_BYTES,
+            crate::gossip::config::IWANT_PROMISE_BYTES,
             crate::peers::ip_asn::TABLE_BYTES,
         ]
         .map(|bytes| bytes.div_ceil(1 << 20));
-        assert_eq!(rows, [384, 68, 64, 64, 32, 8, 419, 49]);
+        assert_eq!(rows, [384, 68, 64, 64, 32, 8, 419, 8, 49]);
         let sum: usize = rows.iter().sum();
-        assert_eq!(sum, 1_088);
+        assert_eq!(sum, 1_096);
         // `MemoryMax=1152M` (`cl-node`, `units.rs`), and what the rest of the process needs \[est\].
-        let (limit, reserve) = (1_152, 64);
+        let (limit, reserve) = (1_152, 56);
         assert!(sum + reserve <= limit, "{sum} MiB");
         assert_eq!(crate::peers::ip_asn::LOAD_BYTES.div_ceil(1 << 20), 84);
     }
