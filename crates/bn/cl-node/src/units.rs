@@ -920,3 +920,47 @@ fn target_unit(config: &Config) -> Unit {
         text: t,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// The supernode profile gives cl-p2p `MemoryHigh=1280M` and `MemoryMax=1536M`.
+    #[test]
+    fn supernode_caps() {
+        let config = Config::new("mainnet", true, Path::new("/usr/local/bin"))
+            .unwrap()
+            .with_chain_uid(1000)
+            .unwrap();
+        let units = generate(&config).unwrap();
+        let p2p = units
+            .iter()
+            .find(|unit| unit.name.contains("p2p"))
+            .expect("the p2p unit");
+        assert!(
+            p2p.text.contains("MemoryHigh=1280M"),
+            "supernode cl-p2p MemoryHigh:\n{}",
+            p2p.text
+        );
+        assert!(
+            p2p.text.contains("MemoryMax=1536M"),
+            "supernode cl-p2p MemoryMax:\n{}",
+            p2p.text
+        );
+        let default = Config::new("mainnet", false, Path::new("/usr/local/bin"))
+            .unwrap()
+            .with_chain_uid(1000)
+            .unwrap();
+        let default_p2p = generate(&default)
+            .unwrap()
+            .into_iter()
+            .find(|unit| unit.name.contains("p2p"))
+            .expect("the p2p unit");
+        assert!(
+            !default_p2p.text.contains("MemoryHigh=1280M"),
+            "the default profile is not the supernode profile"
+        );
+        assert!(default_p2p.text.contains("MemoryMax=1152M"));
+    }
+}

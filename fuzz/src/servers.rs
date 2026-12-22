@@ -226,6 +226,7 @@ fn chain_columns(dir: &Path) -> ColumnWriter {
         metadata_seq: 1,
         advertised_cgc: 4,
         attnets: 0,
+        configured_supernode: false,
     };
     let ssz = &b"column"[..];
     let columns = COLUMNS.map(|index| Column { index, ssz });

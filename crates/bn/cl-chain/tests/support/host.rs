@@ -202,6 +202,17 @@ impl Host {
         command.args(["-c", "umask 077 && exec \"$0\"", crate::CL_CHAIN]);
         command.env(cl_chain::service::TEST_CONFIG_ENV, &self.config);
         command.env("NOTIFY_SOCKET", notify);
+        // A supernode start needs 16 cores. The tests mock that count.
+        command.env("CL_CHAIN_TEST_CORES", "16");
+        Owned::spawn(command)
+    }
+
+    /// As [`Self::start`], with a mocked core count.
+    pub fn start_with_cores(&self, cores: usize) -> Owned {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "umask 077 && exec \"$0\"", crate::CL_CHAIN]);
+        command.env(cl_chain::service::TEST_CONFIG_ENV, &self.config);
+        command.env("CL_CHAIN_TEST_CORES", cores.to_string());
         Owned::spawn(command)
     }
 }

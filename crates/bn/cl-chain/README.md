@@ -81,7 +81,9 @@ a key for it. cl-p2p reads the count from cl-chain, subscribes the column subnet
 MetaData. It gives the count to cl-discv5 for the ENR, and again every 12 s, so a restart of one of the
 services does not change it.
 
-The count never goes down: a lower `custody_groups` changes nothing. After a start with a higher one, the
+The count never goes down. A start with `custody_groups` below 128 after a configured supernode
+is refused unless the DB is wiped. A node whose validators raised the count to 128 restarts with
+a lower `custody_groups` and keeps 128. A supernode needs at least 16 cores. After a start with a higher one, the
 Status claims no slot before the head of that start, because the older blocks do not have the new columns.
 
 The proposer preparation and the committee subscriptions of the Beacon API name the validators of this
