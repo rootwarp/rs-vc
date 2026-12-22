@@ -1,0 +1,25 @@
+# ARCH §7a run config for exit 9 (issue 1530).
+# The revision is the SHA-256 of crates/bn/cl-chain/README.md, section
+# "Non-finality disk budget". That section records the values of [5.23].
+# A run on any other value fails.
+arch_7a_revision = "9637ec763e5cdffe9251978b62f3c66539b72fdec95a40de255da060ca0d8e77"
+# The README estimate: a supernode columns cap binds after roughly 190 epochs.
+budget_window_epochs = 190
+# After finality resumes, usage is back under the budget within 2 epochs.
+prune_epochs = 2
+
+[disk_budget]
+aggregate_mib = 49152
+columns_mib = 32768
+states_mib = 8192
+fc_snapshots_mib = 512
+envelopes_mib = 4096
+pending_mib = 1024
+pending_items = 4096
+pending_canonical_percent = 25
+fc_snapshots_kept = 2
+canonical_headroom_percent = 10
+floor_min_mib = 10240
+floor_percent = 5
+floor_hysteresis_mib = 1024
+sync_check_over_mib = 16

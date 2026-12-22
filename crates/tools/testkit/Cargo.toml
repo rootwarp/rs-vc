@@ -51,6 +51,11 @@ name = "exit8-dial"
 path = "src/bin/exit8-dial.rs"
 required-features = ["exit8-dial"]
 
+[[bin]]
+name = "exit9-envelopes"
+path = "src/bin/exit9-envelopes.rs"
+required-features = ["exit9-envelopes"]
+
 [features]
 # For this crate's tests and its users' tests: write-fault injection (`archive::Fault`: an
 # interrupted write, a full disk), payload fixtures (`archive::fixtures`), and the collector's
@@ -86,6 +91,9 @@ sybil = ["dep:cl-p2p"]
 
 # The exit-8 dialer: inbound libp2p connections from one source IP.
 exit8-dial = ["dep:libp2p", "dep:futures"]
+
+# One execution_payload_envelopes_by_root request for the exit-9 harness.
+exit9-envelopes = ["dep:libp2p", "dep:futures", "dep:ssz_types"]
 
 [dependencies]
 engine-api = { workspace = true, optional = true }
@@ -135,7 +143,7 @@ ethereum_ssz = { workspace = true }
 ssz_types = { workspace = true, optional = true }
 
 [dev-dependencies]
-testkit = { path = ".", features = ["test-support", "replay", "domain-check", "mock-el", "checkpoint-server", "soak", "da-peers", "sybil", "exit8-dial"] }
+testkit = { path = ".", features = ["test-support", "replay", "domain-check", "mock-el", "checkpoint-server", "soak", "da-peers", "sybil", "exit8-dial", "exit9-envelopes"] }
 milhouse = { workspace = true }
 tempfile = { workspace = true }
 # The replay fixture chain (tests/support/chain.rs): real validator keys and the test inputs
