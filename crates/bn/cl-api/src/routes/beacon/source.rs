@@ -410,6 +410,11 @@ impl Catalog {
         self.lock().justified = Some(root);
     }
 
+    /// The block a `finalized` lookup returns.
+    pub fn set_finalized(&self, root: [u8; 32]) {
+        self.lock().finalized = Some(root);
+    }
+
     /// Each lookup carries a new `as_of_seq`.
     pub fn stamps_differ_every_read(&self) {
         self.lock().mode = 1;
@@ -505,6 +510,17 @@ mod tests {
             )
             .unwrap(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_finalized_lookup_returns_the_block_set_finalized_names() {
+        let (catalog, root) = one_block();
+        catalog.set_finalized(root);
+        let view = BeaconBlocks::Catalog(catalog)
+            .get(BlockId::Finalized, &ctx())
+            .await
+            .expect("finalized names the stored block");
+        assert_eq!(view.header.root, root);
     }
 
     #[tokio::test]

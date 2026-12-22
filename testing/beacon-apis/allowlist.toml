@@ -1,0 +1,3 @@
+# Reference JSON/SSZ differences that the nightly diff may ignore.
+# Empty: every difference fails the test. A new entry needs a reason.
+allow = []

@@ -97,6 +97,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 serde_path_to_error = "0.1"
 serde_yaml = "0.9"
+# OpenAPI 3.1 / JSON Schema 2020-12. Default features enable HTTP retrieval
+# and rustls with aws-lc. The OpenAPI tests load local YAML only.
+jsonschema = { version = "0.67.0", default-features = false }
 toml = "0.8"
 parking_lot = "0.12"
 thiserror = "2"

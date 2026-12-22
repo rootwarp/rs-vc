@@ -88,6 +88,12 @@ tower = { workspace = true, features = ["util"] }
 tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 # `ru_maxrss` for the Hoodi list test. The workspace entry is libc 0.2.
 libc = { workspace = true }
+# OpenAPI 3.1 / JSON Schema 2020-12 validation of beacon-APIs 01e99a6 responses.
+# The workspace entry keeps default features off. The tests load local YAML only.
+jsonschema = { workspace = true }
+serde_yaml = { workspace = true }
+sha2 = { workspace = true }
+toml = { workspace = true }
 
 [package.metadata.cargo-machete]
 # The package name is ethereum_ssz. The Rust library name is ssz.
