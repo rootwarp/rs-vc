@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# AC8 chaos of issue 1569: SIGKILL cl-chain for 1 epoch and for 2 epochs.
-# cl-p2p stays up. The script samples peers, Goodbye, /eth/v1/node/syncing and
-# head lag every slot. The evaluator prints the criteria table.
+# AC8 chaos of issues 1569 and 1618: SIGKILL cl-chain for 1 epoch, for 2 epochs,
+# and for 2 epochs + 1 slot. cl-p2p stays up. The script samples peers, Goodbye,
+# /eth/v1/node/syncing and head lag every slot. The evaluator prints the
+# criteria table.
 #
 # Usage: testing/kurtosis/chaos.sh
 #        testing/kurtosis/chaos.sh --eval-only DIR
@@ -34,6 +35,7 @@ usage: testing/kurtosis/chaos.sh
 Runs the AC8 chaos faults on a Kurtosis enclave:
   1. SIGKILL cl-chain for 1 epoch, twice.
   2. SIGKILL cl-chain for 2 epochs, twice.
+  3. SIGKILL cl-chain for 2 epochs + 1 slot, once.
 cl-p2p stays running. systemd starts cl-chain after each outage.
 EOF
 }
@@ -719,13 +721,14 @@ kill_chain() {
 }
 
 run_outage() {
-  local name=$1 epochs=$2
+  local name=$1 epochs=$2 extra_slots=${3:-0}
   local dir="$out/$name"
   mkdir -p "$dir"
   : >"$dir/samples.jsonl"
   wait_peers
   wait_head
   local pre mark kill_at restart_issued_at deadline recover_deadline
+  local outage_slots recover_epochs
   pre=$(peer_count)
   echo "$pre" >"$dir/pre_fault_peers"
   mark=$(journal_mark)
@@ -733,16 +736,19 @@ run_outage() {
   kill_at=$(now_s)
   printf '%s\n' "$kill_at" >"$dir/kill_at"
   kill_chain
-  deadline=$(python3 -c 'import sys; print(float(sys.argv[1]) + int(sys.argv[2]) * int(sys.argv[3]) * int(sys.argv[4]))' \
-    "$kill_at" "$epochs" "$SLOTS_PER_EPOCH" "$SLOT_SECS")
+  outage_slots=$((epochs * SLOTS_PER_EPOCH + extra_slots))
+  deadline=$(python3 -c 'import sys; print(float(sys.argv[1]) + int(sys.argv[2]) * int(sys.argv[3]))' \
+    "$kill_at" "$outage_slots" "$SLOT_SECS")
   sample_until "$dir/samples.jsonl" outage "$pre" "$mark" "$deadline"
   restart_issued_at=$(now_s)
   printf '%s\n' "$restart_issued_at" >"$dir/restart_issued_at"
-  python3 - "$dir/timing.json" "$epochs" "$SLOT_SECS" "$SLOTS_PER_EPOCH" "$kill_at" "$restart_issued_at" <<'PY'
+  python3 - "$dir/timing.json" "$epochs" "$extra_slots" "$outage_slots" "$SLOT_SECS" "$SLOTS_PER_EPOCH" "$kill_at" "$restart_issued_at" <<'PY'
 import json, sys
-path, epochs, slot_secs, slots, kill_at, restart = sys.argv[1:]
+path, epochs, extra_slots, outage_slots, slot_secs, slots, kill_at, restart = sys.argv[1:]
 doc = {
     "epochs": int(epochs),
+    "extra_slots": int(extra_slots),
+    "outage_slots": int(outage_slots),
     "slot_secs": int(slot_secs),
     "slots_per_epoch": int(slots),
     "kill_at": float(kill_at),
@@ -751,8 +757,15 @@ doc = {
 open(path, "w", encoding="utf-8").write(json.dumps(doc) + "\n")
 PY
   systemctl start --no-block ethswarm-chain.service
-  recover_deadline=$(python3 -c 'import sys; print(float(sys.argv[1]) + 2 * int(sys.argv[2]) * int(sys.argv[3]))' \
-    "$restart_issued_at" "$SLOTS_PER_EPOCH" "$SLOT_SECS")
+  # The 1-epoch and 2-epoch runs sample 2 epochs after restart.
+  # The 2 epochs + 1 slot run samples 3 epochs for catch-up, then 2 epochs
+  # of peer recovery after the node can return to head.
+  recover_epochs=2
+  if [[ $extra_slots -gt 0 ]]; then
+    recover_epochs=5
+  fi
+  recover_deadline=$(python3 -c 'import sys; print(float(sys.argv[1]) + int(sys.argv[2]) * int(sys.argv[3]) * int(sys.argv[4]))' \
+    "$restart_issued_at" "$recover_epochs" "$SLOTS_PER_EPOCH" "$SLOT_SECS")
   sample_until "$dir/samples.jsonl" recover "$pre" "$mark" "$recover_deadline"
   journal_export "$mark" >"$dir/churn.log"
   journal_export "$mark" >"$dir/goodbye.log"
@@ -764,6 +777,7 @@ run_outage 1epoch-1 1
 run_outage 1epoch-2 1
 run_outage 2epoch-1 2
 run_outage 2epoch-2 2
+run_outage 2epoch1slot 2 1
 
 eval_rc=0
 python3 -I "$here/lib/chaos_eval.py" "$out" | tee "$out/eval.txt" || eval_rc=${PIPESTATUS[0]}

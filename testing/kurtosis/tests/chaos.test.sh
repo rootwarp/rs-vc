@@ -54,6 +54,12 @@ else
   bad "the script names the 1-epoch and 2-epoch outages"
 fi
 
+if grep -Fq '2 epochs + 1 slot' <<<"$text" && grep -Fq '2epoch1slot' <<<"$text"; then
+  ok "the script names the 2 epochs + 1 slot outage"
+else
+  bad "the script names the 2 epochs + 1 slot outage"
+fi
+
 # chaos.yaml holds at least two reference CL/EL pairs. Every image has a tag and a digest.
 python3 - "$args" <<'PY' && rc=0 || rc=$?
 import sys, yaml
@@ -182,12 +188,83 @@ PY
   printf '%s\n' '{"message":"peer connected"}' >"$dir/$name/churn.log"
 }
 
+# Issue 1618: one 2 epochs + 1 slot run. Goodbye or is_syncing. Peer recovery
+# starts when head lag is at most 2 slots.
+write_plus_slot() {
+  local dir=$1 peers_outage=$2 goodbye=$3 syncing=$4 peers_recover=$5 lag_recover=$6
+  local recover_delay_slots=${7:-0}
+  mkdir -p "$dir/2epoch1slot"
+  python3 - "$dir/2epoch1slot" "$peers_outage" "$goodbye" "$syncing" "$peers_recover" "$lag_recover" "$recover_delay_slots" <<'PY'
+import json, sys
+from pathlib import Path
+dest = Path(sys.argv[1])
+peers_outage, goodbye, peers_recover, lag_recover, delay = (
+    int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7])
+)
+syncing = sys.argv[4] == "1"
+slot_secs, slots = 12, 32
+outage_slots = 2 * slots + 1
+kill_at = 1_000_000.0
+restart = kill_at + outage_slots * slot_secs
+(dest / "timing.json").write_text(json.dumps({
+    "epochs": 2,
+    "extra_slots": 1,
+    "outage_slots": outage_slots,
+    "slot_secs": slot_secs,
+    "slots_per_epoch": slots,
+    "kill_at": kill_at,
+    "restart_issued_at": restart,
+}) + "\n", encoding="utf-8")
+rows = []
+for i in range(outage_slots):
+    rows.append({
+        "phase": "outage",
+        "slot": i,
+        "sampled_at": kill_at + i * slot_secs,
+        "peers": peers_outage,
+        "pre_fault_peers": 10,
+        "goodbye3": goodbye,
+        "is_syncing": syncing,
+        "head_lag": 8,
+    })
+# Catch-up samples keep lag above 2. Then the node is at head.
+for i in range(delay):
+    rows.append({
+        "phase": "recover",
+        "slot": outage_slots + i,
+        "sampled_at": restart + i * slot_secs,
+        "peers": peers_outage,
+        "pre_fault_peers": 10,
+        "goodbye3": goodbye,
+        "is_syncing": syncing,
+        "head_lag": 8,
+    })
+head_at = restart + delay * slot_secs
+for i in range(2 * slots + 1):
+    rows.append({
+        "phase": "recover",
+        "slot": outage_slots + delay + i,
+        "sampled_at": head_at + i * slot_secs,
+        "peers": peers_recover,
+        "pre_fault_peers": 10,
+        "goodbye3": goodbye,
+        "is_syncing": False,
+        "head_lag": lag_recover,
+    })
+with (dest / "samples.jsonl").open("w", encoding="utf-8") as fh:
+    for row in rows:
+        fh.write(json.dumps(row) + "\n")
+PY
+  printf '%s\n' '{"message":"peer connected"}' >"$dir/2epoch1slot/churn.log"
+}
+
 pass_dir="$tmp/pass"
 mkdir -p "$pass_dir"
 printf '%s\n' 'abc123' >"$pass_dir/sha"
 for name in 1epoch-1 1epoch-2 2epoch-1 2epoch-2; do
   write_run "$pass_dir" "$name" 10 0 1
 done
+write_plus_slot "$pass_dir" 4 0 1 10 1 4
 out=$(python3 -I "$eval_py" "$pass_dir" 2>&1) && rc=0 || rc=$?
 if [[ $rc -eq 0 ]] && grep -Fq 'criteria' <<<"$out" && grep -Fq 'PASS' <<<"$out" \
   && grep -Fq 'abc123' <<<"$out"; then
@@ -203,6 +280,7 @@ for name in 1epoch-1 1epoch-2 2epoch-1 2epoch-2; do
   write_run "$fail_dir" "$name" 10 0 1
 done
 write_run "$fail_dir" "1epoch-1" 8 0 1
+write_plus_slot "$fail_dir" 4 0 1 10 1 4
 out=$(python3 -I "$eval_py" "$fail_dir" 2>&1) && rc=0 || rc=$?
 if [[ $rc -eq 1 ]] && grep -Fq 'FAIL' <<<"$out"; then
   ok "the evaluator fails when peer count drops below 90 percent"
@@ -217,6 +295,7 @@ for name in 1epoch-1 1epoch-2 2epoch-1 2epoch-2; do
   write_run "$g_dir" "$name" 10 0 1
 done
 write_run "$g_dir" "2epoch-1" 10 1 1
+write_plus_slot "$g_dir" 4 0 1 10 1 4
 out=$(python3 -I "$eval_py" "$g_dir" 2>&1) && rc=0 || rc=$?
 if [[ $rc -eq 1 ]] && grep -Fq 'FAIL' <<<"$out"; then
   ok "the evaluator fails when a run sends Goodbye reason 3"
@@ -231,6 +310,7 @@ for name in 1epoch-1 1epoch-2 2epoch-1 2epoch-2; do
   write_run "$lag_dir" "$name" 10 0 1
 done
 write_run "$lag_dir" "2epoch-2" 10 0 5
+write_plus_slot "$lag_dir" 4 0 1 10 1 4
 out=$(python3 -I "$eval_py" "$lag_dir" 2>&1) && rc=0 || rc=$?
 if [[ $rc -eq 1 ]] && grep -Fq 'FAIL' <<<"$out"; then
   ok "the evaluator fails when head lag stays above 2 slots"
@@ -354,6 +434,7 @@ fi
 for name in 1epoch-1 1epoch-2 2epoch-1 2epoch-2; do
   write_run "$pass_dir" "$name" 10 0 1
 done
+write_plus_slot "$pass_dir" 4 0 1 10 1 4
 out=$(python3 -I "$eval_py" "$pass_dir" 2>&1) && rc=0 || rc=$?
 if [[ $rc -eq 0 ]] && grep -Fq 'PASS' <<<"$out"; then
   ok "the evaluator passes a timed archive with both phases"
@@ -367,6 +448,7 @@ printf '%s\n' 'abc123' >"$phase_dir/sha"
 for name in 1epoch-1 1epoch-2 2epoch-1 2epoch-2; do
   write_run "$phase_dir" "$name" 10 0 1
 done
+write_plus_slot "$phase_dir" 4 0 1 10 1 4
 python3 - "$phase_dir/1epoch-1/samples.jsonl" <<'PY'
 import json, sys
 path = sys.argv[1]
@@ -389,6 +471,7 @@ printf '%s\n' 'abc123' >"$drift_dir/sha"
 for name in 1epoch-1 1epoch-2 2epoch-1 2epoch-2; do
   write_run "$drift_dir" "$name" 10 0 1
 done
+write_plus_slot "$drift_dir" 4 0 1 10 1 4
 python3 - "$drift_dir/2epoch-1/timing.json" <<'PY'
 import json, sys
 path = sys.argv[1]
@@ -409,6 +492,7 @@ printf '%s\n' 'abc123' >"$late_dir/sha"
 for name in 1epoch-1 1epoch-2 2epoch-1 2epoch-2; do
   write_run "$late_dir" "$name" 10 0 1
 done
+write_plus_slot "$late_dir" 4 0 1 10 1 4
 python3 - "$late_dir/1epoch-2/samples.jsonl" "$late_dir/1epoch-2/timing.json" <<'PY'
 import json, sys
 samples, timing = sys.argv[1], sys.argv[2]
@@ -553,6 +637,159 @@ if [[ $rc -eq 0 && $out == "$good_root:3" ]]; then
   ok "the checkpoint wait continues past a zero root and returns the later checkpoint"
 else
   bad "the checkpoint wait continues past a zero root and returns the later checkpoint" "exit $rc"$'\n'"$out"$'\n'"$(cat "$tmp/wait.err")"
+fi
+
+# Issue 1618: one 2 epochs + 1 slot run. Goodbye or is_syncing. Peer recovery
+# starts when head lag is at most 2 slots.
+write_four() {
+  local dir=$1
+  local name
+  mkdir -p "$dir"
+  printf '%s\n' 'abc123' >"$dir/sha"
+  for name in 1epoch-1 1epoch-2 2epoch-1 2epoch-2; do
+    write_run "$dir" "$name" 10 0 1
+  done
+}
+
+plus_pass="$tmp/plus-pass"
+write_four "$plus_pass"
+write_plus_slot "$plus_pass" 4 0 1 10 1 4
+out=$(python3 -I "$eval_py" "$plus_pass" 2>&1) && rc=0 || rc=$?
+if [[ $rc -eq 0 ]] && grep -Fq '2epoch1slot' <<<"$out" && grep -Fq 'PASS' <<<"$out" \
+  && grep -Fq 'abc123' <<<"$out"; then
+  ok "the evaluator passes a 2 epochs + 1 slot run that reports is_syncing and recovers peers"
+else
+  bad "the evaluator passes a 2 epochs + 1 slot run that reports is_syncing and recovers peers" "exit $rc"$'\n'"$out"
+fi
+
+plus_goodbye="$tmp/plus-goodbye"
+write_four "$plus_goodbye"
+write_plus_slot "$plus_goodbye" 4 1 0 10 1 4
+out=$(python3 -I "$eval_py" "$plus_goodbye" 2>&1) && rc=0 || rc=$?
+if [[ $rc -eq 0 ]] && grep -Fq '2epoch1slot' <<<"$out" && grep -Fq 'PASS' <<<"$out"; then
+  ok "the evaluator passes a 2 epochs + 1 slot run that sends Goodbye"
+else
+  bad "the evaluator passes a 2 epochs + 1 slot run that sends Goodbye" "exit $rc"$'\n'"$out"
+fi
+
+plus_neither="$tmp/plus-neither"
+write_four "$plus_neither"
+write_plus_slot "$plus_neither" 10 0 0 10 1 0
+out=$(python3 -I "$eval_py" "$plus_neither" 2>&1) && rc=0 || rc=$?
+if [[ $rc -eq 1 ]] && grep -Fq 'FAIL' <<<"$out"; then
+  ok "the evaluator fails a 2 epochs + 1 slot run with no Goodbye and is_syncing false"
+else
+  bad "the evaluator fails a 2 epochs + 1 slot run with no Goodbye and is_syncing false" "exit $rc"$'\n'"$out"
+fi
+
+plus_peers="$tmp/plus-peers"
+write_four "$plus_peers"
+write_plus_slot "$plus_peers" 4 0 1 8 1 2
+out=$(python3 -I "$eval_py" "$plus_peers" 2>&1) && rc=0 || rc=$?
+if [[ $rc -eq 1 ]] && grep -Fq 'FAIL' <<<"$out"; then
+  ok "the evaluator fails when peers stay below 90 percent after the node returns to head"
+else
+  bad "the evaluator fails when peers stay below 90 percent after the node returns to head" "exit $rc"$'\n'"$out"
+fi
+
+plus_late="$tmp/plus-late"
+write_four "$plus_late"
+write_plus_slot "$plus_late" 4 0 1 8 1 2
+python3 - "$plus_late/2epoch1slot/samples.jsonl" "$plus_late/2epoch1slot/timing.json" <<'PY'
+import json, sys
+samples, timing = sys.argv[1], sys.argv[2]
+doc = json.load(open(timing, encoding="utf-8"))
+rows = [json.loads(line) for line in open(samples, encoding="utf-8") if line.strip()]
+head_at = None
+for row in rows:
+    if row.get("phase") == "recover" and row.get("head_lag", 99) <= 2:
+        head_at = row["sampled_at"]
+        break
+deadline = head_at + 2 * doc["slots_per_epoch"] * doc["slot_secs"]
+for row in rows:
+    if row.get("phase") == "recover" and row["sampled_at"] <= deadline:
+        row["peers"] = 8
+rows[-1]["sampled_at"] = deadline + 12
+rows[-1]["peers"] = 10
+rows[-1]["head_lag"] = 1
+with open(samples, "w", encoding="utf-8") as fh:
+    for row in rows:
+        fh.write(json.dumps(row) + "\n")
+PY
+out=$(python3 -I "$eval_py" "$plus_late" 2>&1) && rc=0 || rc=$?
+if [[ $rc -eq 1 ]] && grep -Fq 'FAIL' <<<"$out"; then
+  ok "the evaluator fails when peers recover after 2 epochs of the node returning to head"
+else
+  bad "the evaluator fails when peers recover after 2 epochs of the node returning to head" "exit $rc"$'\n'"$out"
+fi
+
+plus_missing="$tmp/plus-missing"
+write_four "$plus_missing"
+out=$(python3 -I "$eval_py" "$plus_missing" 2>&1) && rc=0 || rc=$?
+if [[ $rc -eq 1 ]] && grep -Fq 'FAIL' <<<"$out"; then
+  ok "the evaluator fails an archive that has no 2 epochs + 1 slot run"
+else
+  bad "the evaluator fails an archive that has no 2 epochs + 1 slot run" "exit $rc"$'\n'"$out"
+fi
+
+plus_churn="$tmp/plus-churn"
+write_four "$plus_churn"
+write_plus_slot "$plus_churn" 4 0 1 10 1 4
+: >"$plus_churn/2epoch1slot/churn.log"
+out=$(python3 -I "$eval_py" "$plus_churn" 2>&1) && rc=0 || rc=$?
+if [[ $rc -eq 1 ]] && grep -Fq 'FAIL' <<<"$out"; then
+  ok "the evaluator fails when the 2 epochs + 1 slot run has an empty churn log"
+else
+  bad "the evaluator fails when the 2 epochs + 1 slot run has an empty churn log" "exit $rc"$'\n'"$out"
+fi
+
+if grep -Fq 'run_outage 2epoch1slot' "$script" && grep -Fq 'SLOTS_PER_EPOCH' "$script"; then
+  ok "the script runs the 2 epochs + 1 slot outage"
+else
+  bad "the script runs the 2 epochs + 1 slot outage"
+fi
+
+plus_short="$tmp/plus-short"
+write_four "$plus_short"
+write_plus_slot "$plus_short" 4 0 1 10 1 4
+python3 - "$plus_short/2epoch1slot/timing.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+doc = json.load(open(path, encoding="utf-8"))
+doc["restart_issued_at"] = doc["kill_at"] + 64 * 12
+doc["outage_slots"] = 64
+json.dump(doc, open(path, "w", encoding="utf-8"))
+PY
+out=$(python3 -I "$eval_py" "$plus_short" 2>&1) && rc=0 || rc=$?
+if [[ $rc -eq 1 ]] && grep -Fq 'FAIL' <<<"$out"; then
+  ok "the evaluator fails a 64-slot outage that is not 2 epochs + 1 slot"
+else
+  bad "the evaluator fails a 64-slot outage that is not 2 epochs + 1 slot" "exit $rc"$'\n'"$out"
+fi
+
+plus_recover_goodbye="$tmp/plus-recover-goodbye"
+write_four "$plus_recover_goodbye"
+write_plus_slot "$plus_recover_goodbye" 4 0 0 10 1 4
+python3 - "$plus_recover_goodbye/2epoch1slot/samples.jsonl" <<'PY'
+import json, sys
+path = sys.argv[1]
+rows = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
+for row in rows:
+    if row.get("phase") == "outage":
+        row["goodbye3"] = 0
+        row["is_syncing"] = False
+    if row.get("phase") == "recover":
+        row["goodbye3"] = 1
+        row["is_syncing"] = False
+with open(path, "w", encoding="utf-8") as fh:
+    for row in rows:
+        fh.write(json.dumps(row) + "\n")
+PY
+out=$(python3 -I "$eval_py" "$plus_recover_goodbye" 2>&1) && rc=0 || rc=$?
+if [[ $rc -eq 1 ]] && grep -Fq 'FAIL' <<<"$out"; then
+  ok "the evaluator fails when Goodbye reason 3 appears only during recover"
+else
+  bad "the evaluator fails when Goodbye reason 3 appears only during recover" "exit $rc"$'\n'"$out"
 fi
 
 echo "$passed passed, $failed failed"
