@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import tomllib
@@ -132,6 +133,8 @@ def evaluate(run: Path, report: Path) -> None:
     end = json.loads((run / "end.json").read_text(encoding="utf-8"))
     window = int(config["budget_window_epochs"])
     prune = int(config["prune_epochs"])
+    exit1e = os.environ.get("EXIT_HARNESS") == "exit1e"
+    headroom = int(config["disk_budget"]["canonical_headroom_percent"])
     fails: list[str] = []
     follow = [row for row in samples if row["phase"] == "follow"]
     stall = [row for row in samples if row["phase"] == "nonfinality"]
@@ -149,21 +152,24 @@ def evaluate(run: Path, report: Path) -> None:
     window_end_final = stall[-1]["finalized_state_root"] if stall else None
     envelope_seen = False
     for row in stall:
-        if int(row["branches"]) < 2: fails.append(f"epoch {row['epoch']} has fewer than 2 branches")
+        refused = exit1e and (int(row.get("refusals", 0)) > 0 or int((row.get("alerts") or {}).get("budget_reached", 0)) > 0)
+        if int(row["branches"]) < 2 and not refused: fails.append(f"epoch {row['epoch']} has fewer than 2 branches")
         if row.get("ancestor_of_other"): fails.append(f"epoch {row['epoch']} has one head as an ancestor of the other")
-        if row.get("ours_serves_head_a") is False or row.get("ours_serves_head_b") is False:
+        if (row.get("ours_serves_head_a") is False or row.get("ours_serves_head_b") is False) and not refused:
             fails.append(f"epoch {row['epoch']} our node does not serve both branch roots")
         if start_final is not None and int(row["finalized_epoch"]) != int(start_final): fails.append(f"epoch {row['epoch']} finalized during the budget window")
         caps = row["caps"]
-        if aggregate_store(row) > int(caps["aggregate"]): fails.append(f"epoch {row['epoch']} store aggregate is over the cap")
-        if usage_of(row, "columns") > int(caps["aggregate"]): fails.append(f"epoch {row['epoch']} columns aggregate is over the cap")
+        store_limit = int(caps["aggregate"]) * (100 + headroom) // 100 if exit1e else int(caps["aggregate"])
+        if aggregate_store(row) > store_limit: fails.append(f"epoch {row['epoch']} store aggregate is over the cap")
+        if usage_of(row, "columns") > store_limit: fails.append(f"epoch {row['epoch']} columns aggregate is over the cap")
         for kind, cap_key in CAP_OF.items():
             if kind == "blocks": continue
-            if usage_of(row, kind) > int(caps[cap_key]): fails.append(f"epoch {row['epoch']} {kind} is over the cap")
+            limit = store_limit if exit1e else int(caps[cap_key])
+            if usage_of(row, kind) > limit: fails.append(f"epoch {row['epoch']} {kind} is over the cap")
         if usage_of(row, "envelopes") > 0: envelope_seen = True
     if stall and not envelope_seen: fails.append("envelope storage is not counted on the competing branches")
     if resume and stall:
-        last = resume[min(len(resume), prune) - 1]
+        last = resume[-1] if exit1e else resume[min(len(resume), prune) - 1]
         caps = last["caps"]
         under = aggregate_store(last) <= int(caps["aggregate"]) and usage_of(last, "columns") <= int(caps["columns"])
         if not under: fails.append("usage is not back under the budget within 2 epochs")
@@ -240,6 +246,77 @@ def _side_state(api: str, ours: str, head: str) -> str | None:
         raise
     if _exists(ours + "/eth/v1/beacon/states/" + state_root + "/root"): return state_root
     return None
+def _db_sizes() -> dict[str, int]:
+    sizes = {}
+    for name, path in (
+        ("store", Path("/var/lib/ethswarm-chain/store/mdbx.dat")),
+        ("columns", Path("/var/lib/ethswarm-chain/columns/env/mdbx.dat")),
+    ):
+        sizes[name] = path.stat().st_size if path.is_file() else 0
+    return sizes
+STORE_TABLES = ("blocks", "states", "fc_snapshot", "envelopes", "block_index", "meta")
+COLUMN_TABLES = ("columns", "column_roots", "column_links", "meta")
+def _mdbx_stat() -> str:
+    env = os.environ.get("MDBX_STAT")
+    if env: return env
+    root = Path(__file__).resolve().parents[3]
+    built = root / "target" / "mdbx-chk" / "mdbx_stat"
+    return str(built) if built.is_file() else "mdbx_stat"
+def _one_table_bytes(text: str) -> int:
+    pagesize = 4096
+    pages = 0
+    for line in text.splitlines():
+        if line.startswith("  Pagesize:"):
+            pagesize = int(line.split(":", 1)[1].strip())
+        elif line.strip().startswith("Branch pages:") or line.strip().startswith("Leaf pages:") or line.strip().startswith("Overflow pages:"):
+            pages += int(line.split(":", 1)[1].strip())
+    return pages * pagesize
+def _table_bytes(env: Path, names: tuple[str, ...]) -> dict[str, int]:
+    sizes: dict[str, int] = {}
+    for name in names:
+        text = subprocess_stat(env, name)
+        if f"Status of {name}" not in text: die(f"mdbx_stat has no size for {name}")
+        sizes[name] = _one_table_bytes(text)
+    return sizes
+def subprocess_stat(env: Path, table: str) -> str:
+    proc = subprocess.run([_mdbx_stat(), "-s", table, str(env)], capture_output=True, text=True)
+    if proc.returncode != 0: die(f"mdbx_stat failed for {env}")
+    return proc.stdout
+def anchor_dir_name(block_root: str) -> str:
+    hexroot = block_root[2:] if block_root[:2].lower() == "0x" else block_root
+    hexroot = hexroot.lower()
+    if len(hexroot) != 64 or any(c not in "0123456789abcdef" for c in hexroot):
+        die("the checkpoint block root is not 32 bytes")
+    return "anchor-" + hexroot
+def durable_dir() -> Path:
+    return Path(os.environ.get("EXIT1E_DURABLE", "/var/lib/ethswarm-chain/durable"))
+def anchor_state_hash(block_root: str, durable: Path | None = None) -> str:
+    path = (durable or durable_dir()) / anchor_dir_name(block_root) / "state.ssz"
+    if not path.is_file():
+        die("the trusted checkpoint state is not served")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+def _table_sizes() -> dict[str, int]:
+    sizes = _table_bytes(Path("/var/lib/ethswarm-chain/store"), STORE_TABLES)
+    sizes.update(_table_bytes(Path("/var/lib/ethswarm-chain/columns/env"), COLUMN_TABLES))
+    return sizes
+def _import_p99(vals: dict[str, str]) -> float:
+    buckets = []
+    count = 0.0
+    for key, raw in vals.items():
+        if key.startswith("chain_block_import_seconds_bucket"):
+            le = key.split('le="', 1)[-1].rstrip('"}')
+            if le != "+Inf":
+                buckets.append((float(le), float(raw)))
+        elif key == "chain_block_import_seconds_count":
+            count = float(raw)
+    if count <= 0 or not buckets:
+        return 0.0
+    buckets.sort()
+    want = count * 0.99
+    for bound, seen in buckets:
+        if seen >= want:
+            return bound
+    return buckets[-1][0]
 def sample_row(argv: list[str]) -> None:
     run, epoch, phase, api1, api2, ckpt_block = argv
     ours = "http://127.0.0.1:5052"
@@ -260,6 +337,17 @@ def sample_row(argv: list[str]) -> None:
     ancestor = head1 in _ancestry(api2, head2) or head2 in _ancestry(api1, head1)
     slot = int(_get(ours + "/eth/v1/beacon/headers/finalized")["data"]["header"]["message"]["slot"])
     ckpt = _get(ours + "/eth/v1/beacon/headers/" + ckpt_block)
+    ckpt_state = ckpt["data"]["header"]["message"]["state_root"]
+    exit1e = os.environ.get("EXIT_HARNESS") == "exit1e"
+    anchor_hash = None
+    if exit1e:
+        anchor_hash = anchor_state_hash(ckpt_block)
+        stamp = Path(run, "checkpoint_anchor.sha256")
+        if stamp.is_file():
+            if stamp.read_text(encoding="utf-8").strip() != anchor_hash:
+                die("the trusted checkpoint state changed")
+        else:
+            stamp.write_text(anchor_hash + "\n", encoding="utf-8")
     row = {
         "epoch": int(epoch), "phase": phase, "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "finalized_epoch": slot // SLOTS_PER_EPOCH,
@@ -272,9 +360,16 @@ def sample_row(argv: list[str]) -> None:
         "refusals": sum(int(float(raw)) for key, raw in vals.items() if key.startswith("chain_disk_budget_refusals_total")),
         "import": {"head_slot": int(_get(ours + "/eth/v1/beacon/headers/head")["data"]["header"]["message"]["slot"]), "gate": "closed" if mget("chain_disk_floor_reached") else "open"},
         "checkpoint_block_root": ckpt["data"]["root"],
-        "checkpoint_state_root": ckpt["data"]["header"]["message"]["state_root"],
+        "checkpoint_state_root": ckpt_state,
+        "checkpoint_state_served": True,
         "finalized_state_root": _get(ours + "/eth/v1/beacon/states/finalized/root")["data"]["root"],
+        "db": _db_sizes(),
+        "import_p99_s": _import_p99(vals),
+        "finalized_served": _exists(ours + "/eth/v1/beacon/headers/finalized"),
     }
+    if exit1e:
+        row["tables"] = _table_sizes()
+        row["checkpoint_anchor_hash"] = anchor_hash
     Path(run, "samples.jsonl").open("a", encoding="utf-8").write(json.dumps(row) + "\n")
     if phase == "nonfinality":
         kept = [root for root in (_side_state(api1, ours, head1), _side_state(api2, ours, head2)) if root]

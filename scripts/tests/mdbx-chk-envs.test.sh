@@ -52,6 +52,24 @@ cargo run --quiet --locked --manifest-path "$repo/Cargo.toml" -p cl-chain-column
   --example fill_env -- "$tmp/clean" > /dev/null
 check pass "a filled env (blocks, stamps, ColumnWriter columns) is clean" "mdbx_chk OK: $tmp/clean" \
   env MDBX_CHK="$chk" bash "$script" "$tmp/clean"
+# mdbx_stat -a prints the stats and exits 1 on libmdbx 0.12.13. -s exits 0.
+stat_a=0
+"$tmp/bin/mdbx_stat" -a "$tmp/clean" >/dev/null || stat_a=$?
+check pass "mdbx_stat -a exits 1 on a filled env" "" test "$stat_a" -eq 1
+check pass "mdbx_stat -s blocks exits 0" "Status of blocks" \
+  "$tmp/bin/mdbx_stat" -s blocks "$tmp/clean"
+sizes=$(MDBX_STAT="$tmp/bin/mdbx_stat" python3 -I - "$repo/testing/kurtosis/lib/exit9.py" "$tmp/clean" <<'PY'
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("exit9", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+sizes = mod._table_bytes(Path(sys.argv[2]), ("blocks", "columns", "column_roots", "column_links", "states", "meta"))
+print(sizes["blocks"], sizes["columns"])
+PY
+) && rc=0 || rc=$?
+check pass "exit9 table sizes read a real MDBX env" "" test "$rc" -eq 0
+check pass "the filled env has blocks and columns" "" test "${sizes%% *}" -gt 0 -a "${sizes##* }" -gt 0
 
 cp -R "$tmp/clean" "$tmp/btree"
 corrupt "$tmp/btree" 3 512 245

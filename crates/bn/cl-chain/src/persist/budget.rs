@@ -831,6 +831,127 @@ mod tests {
         });
     }
 
+    /// The run config and the compiled-in defaults are the ARCH §7a values. CI fails if they differ.
+    #[test]
+    fn values_match_arch() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let readme = std::fs::read_to_string(root.join("README.md")).expect("cl-chain README");
+        let section = readme
+            .split_once("## Non-finality disk budget")
+            .expect("the README has the ARCH section")
+            .1
+            .split("\n## ")
+            .next()
+            .expect("the section ends");
+        let fixture = std::fs::read_to_string(root.join("tests/fixtures/budget.toml"))
+            .expect("the budget fixture");
+        let run = std::fs::read_to_string(root.join("../../../testing/kurtosis/arch-7a.toml"))
+            .expect("the ARCH §7a run config");
+        let recorded = table_u64(&fixture);
+        let config = table_u64(&run);
+        let default = DiskBudget::default();
+        let fields = [
+            ("aggregate_mib", default.aggregate_mib),
+            ("columns_mib", default.columns_mib),
+            ("states_mib", default.states_mib),
+            ("fc_snapshots_mib", default.fc_snapshots_mib),
+            ("envelopes_mib", default.envelopes_mib),
+            ("pending_mib", default.pending_mib),
+            ("pending_items", default.pending_items),
+            (
+                "pending_canonical_percent",
+                default.pending_canonical_percent,
+            ),
+            ("fc_snapshots_kept", default.fc_snapshots_kept),
+            (
+                "canonical_headroom_percent",
+                default.canonical_headroom_percent,
+            ),
+            ("floor_min_mib", default.floor_min_mib),
+            ("floor_percent", default.floor_percent),
+            ("floor_hysteresis_mib", default.floor_hysteresis_mib),
+            ("sync_check_over_mib", default.sync_check_over_mib),
+        ];
+        for (key, value) in fields {
+            assert_eq!(
+                recorded.get(key),
+                Some(&value),
+                "the fixture differs on {key}"
+            );
+            assert_eq!(
+                config.get(key),
+                Some(&value),
+                "the run config differs on {key}"
+            );
+        }
+        for needle in [
+            "48 GiB", "32 GiB", "8 GiB", "512 MiB", "4 GiB", "1 GiB", "10 GiB", "5%",
+        ] {
+            assert!(section.contains(needle), "ARCH §7a names {needle}");
+        }
+        let commit = run
+            .lines()
+            .find_map(|line| line.strip_prefix("arch_7a_commit = "))
+            .map(|raw| raw.trim().trim_matches('"'))
+            .expect("the run config cites the ARCH §7a commit");
+        assert_eq!(
+            commit, "99dff6b4272b905dfcfe6c104f6b9bf7938701ed",
+            "the run config cites the ARCH §7a commit"
+        );
+        assert!(run.contains("ARCH §7a"), "the run config cites ARCH §7a");
+    }
+
+    /// Import charges states, fork-choice snapshots and envelopes. Finality takes finalized
+    /// blocks off the counter. Column rows leave the columns counter when the watermark passes
+    /// them.
+    #[test]
+    fn snapshot_and_envelope_writes_are_charged_until_finality() {
+        drive_and(chained(&[8, 9, 16], false, None), |core, _, _| {
+            let budget = core.disk_budget_for_test();
+            assert!(
+                budget.used(Kind::States).items > 0,
+                "an epoch snapshot is charged"
+            );
+            assert!(
+                budget.used(Kind::FcSnapshots).items > 0,
+                "a fork-choice snapshot above finality is charged"
+            );
+            assert!(
+                budget.used(Kind::Envelopes).items > 0,
+                "an envelope above finality is charged"
+            );
+        });
+        drive_and(
+            chained(&[8, 9, 16, 17], false, Some((16, 8))),
+            |core, _, _| {
+                let budget = core.disk_budget_for_test();
+                assert_eq!(
+                    budget.used(Kind::Blocks).items,
+                    3,
+                    "blocks at and below the finalized slot leave the counter"
+                );
+                assert!(
+                    budget.used(Kind::Envelopes).items > 0,
+                    "an unfinalized envelope stays charged"
+                );
+            },
+        );
+    }
+
+    fn table_u64(text: &str) -> std::collections::BTreeMap<String, u64> {
+        let mut values = std::collections::BTreeMap::new();
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let Some((key, raw)) = line.split_once('=') else {
+                continue;
+            };
+            if let Ok(value) = raw.trim().parse::<u64>() {
+                values.insert(key.trim().to_owned(), value);
+            }
+        }
+        values
+    }
+
     /// A commit that fails leaves no charge. The counter of the columns, which are in another env, stays.
     #[cfg(feature = "test-hooks")]
     #[test]
