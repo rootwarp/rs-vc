@@ -1,0 +1,68 @@
+# ethereum-package args for the AC8 chaos run (issue 1569).
+# The file extends gloas-genesis.yaml: the same two reference CL/EL pairs, the same
+# image pins, and the same package commit. Our node joins from the host through
+# systemd units of cl-node. chaos.sh starts this enclave.
+#
+# Every image is pinned as repo:tag@sha256:<index digest>
+# (scripts/check-kurtosis-pins.sh). Digests match gloas-genesis.yaml.
+participants:
+  - el_type: geth
+    el_image: ethereum/client-go:v1.17.8@sha256:abf3605177f8bdcfce436985a8054cca4ae59256323a4ffb72c56c04f3d1fadd
+    cl_type: lighthouse
+    cl_image: ethpandaops/lighthouse:unstable-c8ddac7@sha256:5b666c7b7d18454828a205bd94edd76c8d19068d62365c0fa676980cdd548bdd
+    vc_type: lighthouse
+    vc_image: ethpandaops/lighthouse:unstable-c8ddac7@sha256:5b666c7b7d18454828a205bd94edd76c8d19068d62365c0fa676980cdd548bdd
+    supernode: true
+  - el_type: geth
+    el_image: ethereum/client-go:v1.17.8@sha256:abf3605177f8bdcfce436985a8054cca4ae59256323a4ffb72c56c04f3d1fadd
+    cl_type: lodestar
+    cl_image: ethpandaops/lodestar:unstable-b3beff2@sha256:679d32d0f390840ae95b89d55bc1329f913e4a0da933faf0afd09e483dd08036
+    vc_type: lodestar
+    vc_image: ethpandaops/lodestar:unstable-b3beff2@sha256:679d32d0f390840ae95b89d55bc1329f913e4a0da933faf0afd09e483dd08036
+
+network_params:
+  preset: mainnet
+  network_id: "3151908"
+  fulu_fork_epoch: 0
+  gloas_fork_epoch: 0
+  builder_count: 1
+  builder_keys_mnemonic: "baby envelope toddler valid pottery buddy cash spare such hedgehog ring ramp item seminar rely select advance knife cruel cereal left father model tissue"
+  preregistered_validator_keys_mnemonic: "giant issue aisle success illegal bike spike question tent bar rely arctic volcano long crawl hungry vocal artwork sniff fantasy very lucky have athlete"
+  num_validator_keys_per_node: 64
+  preregistered_validator_count: 0
+  shuffle_genesis_validators: false
+  genesis_delay: 120
+  genesis_time: 0
+
+buildoor_params:
+  image: ethpandaops/buildoor:main-9f07c67@sha256:0352e947054d3195e43e8cb46b8704e16395779ba79c25d2369accb54b0bf87a
+  builder_api: false
+  epbs_builder: true
+  lifecycle: true
+  instances:
+    - participant: 1
+      count: 1
+
+additional_services:
+  - buildoor
+  - dora
+  - spamoor
+
+spamoor_params:
+  image: ethpandaops/spamoor:master-ca48df9@sha256:04e15158b1d1f941d4ff4cfc82f49c5150c23e16498f42fca95267e9c579e041
+  start_chainload: false
+  spammers:
+    - scenario: blobs
+      config:
+        throughput: 2
+        sidecars: 2
+        max_pending: 8
+    - scenario: eoatx
+      config:
+        throughput: 2
+
+dora_params:
+  image: ethpandaops/dora:master-28dc4c9@sha256:8a5a6af437f731bda765f7f4e43c425fc41909794db2723f3a9555881fc5aaf0
+
+ethereum_genesis_generator_params:
+  image: ethpandaops/ethereum-genesis-generator:6.2.6@sha256:f9a6d6b3a54942d3adbf057435a230241261d1af7d963637962d1644c29408cb
