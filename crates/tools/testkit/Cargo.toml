@@ -56,6 +56,11 @@ name = "exit9-envelopes"
 path = "src/bin/exit9-envelopes.rs"
 required-features = ["exit9-envelopes"]
 
+[[bin]]
+name = "exit7-equivocate"
+path = "src/bin/exit7-equivocate.rs"
+required-features = ["exit7-equivocate"]
+
 [features]
 # For this crate's tests and its users' tests: write-fault injection (`archive::Fault`: an
 # interrupted write, a full disk), payload fixtures (`archive::fixtures`), and the collector's
@@ -95,6 +100,9 @@ exit8-dial = ["dep:libp2p", "dep:futures"]
 # One execution_payload_envelopes_by_root request for the exit-9 harness.
 exit9-envelopes = ["dep:libp2p", "dep:futures", "dep:ssz_types"]
 
+# Signs a second block of one slot for the exit-7 harness. Tools may depend on `vc`.
+exit7-equivocate = ["dep:crypto", "dep:crypto-bls", "dep:state-transition", "dep:libp2p", "dep:libp2p-mplex", "dep:futures", "dep:ssz_types"]
+
 [dependencies]
 engine-api = { workspace = true, optional = true }
 # Match the production JWT digest pair without changing archive hashing's sha2 API.
@@ -111,12 +119,14 @@ network-config = { workspace = true }
 # In-process BLS for genesis replay (`crypto-bls` verify + aggregate), feature `replay` only.
 # Sign stays off this crate: scripts/check-bls-features.sh allows `test-vectors` on spec-tests only.
 crypto-bls = { workspace = true, optional = true, features = ["verify", "aggregate"] }
+crypto = { workspace = true, optional = true }
 # The pure Gloas transition, features `replay` and `checkpoint-server` only. `testing` is a dev-dependency only.
 state-transition = { workspace = true, optional = true }
 # `max_compressed_len`, the gossip snappy bound.
 p2p-wire = { workspace = true }
 cl-p2p = { workspace = true, optional = true }
 libp2p = { workspace = true, optional = true, features = ["secp256k1"] }
+libp2p-mplex = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 tree_hash = { workspace = true }
 # Gossip payloads are snappy block-compressed SSZ; the same crate p2p-wire frames req/resp with.
@@ -143,7 +153,7 @@ ethereum_ssz = { workspace = true }
 ssz_types = { workspace = true, optional = true }
 
 [dev-dependencies]
-testkit = { path = ".", features = ["test-support", "replay", "domain-check", "mock-el", "checkpoint-server", "soak", "da-peers", "sybil", "exit8-dial", "exit9-envelopes"] }
+testkit = { path = ".", features = ["test-support", "replay", "domain-check", "mock-el", "checkpoint-server", "soak", "da-peers", "sybil", "exit8-dial", "exit9-envelopes", "exit7-equivocate"] }
 milhouse = { workspace = true }
 tempfile = { workspace = true }
 # The replay fixture chain (tests/support/chain.rs): real validator keys and the test inputs

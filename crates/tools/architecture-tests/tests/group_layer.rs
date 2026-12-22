@@ -533,7 +533,7 @@ fn testkit_is_tools_and_depends_on_bn_and_common() {
         mine.iter().any(|dep| dep.to == "state-transition" && dep.kind == DepKind::Dev),
         "testkit must dev-depend on state-transition for the testing feature: {mine:?}"
     );
-    assert!(mine.iter().all(|dep| dep.to_group != Group::Vc), "{mine:?}");
+    assert!(mine.iter().all(|dep| dep.to_group != Group::Vc || dep.to == "rvc-crypto"), "{mine:?}");
     let violations = group_layer_violations(&deps);
     assert!(violations.is_empty(), "{violations:?}");
 }
