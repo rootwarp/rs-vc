@@ -61,3 +61,11 @@ commit = "89ff3a86f1a9b89a555495f7535c853cda589320"
   file     = "bls_tests_yaml.tar.gz"   # 8,319 bytes; spec-tests bls runner
   sha256   = "a4ef909b6248395094949a3bcdeb4e1b5b999733d4436f2c5006edba99d29279"
   optional = true
+
+# Vendored beacon-APIs OpenAPI YAML at 01e99a6. This is not a fetch-vectors [[source]]:
+# the tree is committed under testing/beacon-apis/01e99a6. sha256 is the hash of each
+# relative path, a NUL byte, and the file bytes, in sorted path order.
+[beacon_apis]
+commit = "01e99a6530b22941f619bde525cbf8bb61991d42"
+path   = "testing/beacon-apis/01e99a6"
+sha256 = "efb5ca2769076c0d18647607442c63089796aeb2bf0c8629983c7f9cf0cec1d5"

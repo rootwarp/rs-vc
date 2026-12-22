@@ -1,0 +1,57 @@
+# Nightly JSON/SSZ diff of a fixed id list against a reference Beacon API.
+# GitHub-hosted runners cannot reach Tess's Sepolia node on 127.0.0.1:5052.
+# Set REFERENCE_BEACON_API and LOCAL_BEACON_API on a host that can.
+# GitHub Actions exports an unset vars.X as "". The test treats an empty or
+# whitespace-only value as unset. Both unset selects fixture mode. One set
+# fails. Soft edges [6.3b] and [6.4] still hold exit 3 until a live run.
+name: Reference diff (nightly)
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reference-diff-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  reference-diff:
+    name: reference JSON/SSZ diff
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      REFERENCE_BEACON_API: ${{ vars.REFERENCE_BEACON_API }}
+      LOCAL_BEACON_API: ${{ vars.LOCAL_BEACON_API }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: reference-diff-nightly
+          cache-all-crates: "false"
+
+      - name: Install protoc
+        uses: ./.github/actions/install-protoc
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: nextest
+
+      - name: Run the reference diff
+        run: cargo nextest run --locked -p cl-api --test reference_diff --test openapi
