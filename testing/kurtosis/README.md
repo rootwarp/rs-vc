@@ -235,6 +235,43 @@ bash testing/kurtosis/chaos.sh --eval-only target/kurtosis/chaos
 bash testing/kurtosis/tests/chaos.test.sh
 ```
 
+## Exit 9 (issue 1530)
+
+`exit9.sh` starts `gloas-nonfinality.yaml`, a participant override of
+`gloas-genesis.yaml`. The override keeps the same image pins and adds two
+more CL/EL pairs. The node starts with `cl-node launch` and the ARCH §7a
+values of `arch-7a.toml`. That file cites the SHA-256 of
+`crates/bn/cl-chain/README.md`, section "Non-finality disk budget". A run
+on any other value fails.
+
+The run takes participants 3 and 4 offline, so more than one third of the
+validators stop. It then partitions participants 1 and 2, so two branches
+grow. The host keeps p2p to both partitions cut and a one-way feeder
+publishes each new block, envelope and column to our node. Each epoch the script samples per-type disk usage, alerts and import
+state. The window is 190 epochs. After finality resumes, the script waits
+2 epochs and writes `target/kurtosis/exit9/summary.md`.
+
+The long window runs on a dedicated host with a small volume. CI runs the
+offline contract, the config check and the evaluator.
+
+Run the script on a throwaway host only. The script deletes these paths:
+
+- `/etc/ethswarm`
+- `/run/ethswarm`
+- `/var/lib/ethswarm-chain`
+- `/var/lib/ethswarm-verify`
+- `/var/lib/ethswarm-discv5`
+- `/var/lib/ethswarm-p2p`
+- `/var/lib/ethswarm-sync`
+
+The script exits 2 before it deletes anything when one of these paths exists and `/etc/ethswarm/.exit9-fixture` is absent. The script writes that marker when it creates the tree. A later run can delete the tree it created.
+
+```bash
+bash testing/kurtosis/exit9.sh --check-config
+sudo bash testing/kurtosis/exit9.sh
+bash testing/kurtosis/tests/exit9.test.sh
+```
+
 ## QUIC matrix (issue 1558)
 
 `quic-matrix.yaml` starts two Lighthouse + Geth pairs. `quic-matrix.sh` starts or reuses the
