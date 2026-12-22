@@ -233,6 +233,14 @@ impl Net {
         self.signed_on_with_blob(&self.anchor, &self.state, 1, n)
     }
 
+    /// [`Self::signed_child`] with one blob whose commitment is `commitment`.
+    pub fn signed_child_with_commitment(&self, n: u8, commitment: [u8; 48]) -> (Block, State) {
+        let (mut block, _) = el::empty_child(&self.config(), &self.anchor, &self.state, 1, n);
+        let bid = &mut block.message.body.signed_execution_payload_bid.message;
+        bid.blob_kzg_commitments = vec![commitment].try_into().unwrap();
+        self.signed(block, &self.state)
+    }
+
     /// [`Self::signed_on`] with one blob, whose field elements are zero ([`zero_column`]).
     pub fn signed_on_with_blob(
         &self,
