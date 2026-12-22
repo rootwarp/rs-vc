@@ -272,6 +272,48 @@ sudo bash testing/kurtosis/exit9.sh
 bash testing/kurtosis/tests/exit9.test.sh
 ```
 
+## ARCH §9 memory load test (issue 1610)
+
+`memload.sh` starts the unchanged `gloas-genesis.yaml` enclave. It waits until
+the two reference CLs share a finalized checkpoint. It then starts the eight
+services with systemd units from `cl-node units`, so each service has its own
+cgroup and the golden `MemoryMax` values. The node syncs from that checkpoint
+to the head, with block and column backfill. At the same time `api-flood`
+runs the [6.26] API/SSE flood against `127.0.0.1:5052`.
+
+Every 5 s the sampler reads RSS, cgroup `memory.current`, `memory.peak` and
+`memory.events` of every service, and the unit `NRestarts`. The evaluator
+fails the run if a service exceeds its cap, if any service has `oom_kill`, if
+cl-chain `memory.current` is not below `MemoryHigh` 2G, if the cl-chain
+`high` counter increases, if a `max` or `oom` counter increases, if a PID
+changes, or if `NRestarts` is not 0. Column backfill is complete when
+`column-backfill.json` has `earliest_available_slot` at or below its
+checkpoint. The report lists the per-service max, the timeline and the
+commit SHA. The script does not raise a cap.
+
+The live run needs soak-host-class hardware (8 cores / 16 GB). CI runs the
+offline sampler, the evaluator and the script contract.
+
+Run the script on a throwaway host only. The script deletes these paths:
+
+- `/etc/ethswarm`
+- `/run/ethswarm`
+- `/var/lib/ethswarm-chain`
+- `/var/lib/ethswarm-verify`
+- `/var/lib/ethswarm-discv5`
+- `/var/lib/ethswarm-p2p`
+- `/var/lib/ethswarm-sync`
+
+The script exits 2 before it deletes anything when one of these paths exists
+and `/etc/ethswarm/.memload-fixture` is absent. The script writes that marker
+when it creates the tree. A later run can delete the tree it created.
+
+```bash
+sudo bash testing/kurtosis/memload.sh
+bash testing/kurtosis/memload.sh --eval-only target/kurtosis/memload
+bash testing/kurtosis/tests/memload.test.sh
+```
+
 ## QUIC matrix (issue 1558)
 
 `quic-matrix.yaml` starts two Lighthouse + Geth pairs. `quic-matrix.sh` starts or reuses the
