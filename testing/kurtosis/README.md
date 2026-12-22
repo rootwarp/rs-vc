@@ -376,6 +376,59 @@ bash testing/kurtosis/exit7.sh --eval-only target/kurtosis/exit7
 bash testing/kurtosis/tests/exit7.test.sh
 ```
 
+## Node mode (issue 1916)
+
+`run-node.sh` starts the enclave of `gloas-genesis.yaml`, waits until both
+CLs share one finalized checkpoint, and writes the config of the eight
+services for this network. The network is the minimal preset: 6 s slots and
+8 slots per epoch. Our node joins as one more peer of the two CLs.
+
+cl-sync uses the two CLs as checkpoint providers. Their API is plain HTTP,
+so `anchor-fetch.toml` sets `allow_insecure_http`. The two provider URLs use
+the distinct container IPs of the CLs.
+
+The node starts in two ways:
+
+- `cl-node launch --foreground`
+- the systemd units from `cl-node units` (`units::generate`)
+
+The script stops only what it started. It keeps the logs and the verdict
+under `target/kurtosis/run-node-launch` or `target/kurtosis/run-node-units`.
+Each archive names the commit of the binaries, the commit of the
+ethereum-package and the digests of the images.
+
+Run 1 starts from a FULL anchor and follows the head. Run 2 starts through
+`cl-node launch` or the generated units. There was no live Kurtosis run.
+Lane records live acceptance on the issue.
+
+The node logs `hello accepted` or `hello refused` with both `Hello.build` values
+and `side` (`client` or `server`) for the 11 links that exchange Hello. A server
+line names the caller in `peer`. A client line names the caller in `local`.
+Deferred follow-ups: cl-api→cl-discv5, cl-sync→cl-store, and cl-api→cl-sync
+are V-9 callers with no client. The offline test starts no enclave.
+`--eval-only` judges a collected archive.
+
+Run the script on a throwaway host only. The script deletes these paths:
+
+- `/etc/ethswarm`
+- `/run/ethswarm`
+- `/var/lib/ethswarm-chain`
+- `/var/lib/ethswarm-verify`
+- `/var/lib/ethswarm-discv5`
+- `/var/lib/ethswarm-p2p`
+- `/var/lib/ethswarm-sync`
+
+The script exits 2 before it deletes anything when one of these paths exists
+and `/etc/ethswarm/.run-node-fixture` is absent. The script writes that
+marker when it creates the tree. A later run can delete the tree it created.
+
+```bash
+sudo bash testing/kurtosis/run-node.sh --start launch
+sudo bash testing/kurtosis/run-node.sh --start units
+bash testing/kurtosis/run-node.sh --eval-only target/kurtosis/run-node-launch
+bash testing/kurtosis/tests/run-node.test.sh
+```
+
 ## QUIC matrix (issue 1558)
 
 `quic-matrix.yaml` starts two Lighthouse + Geth pairs. `quic-matrix.sh` starts or reuses the

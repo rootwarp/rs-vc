@@ -727,7 +727,12 @@ impl Supervisor {
         for i in (0..self.running.len()).rev() {
             self.reap();
             let r = &self.running[i];
-            if r.status.is_some() {
+            if let Some(status) = r.status {
+                say(format_args!(
+                    "{} exit {}",
+                    r.svc.binary(),
+                    child_exit_code(status)
+                ));
                 continue;
             }
             let (name, pid) = (r.svc.binary(), Pid::from_child(&r.child));
@@ -753,8 +758,16 @@ impl Supervisor {
                 }
                 self.reap();
             }
+            if let Some(status) = self.running[i].status {
+                say(format_args!("{name} exit {}", child_exit_code(status)));
+            }
         }
     }
+}
+
+/// The exit code of a child, or 1 when a signal ended it.
+fn child_exit_code(status: ExitStatus) -> i32 {
+    status.code().unwrap_or(1)
 }
 
 /// Starts the children in order, then waits; stops them all in reverse at the end.
@@ -937,6 +950,14 @@ mod tests {
 
     fn table(names: &[(String, u32)]) -> Vec<(&str, u32)> {
         names.iter().map(|(n, id)| (n.as_str(), *id)).collect()
+    }
+
+    #[test]
+    fn a_child_exit_code_is_zero_only_on_success() {
+        let ok = std::process::Command::new("true").status().unwrap();
+        let bad = std::process::Command::new("false").status().unwrap();
+        assert_eq!(child_exit_code(ok), 0);
+        assert_ne!(child_exit_code(bad), 0);
     }
 
     #[test]
