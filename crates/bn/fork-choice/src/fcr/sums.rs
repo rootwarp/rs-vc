@@ -16,8 +16,8 @@ use crate::Error;
 use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::{Epoch, Gwei, Root, Slot, ValidatorIndex};
 use state_transition::caches::{CommitteeCache, TransitionCaches};
-use state_transition::Preset;
-use std::collections::{BTreeSet, HashMap};
+use state_transition::{Preset, StfError};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The most epochs of committees that [`Sums`] holds. The blocks that the rule checks are of two
@@ -27,8 +27,12 @@ const MAX_HELD_COMMITTEES: usize = 2;
 /// The sums for one call of the rule. The store cannot change while this borrows it, so nothing that
 /// this keeps can be out of date.
 ///
-/// Each sum has the result of one function of the spec, also its error: if the fast way fails, the
-/// function of the spec gives the result. [`Self::literal`] always calls that function.
+/// Each sum has the result of one function of the spec, also its error.
+///
+/// If [`Self::current_target_score`], [`Self::node_support_between_slots`] or
+/// [`Self::equivocation_score`] fails on the fast way, the function of the spec gives the result.
+/// [`Self::attestation_score`] returns the error of the fast way. Nothing is confirmed then.
+/// [`Self::literal`] always calls the function of the spec.
 pub(crate) struct Sums<'s, 'c, E: Preset> {
     pub(super) store: &'s Store<E>,
     caches: &'c mut TransitionCaches,
@@ -193,7 +197,11 @@ impl<'s, 'c, E: Preset> Sums<'s, 'c, E> {
         let ballots = self.ballots(balance_source.state())?;
         let supports =
             ballots.select(|m| m.root == node.root && get_supported_node(voted, m) == *node);
-        let mut balance = OncePerValidator::new::<E>(start_slot, end_slot);
+        let mut balance = OncePerValidator::new::<E>(
+            start_slot,
+            end_slot,
+            balance_source.state().validators.len(),
+        );
         for slot in slots_between(start_slot, end_slot)? {
             let committees = self.committees(E::epoch_at_slot(slot))?;
             for index in 0..committees.committees_per_slot() {
@@ -217,7 +225,11 @@ impl<'s, 'c, E: Preset> Sums<'s, 'c, E> {
         start_slot: Slot,
         end_slot: Slot,
     ) -> Result<Gwei, Error> {
-        let mut balance = OncePerValidator::new::<E>(start_slot, end_slot);
+        let mut balance = OncePerValidator::new::<E>(
+            start_slot,
+            end_slot,
+            balance_source.state().validators.len(),
+        );
         for slot in slots_between(start_slot, end_slot)? {
             for validator in self.equivocators(slot)? {
                 balance.add(*validator, balance_source.active_balance(*validator)?.0)?;
@@ -287,23 +299,28 @@ impl<'s, 'c, E: Preset> Sums<'s, 'c, E> {
 
 /// A sum of balances over the committees of a range of slots, with each validator once. A validator is
 /// in one committee of an epoch, so only a range over a boundary of epochs can have it again.
+///
+/// A range of 16 empty slots over an epoch boundary inserts about 830,000 indices. The bitmap has
+/// one bit for each validator of the registry.
 struct OncePerValidator {
     sum: Gwei,
-    counted: Option<BTreeSet<ValidatorIndex>>,
+    validators: usize,
+    counted: Option<Vec<u64>>,
 }
 
 impl OncePerValidator {
-    fn new<E: Preset>(start_slot: Slot, end_slot: Slot) -> Self {
+    fn new<E: Preset>(start_slot: Slot, end_slot: Slot, validators: usize) -> Self {
         let is_one_epoch = E::epoch_at_slot(start_slot) == E::epoch_at_slot(end_slot);
         Self {
             sum: 0,
-            counted: (!is_one_epoch).then(BTreeSet::new),
+            validators,
+            counted: (!is_one_epoch).then(|| vec![0; validators.div_ceil(u64::BITS as usize)]),
         }
     }
 
     fn add(&mut self, validator: ValidatorIndex, balance: Gwei) -> Result<(), Error> {
         let is_new = match &mut self.counted {
-            Some(counted) => counted.insert(validator),
+            Some(counted) => insert_counted(counted, self.validators, validator)?,
             None => true,
         };
         if is_new {
@@ -311,6 +328,25 @@ impl OncePerValidator {
         }
         Ok(())
     }
+}
+
+/// Sets the bit of `validator`. `true` if the bit was clear.
+fn insert_counted(
+    counted: &mut [u64],
+    validators: usize,
+    validator: ValidatorIndex,
+) -> Result<bool, Error> {
+    let index = usize::try_from(validator)
+        .ok()
+        .filter(|index| *index < validators)
+        .ok_or(Error::Stf(StfError::UnknownValidator(validator)))?;
+    let word = counted
+        .get_mut(index / u64::BITS as usize)
+        .ok_or(Error::Stf(StfError::UnknownValidator(validator)))?;
+    let mask = 1u64 << (index % u64::BITS as usize);
+    let seen = *word & mask != 0;
+    *word |= mask;
+    Ok(!seen)
 }
 
 #[cfg(test)]

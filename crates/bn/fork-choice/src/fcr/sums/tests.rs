@@ -8,8 +8,11 @@
 //! and finalize one, so the next tick prunes. So the two balance sources and the state of the head have
 //! other balances, and one can miss a validator with a message.
 //!
-//! The comparison calls the private functions of the fast way too. The public ones hide an error of it,
-//! because they call the function of the spec then.
+//! The comparison calls the private functions of the fast way too. `attestation_score` returns the
+//! error of the fast way. The other public sums call the function of the spec if the fast way fails.
+//!
+//! The test asserts that the chains have a vote for a dropped block, a vote for an unknown root, a
+//! reorg, and an equivocator that voted before.
 
 use super::*;
 use crate::fcr::safety::{check_voters, one_confirmed};
@@ -20,8 +23,8 @@ use crate::fcr::{
 use crate::handlers::StateProvider;
 use crate::testing::{add_equivocating_index, mark_payload_verified, set_latest_message};
 use crate::{
-    get_current_slot, get_forkchoice_store, invalidate_payloads, literal, on_block, on_tick,
-    store_target_checkpoint_state, LatestMessage, PayloadStatus,
+    get_current_slot, get_forkchoice_store, get_head, invalidate_payloads, is_ancestor, literal,
+    on_block, on_tick, store_target_checkpoint_state, ForkChoiceNode, LatestMessage, PayloadStatus,
 };
 use consensus_types::gloas::{BeaconBlock, SignedBeaconBlock};
 use consensus_types::Minimal;
@@ -290,6 +293,7 @@ impl World {
     }
 
     fn apply(&mut self, slot: Slot, step: &SlotStep, counts: &mut Counts) {
+        let head_before = get_head(&self.store).ok().map(|head| head.root);
         if let Some(block) = &step.block {
             self.extend(slot, block, counts);
         }
@@ -312,7 +316,11 @@ impl World {
                 self.message(voter as u64, slot, root, false);
             }
             Some(Hostile::Equivocate(index)) => {
-                add_equivocating_index(&mut self.store, index.index(VALIDATORS + 2) as u64);
+                let validator = index.index(VALIDATORS + 2) as u64;
+                let voted_before = self.store.latest_message(validator).is_some();
+                add_equivocating_index(&mut self.store, validator);
+                *counts.entry("equivocator that voted before").or_default() +=
+                    u64::from(voted_before);
             }
             Some(Hostile::Invalidate(index)) => {
                 let hash = block_hash(&self.pick(index).1);
@@ -324,6 +332,37 @@ impl World {
         on_tick(&mut self.store, GENESIS_TIME * 1000 + (slot + 1) * SLOT_MS).unwrap();
         let pruned = self.store.block_roots().count() < before;
         *counts.entry("prune").or_default() += u64::from(pruned);
+        self.note_votes(counts);
+        if let (Some(before), Ok(after)) = (head_before, get_head(&self.store)) {
+            let same_chain = is_ancestor(
+                &self.store,
+                ForkChoiceNode::new(after.root, PayloadStatus::Pending),
+                ForkChoiceNode::new(before, PayloadStatus::Pending),
+            )
+            .unwrap_or(false);
+            *counts.entry("reorg").or_default() += u64::from(!same_chain);
+        }
+    }
+
+    /// A vote for a block that a prune dropped, and a vote for a root that the store never had.
+    fn note_votes(&self, counts: &mut Counts) {
+        let mut dropped = false;
+        let mut unknown = false;
+        for validator in 0..(VALIDATORS as u64 + 2) {
+            let Some(message) = self.store.latest_message(validator) else {
+                continue;
+            };
+            if self.store.block(message.root).is_some() {
+                continue;
+            }
+            if self.blocks.iter().any(|(root, _)| *root == message.root) {
+                dropped = true;
+            } else if !self.store.is_known_block(message.root) {
+                unknown = true;
+            }
+        }
+        *counts.entry("vote for a dropped block").or_default() += u64::from(dropped);
+        *counts.entry("vote for an unknown root").or_default() += u64::from(unknown);
     }
 
     /// The rule in the current slot gives the same block in the two ways.
@@ -491,7 +530,7 @@ fn run(seed: u8, cases: u32) {
     for (name, count) in &counts {
         assert!(*count >= u64::from(cases) / 4, "{name}: {counts:?}");
     }
-    assert_eq!(counts.len(), 13, "{counts:?}");
+    assert_eq!(counts.len(), 17, "{counts:?}");
 }
 
 #[test]
@@ -502,4 +541,51 @@ fn random_chains_give_the_sums_and_the_confirmed_block_of_the_spec_1() {
 #[test]
 fn random_chains_give_the_sums_and_the_confirmed_block_of_the_spec_2() {
     run(2, 60);
+}
+
+#[test]
+fn a_range_in_one_epoch_adds_each_balance() {
+    let mut balance = OncePerValidator::new::<E>(0, SLOTS_PER_EPOCH - 1, 8);
+    balance.add(1, 10).unwrap();
+    balance.add(1, 10).unwrap();
+    assert_eq!(balance.sum, 20);
+    assert!(balance.counted.is_none());
+}
+
+#[test]
+fn a_range_over_an_epoch_boundary_counts_each_validator_once() {
+    let mut balance = OncePerValidator::new::<E>(SLOTS_PER_EPOCH - 1, SLOTS_PER_EPOCH, 8);
+    balance.add(1, 10).unwrap();
+    balance.add(1, 10).unwrap();
+    balance.add(2, 7).unwrap();
+    assert_eq!(balance.sum, 17);
+}
+
+#[test]
+fn a_range_over_an_epoch_boundary_keeps_counted_validators_in_a_bitmap() {
+    let mut balance = OncePerValidator::new::<E>(SLOTS_PER_EPOCH - 1, SLOTS_PER_EPOCH, 128);
+    for validator in 0..128 {
+        balance.add(validator, 1).unwrap();
+    }
+    let words = balance.counted.as_ref().expect("a range over a boundary");
+    assert_eq!(words.len(), 2);
+    assert_eq!(words[0], u64::MAX);
+    assert_eq!(words[1], u64::MAX);
+    assert_eq!(balance.sum, 128);
+}
+
+#[test]
+fn a_sum_over_an_epoch_boundary_fails_on_overflow() {
+    let mut balance = OncePerValidator::new::<E>(SLOTS_PER_EPOCH - 1, SLOTS_PER_EPOCH, 2);
+    balance.add(0, Gwei::MAX).unwrap();
+    assert_eq!(balance.add(1, 1), Err(Error::Overflow));
+}
+
+#[test]
+fn a_validator_outside_the_registry_is_an_error() {
+    let mut balance = OncePerValidator::new::<E>(SLOTS_PER_EPOCH - 1, SLOTS_PER_EPOCH, 2);
+    assert_eq!(
+        balance.add(2, 1),
+        Err(Error::Stf(StfError::UnknownValidator(2)))
+    );
 }
