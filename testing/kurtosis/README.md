@@ -314,6 +314,29 @@ bash testing/kurtosis/memload.sh --eval-only target/kurtosis/memload
 bash testing/kurtosis/tests/memload.test.sh
 ```
 
+## Exit 1e (issue 1540)
+
+`exit1e.sh` reuses `exit9.sh` with `EXIT_HARNESS=exit1e`. The run uses
+`gloas-nonfinality-1e.yaml` and `arch-7a.toml`. That config cites the
+ARCH §7a commit and keeps the ARCH §7a budget values. The blob load is
+21 blobs per slot. vc-3 and vc-4 stop, so 50% of the validators stay
+online. The stall window is 1,960 epochs, counted from proposed blocks
+at 18 blobs, so the stored columns can fill the 32 GiB columns cap.
+After the stall the script fills
+the data volume until the free-space floor, takes two exhaustion samples,
+checks that finalized reads continue, then lets finality resume. Recovery
+time starts when finality first advances and ends when usage is under the
+cap and the side branch is pruned. The report adds MDBX size per table,
+unfinalized budget bytes, import p99 and recovery time. The long window
+runs on a dedicated host. CI runs the offline contract and the config
+check.
+
+```bash
+bash testing/kurtosis/exit1e.sh --check-config
+sudo bash testing/kurtosis/exit1e.sh
+bash testing/kurtosis/tests/exit1e.test.sh
+```
+
 ## QUIC matrix (issue 1558)
 
 `quic-matrix.yaml` starts two Lighthouse + Geth pairs. `quic-matrix.sh` starts or reuses the

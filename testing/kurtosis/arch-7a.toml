@@ -1,10 +1,20 @@
-# ARCH §7a run config for exit 9 (issue 1530).
+# ARCH §7a run config for exit 9 (issue 1530) and exit 1e (issue 1540).
 # The revision is the SHA-256 of crates/bn/cl-chain/README.md, section
 # "Non-finality disk budget". That section records the values of [5.23].
+# The commit is the last change of that section.
 # A run on any other value fails.
 arch_7a_revision = "9637ec763e5cdffe9251978b62f3c66539b72fdec95a40de255da060ca0d8e77"
+arch_7a_commit = "99dff6b4272b905dfcfe6c104f6b9bf7938701ed"
 # The README estimate: a supernode columns cap binds after roughly 190 epochs.
+# That estimate uses 32-slot mainnet epochs. The minimal preset has 8-slot epochs,
+# so 190 epochs are 1,520 slots. At 21 blobs a slot holds about 5.6 MB of columns.
+# 1,520 slots then hold about 8 GiB on one branch, under the 32 GiB columns cap.
 budget_window_epochs = 190
+# Exit 1e only. vc-3 and vc-4 stop, so 50% of the validators stay online.
+# Each branch proposes in about 25% of slots. The node stores columns of both
+# branches. At 18 blobs a block, 1,780 epochs fill the 32 GiB columns cap.
+# 1,960 epochs add margin. The ARCH values stay unchanged.
+exit1e_window_epochs = 1960
 # After finality resumes, usage is back under the budget within 2 epochs.
 prune_epochs = 2
 

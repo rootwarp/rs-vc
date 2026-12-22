@@ -940,8 +940,8 @@ jobs:
           shellcheck -x ops/ref-node/preflight.sh ops/ref-node/setup.sh ops/ref-node/collect-run-log.sh ops/ref-node/lib/common.sh
           shellcheck -x ops/ref-node/tests/ref-node.test.sh ops/collector/tests/collector-unit.test.sh
           shellcheck -x ops/tests/early-exit-guard.sh ops/tests/early-exit-guard.test.sh
-          shellcheck -x testing/kurtosis/check-devnet.sh testing/kurtosis/run-pair.sh testing/kurtosis/stop-killed-run.sh testing/kurtosis/exit8.sh testing/kurtosis/chaos.sh testing/kurtosis/fulu-to-gloas.sh testing/kurtosis/check-domains.sh testing/kurtosis/exit9.sh testing/kurtosis/memload.sh
-          shellcheck testing/kurtosis/tests/check-devnet.test.sh testing/kurtosis/tests/run-pair.test.sh testing/kurtosis/tests/exit8.test.sh testing/kurtosis/tests/chaos.test.sh testing/kurtosis/tests/fulu-to-gloas.test.sh testing/kurtosis/tests/exit9.test.sh testing/kurtosis/tests/memload.test.sh
+          shellcheck -x testing/kurtosis/check-devnet.sh testing/kurtosis/run-pair.sh testing/kurtosis/stop-killed-run.sh testing/kurtosis/exit8.sh testing/kurtosis/chaos.sh testing/kurtosis/fulu-to-gloas.sh testing/kurtosis/check-domains.sh testing/kurtosis/exit9.sh testing/kurtosis/exit1e.sh testing/kurtosis/memload.sh
+          shellcheck testing/kurtosis/tests/check-devnet.test.sh testing/kurtosis/tests/run-pair.test.sh testing/kurtosis/tests/exit8.test.sh testing/kurtosis/tests/chaos.test.sh testing/kurtosis/tests/fulu-to-gloas.test.sh testing/kurtosis/tests/exit9.test.sh testing/kurtosis/tests/exit1e.test.sh testing/kurtosis/tests/memload.test.sh
 
       # The reference node (Sepolia, Hoodi), the arrival collector, the early-exit
       # pipe guard, the Kurtosis devnet checker and pair runner, and the
@@ -957,6 +957,7 @@ jobs:
           testing/kurtosis/tests/chaos.test.sh
           testing/kurtosis/tests/fulu-to-gloas.test.sh
           testing/kurtosis/tests/exit9.test.sh
+          testing/kurtosis/tests/exit1e.test.sh
           testing/kurtosis/tests/memload.test.sh
           ops/collector/tests/collector-unit.test.sh
           ops/tests/early-exit-guard.test.sh
@@ -965,6 +966,9 @@ jobs:
 
       - name: Exit 9 ARCH §7a config check
         run: python3 -I testing/kurtosis/lib/exit9.py check-config testing/kurtosis/arch-7a.toml
+
+      - name: Exit 1e ARCH §7a commit check
+        run: python3 -I testing/kurtosis/lib/exit1e.py check-config testing/kurtosis/arch-7a.toml
 
       # Each test has its own directory and its own ports, so four workers are safe.
       - name: Pytest (scripts)

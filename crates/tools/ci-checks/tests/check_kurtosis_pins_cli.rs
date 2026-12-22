@@ -17,14 +17,14 @@ fn run(args: &[&Path]) -> Output {
 }
 
 /// The repository args files pass the pin check: `chaos.yaml`,
-/// `fulu-to-gloas.yaml`, `gloas-genesis.yaml`, `gloas-nonfinality.yaml` and
-/// `quic-matrix.yaml`.
+/// `fulu-to-gloas.yaml`, `gloas-genesis.yaml`, `gloas-nonfinality.yaml`,
+/// `gloas-nonfinality-1e.yaml` and `quic-matrix.yaml`.
 #[test]
 fn repository_args_files_pass() {
     let out = run(&[]);
     assert!(out.status.success(), "{}", describe(&out));
     assert!(
-        stdout(&out).contains("kurtosis image pins OK (5 files)"),
+        stdout(&out).contains("kurtosis image pins OK (6 files)"),
         "{}",
         describe(&out)
     );

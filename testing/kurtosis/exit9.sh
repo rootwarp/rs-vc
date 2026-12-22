@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Exit 9 of issue 1530: non-finality disk-budget load test on the ARCH §7a values.
+# Exit 1e of issue 1540 reuses this script with EXIT_HARNESS=exit1e.
 # The run starts gloas-nonfinality.yaml and launches the node with cl-node launch.
 # Usage: testing/kurtosis/exit9.sh [--check-config]
-# Env: ENCLAVE (default exit9), KEEP=1, EXIT9_CONFIG, EXIT9_NODE_ROOT.
+# Env: ENCLAVE (default exit9), KEEP=1, EXIT9_CONFIG, EXIT9_NODE_ROOT, EXIT_HARNESS.
 set -euo pipefail
 case $0 in
   */*) here=${0%/*} ;;
@@ -11,21 +12,35 @@ esac
 here=$(cd "$here" && pwd)
 root=$(cd "$here/../.." && pwd)
 PKG=github.com/ethpandaops/ethereum-package@3416a0252e5bc25a0d31d24fea9c46707447eb08
-ENCLAVE=${ENCLAVE:-exit9}
+harness=${EXIT_HARNESS:-exit9}
+ENCLAVE=${ENCLAVE:-$harness}
 CONFIG=${EXIT9_CONFIG:-$here/arch-7a.toml}
 ARGS=$here/gloas-nonfinality.yaml
-out="$root/target/kurtosis/exit9"
+if [[ $harness == exit1e ]]; then
+  ARGS=$here/gloas-nonfinality-1e.yaml
+fi
+out="$root/target/kurtosis/$harness"
 evalpy="$here/lib/exit9.py"
+eval1e="$here/lib/exit1e.py"
 usage() {
-  printf '%s\n' 'usage: testing/kurtosis/exit9.sh [--check-config|--help]' \
-    'Runs exit 9: more than 1/3 of the validators go offline, the rest split into two partitions, and the node follows both branches for the ARCH §7a budget window.'
+  if [[ $harness == exit1e ]]; then
+    printf '%s\n' 'usage: testing/kurtosis/exit1e.sh [--check-config|--help]' \
+      'Runs exit 1e: the exit 9 non-finality window on MDBX with snapshots, then disk exhaustion.'
+  else
+    printf '%s\n' 'usage: testing/kurtosis/exit9.sh [--check-config|--help]' \
+      'Runs exit 9: more than 1/3 of the validators go offline, the rest split into two partitions, and the node follows both branches for the ARCH §7a budget window.'
+  fi
 }
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
   usage
   exit 0
 fi
 if [[ ${1:-} == --check-config ]]; then
-  exec python3 -I "$evalpy" check-config "$CONFIG"
+  python3 -I "$evalpy" check-config "$CONFIG"
+  if [[ $harness == exit1e ]]; then
+    exec python3 -I "$eval1e" check-config "$CONFIG"
+  fi
+  exit 0
 fi
 if [[ $# -ne 0 ]]; then
   usage >&2
@@ -60,6 +75,11 @@ fi
 refuse_foreign_node "$MARKER" "${NODE_PATHS[@]}"
 for tool in kurtosis docker curl cargo python3 iptables nsenter ss; do need "$tool"; done
 python3 -I "$evalpy" check-config "$CONFIG"
+if [[ $harness == exit1e ]]; then
+  python3 -I "$eval1e" check-config "$CONFIG"
+  bash "$root/scripts/build-mdbx-chk.sh" "$root/target/mdbx-chk" >/dev/null
+  export MDBX_STAT="$root/target/mdbx-chk/mdbx_stat"
+fi
 if [[ $(id -u) -ne 0 ]]; then
   echo "exit9.sh needs root" >&2
   exit 2
@@ -450,6 +470,9 @@ done
 python3 -I "$evalpy" stall-ready <"$readings"
 stall_end_finalized_epoch=$(awk 'END {print $2}' "$readings")
 window=$(python3 -I -c 'import tomllib,sys; print(tomllib.load(open(sys.argv[1],"rb"))["budget_window_epochs"])' "$CONFIG")
+if [[ $harness == exit1e ]]; then
+  window=$(python3 -I -c 'import tomllib,sys; print(tomllib.load(open(sys.argv[1],"rb"))["exit1e_window_epochs"])' "$CONFIG")
+fi
 : >"$out/side-states"
 for i in $(seq 1 "$window"); do
   sleep 48
@@ -459,6 +482,14 @@ mapfile -t window_ckpt < <(query_checkpoint "$ckpt_block")
 if [[ ${window_ckpt[0]} != "$ckpt_block" || ${window_ckpt[1]} != "$ckpt_root" ]]; then
   echo "the trusted checkpoint root changed during the budget window" >&2
   exit 1
+fi
+if [[ $harness == exit1e ]]; then
+  python3 -I "$eval1e" fill-until-floor "$out" /var/lib/ethswarm-chain
+  sample "$stall_end_finalized_epoch" exhaustion
+  sleep 18
+  sample "$stall_end_finalized_epoch" exhaustion
+  python3 -I "$eval1e" assert-exhaustion "$out"
+  python3 -I "$eval1e" clear-fill "$out"
 fi
 docker start "$vc3" "$vc4" >/dev/null
 stop_feed
@@ -476,9 +507,29 @@ if (( resume_epoch <= stall_end_finalized_epoch )); then
   echo "finality did not advance past the stall-end epoch" >&2
   exit 1
 fi
-sample "$resume_epoch" resume
-sleep 48
-sample $((resume_epoch + 1)) resume
+if [[ $harness == exit1e ]]; then
+  recovery_started=$(date +%s)
+  recovered=0
+  for _ in $(seq 1 120); do
+    sample "$resume_epoch" resume
+    if python3 -I "$eval1e" recovery-ready "$out"; then
+      recovered=1
+      break
+    fi
+    sleep 6
+  done
+  if [[ $recovered -ne 1 ]]; then
+    echo "usage is not under the cap or the side branch is not pruned after finality returns" >&2
+    exit 1
+  fi
+  printf '%s\n' "$(( $(date +%s) - recovery_started ))" >"$out/recovery_seconds"
+  sleep 48
+  sample $((resume_epoch + 1)) resume
+else
+  sample "$resume_epoch" resume
+  sleep 48
+  sample $((resume_epoch + 1)) resume
+fi
 end_final=$(state_root http://127.0.0.1:5052 finalized)
 mapfile -t run_ckpt < <(query_checkpoint "$ckpt_block")
 python3 -I "$evalpy" finish-run "$out" "$ckpt_block" "$ckpt_root" \
@@ -488,6 +539,9 @@ helper_out=$("$bin_dir/exit9-envelopes" --addr /ip4/127.0.0.1/tcp/9000 --root "$
   --config "$genesis/config.yaml" --gvr "$gvr")
 python3 -I "$evalpy" record-envelope "$out/end.json" "$helper_out"
 python3 -I "$evalpy" evaluate "$out" "$out/summary.md"
+if [[ $harness == exit1e ]]; then
+  python3 -I "$eval1e" evaluate "$out" "$out/summary.md"
+fi
 {
   echo
   echo "Build SHA: \`$sha\`"
