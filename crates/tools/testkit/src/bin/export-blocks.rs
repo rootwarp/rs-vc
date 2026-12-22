@@ -7,6 +7,7 @@
 //!                      [--timeout-secs N] [--state-timeout-secs N] [--max-state-bytes N]
 //! export-blocks verify [--sha256 HEX] EXPORT_DIR
 //! export-blocks diff --sha256-a HEX --sha256-b HEX A_DIR B_DIR
+//! export-blocks check-domains [--sha256 HEX] EXPORT_DIR
 //! export-blocks --help
 //! ```
 //!
@@ -20,6 +21,8 @@
 //! `open_export_pinned` under its own pin (`--sha256-a` for `A_DIR`, `--sha256-b` for `B_DIR`),
 //! so neither can be swapped between its pinned `verify` and the `diff`, and compares their root
 //! lists ([`testkit::export_blocks::diff_root_lists`]). There is no unpinned `diff`.
+//! `check-domains` (feature `domain-check`) opens an export and verifies every post-genesis
+//! block with the proposer domain of that block's fork.
 //!
 //! Exit codes: 0 done (or identical root lists), 1 the export failed, an export was refused or
 //! the root lists differ, 64 usage.
@@ -33,6 +36,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 use testkit::collector::ReferenceApiUrl;
+#[cfg(feature = "domain-check")]
+use testkit::export_blocks::{check_proposer_domains, DomainCheck};
 use testkit::export_blocks::{
     diff_root_lists, export, open_export, open_export_pinned, Export, ExportConfig, ExportError,
     RootListDiff, SlotEntry, DEFAULT_MAX_STATE_BYTES, DEFAULT_REQUEST_TIMEOUT,
@@ -45,6 +50,7 @@ usage: export-blocks export --api URL --config PATH --devnet NAME --source NAME 
                             [--timeout-secs N] [--state-timeout-secs N] [--max-state-bytes N]
        export-blocks verify [--sha256 HEX] EXPORT_DIR
        export-blocks diff --sha256-a HEX --sha256-b HEX A_DIR B_DIR
+       export-blocks check-domains [--sha256 HEX] EXPORT_DIR
        export-blocks --help";
 const HELP: &str = "\
 Export a devnet's blocks and roots from genesis to an export slot, plus its genesis state, into
@@ -81,6 +87,12 @@ root lists slot by slot from genesis. An export that is not its pinned one is re
   --sha256-a HEX             A_DIR's export_sha256, from the run log
   --sha256-b HEX             B_DIR's export_sha256, from the run log
 
+check-domains opens an export and verifies every post-genesis block with the proposer domain
+of that block's fork. Slot 0 is the genesis block and is not checked. A block re-signed with
+the other fork's domain fails. Needs the domain-check feature.
+
+  --sha256 HEX               the pinned export_sha256, 64 lowercase hex digits
+
 Exit codes: 0 done (or identical root lists), 1 the export failed, an export was refused or the
 root lists differ, 64 usage.";
 
@@ -95,6 +107,8 @@ enum Command {
     Verify(PathBuf, Option<[u8; 32]>),
     Diff(Pinned, Pinned),
     Export(ExportArgs),
+    #[cfg(feature = "domain-check")]
+    CheckDomains(PathBuf, Option<[u8; 32]>),
 }
 
 /// An export directory and the `export_sha256` it must have.
@@ -126,7 +140,9 @@ fn parse(args: &[String]) -> Result<Command, String> {
         Some("verify") => parse_verify(&args[1..]),
         Some("diff") => parse_diff(&args[1..]),
         Some("export") => parse_export(&args[1..]).map(Command::Export),
-        Some(_) => Err("unknown command (want export, verify or diff)".into()),
+        #[cfg(feature = "domain-check")]
+        Some("check-domains") => parse_check_domains(&args[1..]),
+        Some(_) => Err("unknown command (want export, verify, diff or check-domains)".into()),
         None => Err("no command".into()),
     }
 }
@@ -146,6 +162,14 @@ fn parse_verify(args: &[String]) -> Result<Command, String> {
     }
     let dir = dir.ok_or("verify takes exactly one EXPORT_DIR")?;
     Ok(Command::Verify(dir, pin))
+}
+
+#[cfg(feature = "domain-check")]
+fn parse_check_domains(args: &[String]) -> Result<Command, String> {
+    match parse_verify(args)? {
+        Command::Verify(dir, pin) => Ok(Command::CheckDomains(dir, pin)),
+        other => Ok(other),
+    }
 }
 
 /// `diff --sha256-a HEX --sha256-b HEX A_DIR B_DIR`, flags and directories in any order: each
@@ -304,6 +328,8 @@ fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         }
         Command::Verify(dir, pin) => verify(&dir, pin, out, err),
         Command::Diff(a, b) => diff(&a, &b, out, err),
+        #[cfg(feature = "domain-check")]
+        Command::CheckDomains(dir, pin) => check_domains(&dir, pin, out, err),
         Command::Export(args) => match run_export(&args) {
             Ok(export) => {
                 let _ = writeln!(out, "{}", summary(&export));
@@ -408,6 +434,47 @@ fn verify(dir: &Path, pin: Option<[u8; 32]>, out: &mut dyn Write, err: &mut dyn 
             0
         }
         None => EXIT_FAILED,
+    }
+}
+
+#[cfg(feature = "domain-check")]
+fn check_domains(
+    dir: &Path,
+    pin: Option<[u8; 32]>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let Some(export) = open(dir, pin, err) else {
+        return EXIT_FAILED;
+    };
+    let report = match export.manifest().preset.as_str() {
+        "minimal" => check_proposer_domains::<Minimal>(&export),
+        "mainnet" => check_proposer_domains::<Mainnet>(&export),
+        other => {
+            let _ = writeln!(err, "export-blocks: unknown preset {other:?}");
+            return EXIT_FAILED;
+        }
+    };
+    match report {
+        Ok(DomainCheck {
+            fulu_blocks,
+            gloas_blocks,
+        }) => {
+            let _ = writeln!(
+                out,
+                "{}: domains ok, fulu {fulu_blocks} gloas {gloas_blocks}",
+                export.dir().display()
+            );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "export-blocks: {}: domain check failed: {e}",
+                dir.display()
+            );
+            EXIT_FAILED
+        }
     }
 }
 
@@ -862,6 +929,39 @@ mod tests {
         let (code, _, err) = diff(tmp.path(), &pin_a, &db, &pin_b);
         assert_eq!(code, EXIT_FAILED);
         assert!(err.contains("refused"), "{err}");
+    }
+
+    #[cfg(feature = "domain-check")]
+    #[test]
+    fn check_domains_arguments() {
+        assert_eq!(
+            parse(&args(&["check-domains", "x"])),
+            Ok(Command::CheckDomains("x".into(), None))
+        );
+        let pin = "ab".repeat(32);
+        assert_eq!(
+            parse(&args(&["check-domains", "--sha256", &pin, "x"])),
+            Ok(Command::CheckDomains("x".into(), Some([0xab; 32])))
+        );
+        assert!(parse(&args(&["check-domains"])).is_err());
+        let (code, out, _) = run_args(&["--help"]);
+        assert_eq!(code, 0);
+        assert!(out.contains("check-domains"), "{out}");
+    }
+
+    #[cfg(feature = "domain-check")]
+    #[tokio::test]
+    async fn check_domains_refuses_unsigned_fixture_blocks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config.yaml");
+        std::fs::write(&config, CONFIG).unwrap();
+        let out = tmp.path().join("out");
+        let (code, _, err) = export_cli(Devnet::new(20, &[]), 20, &out, &config).await;
+        assert_eq!(code, 0, "{err}");
+        let dir = out.join("fixture-devnet");
+        let (code, _, err) = run_args(&["check-domains", dir.to_str().unwrap()]);
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert!(err.contains("domain check failed"), "{err}");
     }
 
     #[test]

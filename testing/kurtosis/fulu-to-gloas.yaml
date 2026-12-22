@@ -1,0 +1,69 @@
+# ethereum-package args: a Fulu-to-Gloas devnet, minimal preset, two CL/EL pairs.
+# Built on ethereum-package's .github/tests/buildoor-instances.yaml (Gloas after
+# genesis, lifecycle builders) and gloas-genesis.yaml (pinned images). Gloas
+# starts at epoch 2. Genesis builders stay off: the package refuses them unless
+# Gloas is at genesis. Run it at the package commit pinned in README.md.
+#
+# Every image is pinned as repo:tag@sha256:<index digest> and none is left to a
+# package default (scripts/check-kurtosis-pins.sh). The digests match
+# gloas-genesis.yaml (read on 2026-10-18).
+participants:
+  - el_type: geth
+    el_image: ethereum/client-go:v1.17.8@sha256:abf3605177f8bdcfce436985a8054cca4ae59256323a4ffb72c56c04f3d1fadd
+    cl_type: lighthouse
+    cl_image: ethpandaops/lighthouse:unstable-c8ddac7@sha256:5b666c7b7d18454828a205bd94edd76c8d19068d62365c0fa676980cdd548bdd
+    vc_type: lighthouse
+    vc_image: ethpandaops/lighthouse:unstable-c8ddac7@sha256:5b666c7b7d18454828a205bd94edd76c8d19068d62365c0fa676980cdd548bdd
+    supernode: true
+  - el_type: geth
+    el_image: ethereum/client-go:v1.17.8@sha256:abf3605177f8bdcfce436985a8054cca4ae59256323a4ffb72c56c04f3d1fadd
+    cl_type: lodestar
+    cl_image: ethpandaops/lodestar:unstable-b3beff2@sha256:679d32d0f390840ae95b89d55bc1329f913e4a0da933faf0afd09e483dd08036
+    vc_type: lodestar
+    vc_image: ethpandaops/lodestar:unstable-b3beff2@sha256:679d32d0f390840ae95b89d55bc1329f913e4a0da933faf0afd09e483dd08036
+
+network_params:
+  preset: minimal
+  network_id: "3151908"
+  fulu_fork_epoch: 0
+  # Epoch 2 is slot 16 on the minimal preset (8 slots per epoch).
+  gloas_fork_epoch: 2
+  preregistered_validator_keys_mnemonic: "giant issue aisle success illegal bike spike question tent bar rely arctic volcano long crawl hungry vocal artwork sniff fantasy very lucky have athlete"
+  num_validator_keys_per_node: 64
+  preregistered_validator_count: 0
+  shuffle_genesis_validators: false
+  genesis_delay: 120
+  genesis_time: 0
+
+buildoor_params:
+  image: ethpandaops/buildoor:main-9f07c67@sha256:0352e947054d3195e43e8cb46b8704e16395779ba79c25d2369accb54b0bf87a
+  builder_api: false
+  epbs_builder: true
+  lifecycle: true
+  instances:
+    - participant: 1
+      count: 1
+
+additional_services:
+  - buildoor
+  - dora
+  - spamoor
+
+spamoor_params:
+  image: ethpandaops/spamoor:master-ca48df9@sha256:04e15158b1d1f941d4ff4cfc82f49c5150c23e16498f42fca95267e9c579e041
+  start_chainload: false
+  spammers:
+    - scenario: blobs
+      config:
+        throughput: 2
+        sidecars: 2
+        max_pending: 8
+    - scenario: eoatx
+      config:
+        throughput: 2
+
+dora_params:
+  image: ethpandaops/dora:master-28dc4c9@sha256:8a5a6af437f731bda765f7f4e43c425fc41909794db2723f3a9555881fc5aaf0
+
+ethereum_genesis_generator_params:
+  image: ethpandaops/ethereum-genesis-generator:6.2.6@sha256:f9a6d6b3a54942d3adbf057435a230241261d1af7d963637962d1644c29408cb

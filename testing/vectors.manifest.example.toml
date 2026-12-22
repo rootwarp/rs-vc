@@ -69,3 +69,9 @@ commit = "89ff3a86f1a9b89a555495f7535c853cda589320"
 commit = "01e99a6530b22941f619bde525cbf8bb61991d42"
 path   = "testing/beacon-apis/01e99a6"
 sha256 = "efb5ca2769076c0d18647607442c63089796aeb2bf0c8629983c7f9cf0cec1d5"
+
+# Fulu to Gloas Kurtosis export (issue 1531). testing/fetch-vectors.sh reads only [[source]].
+# The live run of testing/kurtosis/fulu-to-gloas.sh writes the tarball; this pin is that capture.
+[kurtosis.fulu_to_gloas]
+file = "fulu-to-gloas-export.tar.gz"
+sha256 = "3dd722423f259f28c758c86ba9f6857a7b4b71768cb60e3e8187b24d2da7828b"

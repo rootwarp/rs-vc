@@ -1,13 +1,16 @@
 //! Exports from a fixture beacon node: a Minimal-preset chain with Fulu from genesis and Gloas
 //! from [`GLOAS_SLOT`], served over HTTP on 127.0.0.1.
 
-use super::fixtures::{self, chain, config, config_sha256, Devnet, GENESIS_TIME, IMAGE};
+use super::fixtures::{
+    self, chain, config, config_sha256, genesis_state, Devnet, GENESIS_TIME, IMAGE,
+};
 use super::*;
 use crate::archive::fixtures::{Spec, GLOAS_SLOT};
 use crate::archive::open_verified;
 use crate::collector::testing::{FixtureServer, Reply};
 use consensus_types::primitives::{Root, Slot, B256};
-use ssz::Encode;
+use consensus_types::EthSpec;
+use ssz::{Decode, Encode};
 use std::path::Path;
 
 pub(super) async fn run(devnet: Devnet, to: Slot, out: &Path) -> Result<Export, ExportError> {
@@ -1351,4 +1354,213 @@ async fn open_export_refuses_a_version_1_segment() {
         ),
         "{err}"
     );
+}
+
+/// The per-side check reads each exported block and verifies the proposer signature
+/// with the domain of that block's fork. The fixture chain of [`Devnet`] has no
+/// validator keys, so this test uses a signed chain that covers Fulu and Gloas.
+#[cfg(feature = "domain-check")]
+#[tokio::test]
+async fn proposer_domains_pass_on_each_fork_and_fail_when_swapped() {
+    let out = tempfile::tempdir().unwrap();
+    let signed = SignedDevnet::new(20);
+    let export = signed.export(20, out.path()).await.unwrap();
+    let report = check_proposer_domains::<Spec>(&export).expect("each block uses its fork domain");
+    assert!(report.fulu_blocks > 0, "the export has Fulu blocks");
+    assert!(report.gloas_blocks > 0, "the export has Gloas blocks");
+
+    let fulu_slot = 8;
+    let gloas_slot = GLOAS_SLOT;
+    let fulu_other = signed.resign_with_other_domain(fulu_slot);
+    signed.assert_verifies_with_other_domain(fulu_slot, &fulu_other);
+    let err = verify_proposer_domain::<Spec>(&export, fulu_slot, &fulu_other)
+        .expect_err("a Fulu block re-signed with the Gloas domain is refused");
+    assert!(
+        err.to_string().contains("does not verify"),
+        "Fulu swapped domain: {err}"
+    );
+
+    let gloas_other = signed.resign_with_other_domain(gloas_slot);
+    signed.assert_verifies_with_other_domain(gloas_slot, &gloas_other);
+    let err = verify_proposer_domain::<Spec>(&export, gloas_slot, &gloas_other)
+        .expect_err("a Gloas block re-signed with the Fulu domain is refused");
+    assert!(
+        err.to_string().contains("does not verify"),
+        "Gloas swapped domain: {err}"
+    );
+}
+
+/// A fixture chain whose post-genesis blocks carry proposer signatures.
+#[cfg(feature = "domain-check")]
+struct SignedDevnet {
+    inner: Devnet,
+    keys: Vec<blst::min_pk::SecretKey>,
+    gvr: Root,
+}
+
+#[cfg(feature = "domain-check")]
+impl SignedDevnet {
+    const VALIDATORS: u64 = 8;
+
+    fn key_of(index: u64) -> blst::min_pk::SecretKey {
+        let mut seed = [9; 32];
+        seed[..8].copy_from_slice(&index.to_le_bytes());
+        blst::min_pk::SecretKey::key_gen(&seed, &[]).expect("fixture key")
+    }
+
+    fn new(to: u64) -> Self {
+        let keys: Vec<_> = (0..Self::VALIDATORS).map(Self::key_of).collect();
+        let mut state = genesis_state();
+        let validators: Vec<_> = keys
+            .iter()
+            .map(|sk| consensus_types::fulu::Validator {
+                pubkey: sk.sk_to_pk().to_bytes(),
+                withdrawal_credentials: B256::repeat_byte(0x01),
+                effective_balance: 32_000_000_000,
+                slashed: false,
+                activation_eligibility_epoch: 0,
+                activation_epoch: 0,
+                exit_epoch: u64::MAX,
+                withdrawable_epoch: u64::MAX,
+            })
+            .collect();
+        state.validators = milhouse::List::try_from_iter(validators).expect("validator list");
+        state.balances =
+            milhouse::List::try_from_iter(vec![32_000_000_000; keys.len()]).expect("balance list");
+        let state_root = tree_hash::TreeHash::tree_hash_root(&state);
+        let mut inner = Devnet::new(to, &[]);
+        inner.state = state.as_ssz_bytes();
+        inner.state_root = state_root;
+        let schedule = *chain().fork_schedule();
+        let gvr = state.genesis_validators_root;
+        let mut parent = Root::ZERO;
+        let slots: Vec<u64> = inner.blocks.keys().copied().collect();
+        for slot in slots {
+            let proposer = slot % Self::VALIDATORS;
+            let (mut ssz, _) = fixtures::block(
+                slot,
+                parent,
+                if slot == 0 {
+                    state_root
+                } else {
+                    B256::repeat_byte(slot as u8)
+                },
+            );
+            if slot == 0 {
+                let mut block =
+                    consensus_types::fulu::SignedBeaconBlock::<Spec>::from_ssz_bytes(&ssz)
+                        .expect("genesis block");
+                block.message.proposer_index = 0;
+                block.message.state_root = state_root;
+                block.signature = [0; 96];
+                ssz = block.as_ssz_bytes();
+                parent = tree_hash::TreeHash::tree_hash_root(&block.message);
+            } else if slot >= GLOAS_SLOT {
+                let mut block =
+                    consensus_types::gloas::SignedBeaconBlock::<Spec>::from_ssz_bytes(&ssz)
+                        .expect("Gloas block");
+                block.message.proposer_index = proposer;
+                let epoch = Spec::epoch_at_slot(slot);
+                let domain = consensus_types::signing::proposer_domain_at(epoch, &schedule, gvr)
+                    .expect("domain");
+                let root = consensus_types::signing::compute_signing_root(&block.message, domain);
+                block.signature = keys[proposer as usize]
+                    .sign(root.as_slice(), crypto_bls::DST, &[])
+                    .to_bytes();
+                ssz = block.as_ssz_bytes();
+                parent = tree_hash::TreeHash::tree_hash_root(&block.message);
+            } else {
+                let mut block =
+                    consensus_types::fulu::SignedBeaconBlock::<Spec>::from_ssz_bytes(&ssz)
+                        .expect("Fulu block");
+                block.message.proposer_index = proposer;
+                let epoch = Spec::epoch_at_slot(slot);
+                let domain = consensus_types::signing::proposer_domain_at(epoch, &schedule, gvr)
+                    .expect("domain");
+                let root = consensus_types::signing::compute_signing_root(&block.message, domain);
+                block.signature = keys[proposer as usize]
+                    .sign(root.as_slice(), crypto_bls::DST, &[])
+                    .to_bytes();
+                ssz = block.as_ssz_bytes();
+                parent = tree_hash::TreeHash::tree_hash_root(&block.message);
+            }
+            inner.blocks.insert(
+                slot,
+                fixtures::Served {
+                    ssz,
+                    api_root: parent,
+                },
+            );
+        }
+        Self { inner, keys, gvr }
+    }
+
+    async fn export(&self, to: u64, out: &Path) -> Result<Export, ExportError> {
+        run(self.inner.clone(), to, out).await
+    }
+
+    fn resign_with_other_domain(&self, slot: u64) -> Vec<u8> {
+        let served = &self.inner.blocks[&slot];
+        let schedule = *chain().fork_schedule();
+        let epoch = Spec::epoch_at_slot(slot);
+        let other_epoch = if epoch < 2 { 2 } else { 0 };
+        let domain = consensus_types::signing::proposer_domain_at(other_epoch, &schedule, self.gvr)
+            .expect("other domain");
+        if slot >= GLOAS_SLOT {
+            let mut block =
+                consensus_types::gloas::SignedBeaconBlock::<Spec>::from_ssz_bytes(&served.ssz)
+                    .expect("Gloas block");
+            let proposer = block.message.proposer_index;
+            let root = consensus_types::signing::compute_signing_root(&block.message, domain);
+            block.signature = self.keys[proposer as usize]
+                .sign(root.as_slice(), crypto_bls::DST, &[])
+                .to_bytes();
+            block.as_ssz_bytes()
+        } else {
+            let mut block =
+                consensus_types::fulu::SignedBeaconBlock::<Spec>::from_ssz_bytes(&served.ssz)
+                    .expect("Fulu block");
+            let proposer = block.message.proposer_index;
+            let root = consensus_types::signing::compute_signing_root(&block.message, domain);
+            block.signature = self.keys[proposer as usize]
+                .sign(root.as_slice(), crypto_bls::DST, &[])
+                .to_bytes();
+            block.as_ssz_bytes()
+        }
+    }
+
+    /// The re-signed bytes verify with the other fork's domain and this chain's GVR.
+    fn assert_verifies_with_other_domain(&self, slot: u64, ssz: &[u8]) {
+        let schedule = *chain().fork_schedule();
+        let epoch = Spec::epoch_at_slot(slot);
+        let other_epoch = if epoch < 2 { 2 } else { 0 };
+        let domain = consensus_types::signing::proposer_domain_at(other_epoch, &schedule, self.gvr)
+            .expect("other domain");
+        let (proposer, signature, signing_root) = if slot >= GLOAS_SLOT {
+            let block = consensus_types::gloas::SignedBeaconBlock::<Spec>::from_ssz_bytes(ssz)
+                .expect("Gloas block");
+            (
+                block.message.proposer_index,
+                block.signature,
+                consensus_types::signing::compute_signing_root(&block.message, domain),
+            )
+        } else {
+            let block = consensus_types::fulu::SignedBeaconBlock::<Spec>::from_ssz_bytes(ssz)
+                .expect("Fulu block");
+            (
+                block.message.proposer_index,
+                block.signature,
+                consensus_types::signing::compute_signing_root(&block.message, domain),
+            )
+        };
+        let key = crypto_bls::PublicKey::from_validated_bytes(
+            &self.keys[proposer as usize].sk_to_pk().to_bytes(),
+        )
+        .expect("proposer key");
+        let sig = crypto_bls::Signature::from_validated_bytes(&signature).expect("signature");
+        assert!(
+            crypto_bls::verify(&key, signing_root.as_slice(), &sig),
+            "slot {slot}: the re-signed block verifies with the other fork domain"
+        );
+    }
 }

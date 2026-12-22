@@ -50,6 +50,8 @@
 //! what catches a CL that serves a wrong chain consistently.
 
 mod api;
+#[cfg(feature = "domain-check")]
+mod domains;
 mod error;
 mod export;
 #[cfg(any(test, feature = "test-support"))]
@@ -60,6 +62,8 @@ mod open;
 mod tests;
 
 pub use api::{BLOCK_PATH, BLOCK_ROOT_PATH, FINALIZED_HEADER_PATH, GENESIS_STATE_PATH};
+#[cfg(feature = "domain-check")]
+pub use domains::{check_proposer_domains, verify_proposer_domain, DomainCheck};
 pub use error::ExportError;
 pub use export::{
     export, ExportConfig, BLOCK_TOPIC, DEFAULT_MAX_STATE_BYTES, DEFAULT_REQUEST_TIMEOUT,

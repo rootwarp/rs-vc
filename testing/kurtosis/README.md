@@ -134,6 +134,37 @@ kurtosis enclave rm -f ethswarm-gloas            # teardown
 kurtosis clean -a                                # also removes stopped enclaves (a clean engine)
 ```
 
+## Fulu to Gloas fixture (issue 1531)
+
+`fulu-to-gloas.yaml` starts in Fulu and schedules Gloas at epoch 2. The image
+pins match `gloas-genesis.yaml`. Genesis builders stay off: the package refuses
+them unless Gloas is at genesis. Buildoor joins after genesis through its
+lifecycle deposit.
+
+`fulu-to-gloas.sh` starts the enclave, waits until both CLs have finalized slot
+39 (the last slot of epoch 4 on the minimal preset), exports epochs 0-4 from
+each CL, writes `target/kurtosis/fulu-to-gloas/fulu-to-gloas-export.tar.gz`,
+prints the tarball sha256, and runs the per-side domain check. The check
+verifies each post-genesis block with the proposer domain of that block's fork.
+A block re-signed with the other fork's domain fails.
+
+The live run needs Kurtosis and Docker on the devnet host. The offline test
+does not start an enclave.
+
+The capture of 2026-12-22 (Kurtosis CLI 1.22.1) finalized slot 40 on both CLs
+and exported slots 0-39. The per-side check reported 15 Fulu blocks and 24
+Gloas blocks on each export. The tarball sha256 is
+`3dd722423f259f28c758c86ba9f6857a7b4b71768cb60e3e8187b24d2da7828b`, pinned in
+`testing/vectors.manifest.toml`.
+
+```bash
+bash testing/kurtosis/fulu-to-gloas.sh
+bash testing/kurtosis/check-domains.sh EXPORT_DIR
+bash testing/kurtosis/tests/fulu-to-gloas.test.sh
+```
+
+The script removes only its own enclave. It does not run `kurtosis clean -a`.
+
 ## Exit 8 (issue 1533)
 
 `exit8.sh` starts the unchanged `gloas-genesis.yaml` enclave, launches the node
