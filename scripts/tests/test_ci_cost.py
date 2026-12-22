@@ -287,6 +287,7 @@ PARALLEL = {
         "testing/kurtosis/tests/exit9.test.sh",
         "testing/kurtosis/tests/exit1e.test.sh",
         "testing/kurtosis/tests/memload.test.sh",
+        "testing/kurtosis/tests/exit7.test.sh",
         "scripts/tests/compare-build-artifacts.test.sh",
         "scripts/tests/double-build-one.test.sh",
     },

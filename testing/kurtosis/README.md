@@ -337,6 +337,45 @@ sudo bash testing/kurtosis/exit1e.sh
 bash testing/kurtosis/tests/exit1e.test.sh
 ```
 
+## Exit 7 (issue 1532)
+
+`adversarial-epbs.yaml` uses the same image pins as `gloas-genesis.yaml`.
+`exit7.sh` starts that enclave, launches the node with `cl-node launch`, and
+runs withholding, late reveal, substitution, equivocation, PTC timing and
+boost manipulation. Within 1 slot, our head and `payload_status` equal the
+honest reference CL. The report has one line per scenario, the image digests
+and the build SHA. The run fails on a panic or RSS at or over MemoryMax 3G.
+
+Buildoor drives withholding, late reveal and substitution. Substitution sets
+the bid `block_hash` to a hash that is not the parent hash. A failed
+action-plan POST fails the scenario. `exit7-equivocate` reads the parent
+header `state_root`, signs a second block whose root is larger than the
+first, and gossips it to Lodestar over yamux or mplex. The helper keeps
+the swarm until Lodestar shows the second root. Lodestar imports a
+repeat proposal. Our node IGNOREs a repeated `(slot, proposer_index)`, so
+the equivocation and boost witnesses are the Lodestar watch. Those two
+scenarios publish the second block before 1500 ms. Boost manipulation waits
+for the first header, then pauses both VCs. `observe` counts boost only
+when the first root is the recorded head and a non-zero
+`proposer_boost_root`. PTC timing pauses the Lodestar VC until 5000 ms.
+The PTC witness is the union of `aggregation_bits`. `observe` walks back
+to a revealed block. The watch runs until slot end plus 4 s. HTTP 404 on
+`headers?slot=` means no block yet. Other HTTP errors fail. Only boost
+manipulation reads `/eth/v2/debug/fork_choice`. A missing or incomplete
+watch file fails. `payload_status` is the latest `head_v2` event of that
+slot and root. A scenario that does not occur fails. This repository has
+no live Kurtosis evidence for these six scenarios.
+
+Run the script on a throwaway host only. It deletes the same node paths as
+Exit 9, and it exits 2 when one of those paths exists without
+`/etc/ethswarm/.exit7-fixture`.
+
+```bash
+sudo bash testing/kurtosis/exit7.sh
+bash testing/kurtosis/exit7.sh --eval-only target/kurtosis/exit7
+bash testing/kurtosis/tests/exit7.test.sh
+```
+
 ## QUIC matrix (issue 1558)
 
 `quic-matrix.yaml` starts two Lighthouse + Geth pairs. `quic-matrix.sh` starts or reuses the
