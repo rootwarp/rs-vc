@@ -164,6 +164,46 @@ sudo bash testing/kurtosis/exit8.sh
 bash testing/kurtosis/tests/exit8.test.sh
 ```
 
+## AC8 chaos (issue 1569)
+
+`chaos.yaml` starts the same two reference CL/EL pairs as `gloas-genesis.yaml`.
+Every image has a tag and a digest. `chaos.sh` starts that enclave, starts a
+dedicated Geth for our node, and starts the eight services with systemd units
+from `cl-node units`.
+
+The script records the pre-fault peer count. It then sends `kill -9` to
+cl-chain and holds the unit down. cl-p2p stays running. The outage lasts
+1 epoch, then 2 epochs. Each outage runs twice. After each outage, systemd
+starts `ethswarm-chain.service`. The script samples peers, the Goodbye log,
+`/eth/v1/node/syncing` and head lag every slot.
+
+The evaluator reads the samples and prints the criteria table. For the
+1-epoch and 2-epoch runs, the peer count stays at or above 90 percent of the
+pre-fault level, the node sends no Goodbye reason 3, and the head lag is at
+most 2 slots within 2 epochs of the restart. The archive holds the evaluator
+output, the raw samples and the commit SHA. The peer-churn logs are A3
+evidence.
+
+Run the script on a throwaway host only. The script deletes these paths:
+
+- `/etc/ethswarm`
+- `/run/ethswarm`
+- `/var/lib/ethswarm-chain`
+- `/var/lib/ethswarm-verify`
+- `/var/lib/ethswarm-discv5`
+- `/var/lib/ethswarm-p2p`
+- `/var/lib/ethswarm-sync`
+
+The script exits 2 before it deletes anything when one of these paths exists
+and `/etc/ethswarm/.chaos-fixture` is absent. The script writes that marker
+when it creates the tree. A later run can delete the tree it created.
+
+```bash
+sudo bash testing/kurtosis/chaos.sh
+bash testing/kurtosis/chaos.sh --eval-only target/kurtosis/chaos
+bash testing/kurtosis/tests/chaos.test.sh
+```
+
 ## QUIC matrix (issue 1558)
 
 `quic-matrix.yaml` starts two Lighthouse + Geth pairs. `quic-matrix.sh` starts or reuses the

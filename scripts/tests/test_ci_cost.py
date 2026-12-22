@@ -282,6 +282,7 @@ PARALLEL = {
         "testing/kurtosis/tests/check-devnet.test.sh",
         "testing/kurtosis/tests/run-pair.test.sh",
         "testing/kurtosis/tests/exit8.test.sh",
+        "testing/kurtosis/tests/chaos.test.sh",
         "scripts/tests/compare-build-artifacts.test.sh",
         "scripts/tests/double-build-one.test.sh",
     },

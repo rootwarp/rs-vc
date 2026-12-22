@@ -940,8 +940,8 @@ jobs:
           shellcheck -x ops/ref-node/preflight.sh ops/ref-node/setup.sh ops/ref-node/collect-run-log.sh ops/ref-node/lib/common.sh
           shellcheck -x ops/ref-node/tests/ref-node.test.sh ops/collector/tests/collector-unit.test.sh
           shellcheck -x ops/tests/early-exit-guard.sh ops/tests/early-exit-guard.test.sh
-          shellcheck -x testing/kurtosis/check-devnet.sh testing/kurtosis/run-pair.sh testing/kurtosis/stop-killed-run.sh testing/kurtosis/exit8.sh
-          shellcheck testing/kurtosis/tests/check-devnet.test.sh testing/kurtosis/tests/run-pair.test.sh testing/kurtosis/tests/exit8.test.sh
+          shellcheck -x testing/kurtosis/check-devnet.sh testing/kurtosis/run-pair.sh testing/kurtosis/stop-killed-run.sh testing/kurtosis/exit8.sh testing/kurtosis/chaos.sh
+          shellcheck testing/kurtosis/tests/check-devnet.test.sh testing/kurtosis/tests/run-pair.test.sh testing/kurtosis/tests/exit8.test.sh testing/kurtosis/tests/chaos.test.sh
 
       # The reference node (Sepolia, Hoodi), the arrival collector, the early-exit
       # pipe guard, the Kurtosis devnet checker and pair runner, and the
@@ -954,6 +954,7 @@ jobs:
           testing/kurtosis/tests/run-pair.test.sh
           testing/kurtosis/tests/check-devnet.test.sh
           testing/kurtosis/tests/exit8.test.sh
+          testing/kurtosis/tests/chaos.test.sh
           ops/collector/tests/collector-unit.test.sh
           ops/tests/early-exit-guard.test.sh
           scripts/tests/compare-build-artifacts.test.sh
