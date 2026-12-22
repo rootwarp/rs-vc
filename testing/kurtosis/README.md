@@ -195,7 +195,7 @@ sudo bash testing/kurtosis/exit8.sh
 bash testing/kurtosis/tests/exit8.test.sh
 ```
 
-## AC8 chaos (issue 1569)
+## AC8 chaos (issues 1569 and 1618)
 
 `chaos.yaml` starts the same two reference CL/EL pairs as `gloas-genesis.yaml`.
 Every image has a tag and a digest. `chaos.sh` starts that enclave, starts a
@@ -204,16 +204,20 @@ from `cl-node units`.
 
 The script records the pre-fault peer count. It then sends `kill -9` to
 cl-chain and holds the unit down. cl-p2p stays running. The outage lasts
-1 epoch, then 2 epochs. Each outage runs twice. After each outage, systemd
-starts `ethswarm-chain.service`. The script samples peers, the Goodbye log,
+1 epoch, then 2 epochs. Each of those outages runs twice. The script then
+runs one outage of 2 epochs + 1 slot. After each outage, systemd starts
+`ethswarm-chain.service`. The script samples peers, the Goodbye log,
 `/eth/v1/node/syncing` and head lag every slot.
 
 The evaluator reads the samples and prints the criteria table. For the
 1-epoch and 2-epoch runs, the peer count stays at or above 90 percent of the
 pre-fault level, the node sends no Goodbye reason 3, and the head lag is at
-most 2 slots within 2 epochs of the restart. The archive holds the evaluator
-output, the raw samples and the commit SHA. The peer-churn logs are A3
-evidence.
+most 2 slots within 2 epochs of the restart. For the 2 epochs + 1 slot run,
+cl-p2p sends Goodbye or `/eth/v1/node/syncing` returns `is_syncing=true`, and
+peers recover to at least 90 percent of the pre-fault level within 2 epochs
+of the node returning to head (lag of at most 2 slots). The combined verdict
+covers all five archives. The archive holds the evaluator output, the raw
+samples and the commit SHA. The peer-churn logs are A3 evidence.
 
 Run the script on a throwaway host only. The script deletes these paths:
 

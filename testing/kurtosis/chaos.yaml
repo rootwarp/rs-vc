@@ -1,4 +1,4 @@
-# ethereum-package args for the AC8 chaos run (issue 1569).
+# ethereum-package args for the AC8 chaos run (issues 1569 and 1618).
 # The file extends gloas-genesis.yaml: the same two reference CL/EL pairs, the same
 # image pins, and the same package commit. Our node joins from the host through
 # systemd units of cl-node. chaos.sh starts this enclave.
