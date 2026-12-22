@@ -163,6 +163,29 @@ bash testing/kurtosis/check-domains.sh EXPORT_DIR
 bash testing/kurtosis/tests/fulu-to-gloas.test.sh
 ```
 
+## Lighthouse range-sync (issue 1644)
+
+`range-sync.sh` starts `fulu-to-gloas.yaml` (`GLOAS_FORK_EPOCH` = 2). It waits
+until both CLs finalize slot 39. It then launches our node with `store_socket`
+and `serve_envelopes`, so the node holds an imported chain and serves
+BeaconBlocksByRange v2, payload envelopes and data columns.
+
+A second Lighthouse node starts with `--disable-discovery`. Its only boot node
+is our cl-p2p. The range starts at slot 0 when our finalized slot is at most
+2048. A start more than 2048 slots below finality is refused. The synced range
+must cross the finalized slot, cover a Fulu slot and a Gloas slot, and
+Lighthouse must import the blocks. `devnet-probe fetch-epoch` checks that each
+chunk of epoch 1 and epoch 3 carries the fork digest of that epoch.
+
+The live run needs Kurtosis and Docker on the devnet host. The lead must OK
+that host before the run starts. The offline test does not start an enclave.
+
+```bash
+sudo bash testing/kurtosis/range-sync.sh
+bash testing/kurtosis/range-sync.sh --eval-only target/kurtosis/range-sync
+bash testing/kurtosis/tests/range-sync.test.sh
+```
+
 The script removes only its own enclave. It does not run `kurtosis clean -a`.
 
 ## Exit 8 (issue 1533)
