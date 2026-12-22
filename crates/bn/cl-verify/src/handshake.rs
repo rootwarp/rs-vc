@@ -91,8 +91,27 @@ impl Handshake {
     /// `FORK_NAME_UNSPECIFIED` entry is a contract violation.
     pub fn accept(&self, theirs: &Hello, clock: &dyn WallClock) -> Result<(u32, Hello), Error> {
         let ours = self.ours_at(clock)?;
-        let version = ipc::hello::negotiate(&ours, theirs, self.floor).map_err(Error::from)?;
-        Ok((version, ours))
+        match ipc::hello::negotiate(&ours, theirs, self.floor) {
+            Ok(version) => {
+                tracing::info!(
+                    local = %ours.build,
+                    peer = %theirs.build,
+                    version,
+                    side = "server",
+                    "hello accepted"
+                );
+                Ok((version, ours))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    local = %ours.build,
+                    peer = %theirs.build,
+                    side = "server",
+                    "hello refused"
+                );
+                Err(Error::from(err))
+            }
+        }
     }
 }
 
@@ -267,6 +286,52 @@ pub(crate) mod tests {
         assert_eq!(
             code(&Handshake::new(hello(), 1), &inverted),
             ErrorCode::VersionMismatch
+        );
+    }
+
+    fn capture(run: impl FnOnce()) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let writer = std::sync::Mutex::new(std::fs::File::create(&path).unwrap());
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(writer)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn a_successful_hello_logs_the_link_name() {
+        let h = Handshake::new(hello(), 1);
+        let mut theirs = hello();
+        theirs.build = "cl-chain/test".into();
+        let log = capture(|| {
+            assert_eq!(h.accept(&theirs, &At(0)).map(|(version, _)| version), Ok(1));
+        });
+        assert!(
+            log.contains("hello accepted")
+                && log.contains("cl-verify/test")
+                && log.contains("cl-chain/test")
+                && log.contains("server"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn a_refused_hello_names_the_link() {
+        let h = Handshake::new(hello(), 1);
+        let mut theirs = hello();
+        theirs.build = "cl-chain/test".into();
+        theirs.current_fork_digest = vec![9; 4];
+        let log = capture(|| {
+            assert!(h.accept(&theirs, &At(0)).is_err());
+        });
+        assert!(
+            log.contains("hello refused")
+                && log.contains("cl-verify/test")
+                && log.contains("cl-chain/test"),
+            "{log}"
         );
     }
 

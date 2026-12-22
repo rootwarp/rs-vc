@@ -4042,6 +4042,11 @@ impl<E: Preset> ChainCore<E> {
                 let snapshots = &self.snapshots;
                 self.advanced.retain(|parent| snapshots.contains(parent));
                 self.committed.insert(imported.block_root);
+                tracing::info!(
+                    root = %imported.block_root,
+                    parent_root = %parent,
+                    "block imported"
+                );
                 if let Some(updates) = &mut self.slot_updates {
                     updates.imported(block.message.slot);
                 }

@@ -47,3 +47,4 @@ sha2 = { workspace = true }
 tonic-prost = { workspace = true }
 tower = { workspace = true }
 hyper-util = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["fmt"] }

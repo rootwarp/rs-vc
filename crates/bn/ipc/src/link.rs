@@ -276,13 +276,38 @@ impl Link {
 
     /// Negotiates with the peer's hello ([`negotiate`] against our hello and floor).
     pub fn negotiate(&self, remote: &Hello) -> Result<u32, ContractError> {
-        self.recorded(negotiate(&self.local(), remote, self.inner.floor))
+        self.negotiate_as(remote, "client")
+    }
+
+    fn negotiate_as(&self, remote: &Hello, side: &'static str) -> Result<u32, ContractError> {
+        let local = self.local();
+        match negotiate(&local, remote, self.inner.floor) {
+            Ok(version) => {
+                tracing::info!(
+                    local = %local.build,
+                    peer = %remote.build,
+                    version,
+                    side,
+                    "hello accepted"
+                );
+                Ok(version)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    local = %local.build,
+                    peer = %remote.build,
+                    side,
+                    "hello refused"
+                );
+                self.recorded(Err(err))
+            }
+        }
     }
 
     /// The in-line hello of a server-streaming request, which is required.
     pub fn accept_hello_field(&self, hello: Option<&Hello>) -> Result<u32, ContractError> {
         match hello {
-            Some(h) => self.negotiate(h),
+            Some(h) => self.negotiate_as(h, "server"),
             None => self.recorded(Err(ContractError::violation(
                 "server-streaming request has no hello",
             ))),
@@ -367,7 +392,7 @@ impl Link {
                 )))
             });
         let peer = self.recorded(hello)?;
-        let version = self.negotiate(&peer)?;
+        let version = self.negotiate_as(&peer, inbound.hello_side())?;
         Ok(Guarded {
             inbound,
             seq: SeqChecker::new(),
@@ -532,6 +557,103 @@ mod tests {
         let mut h = link(1).local();
         h.max_api_version = 1;
         h
+    }
+
+    fn named_link(build: &str) -> Link {
+        let mut hello = link(1).local();
+        hello.build = build.into();
+        Link::new::<Mainnet>(
+            hello,
+            1,
+            *link(1).schedule(),
+            DigestTable::new(vec![
+                (0, ForkName::Fulu, DIGEST),
+                (100, ForkName::Gloas, [9; 4]),
+            ])
+            .unwrap(),
+        )
+    }
+
+    fn capture(run: impl FnOnce()) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let writer = std::sync::Mutex::new(std::fs::File::create(&path).unwrap());
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(writer)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn link_open_logs_the_inbound_side() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = capture(|| {
+            rt.block_on(async {
+                let frames = vec![Ok(ImportBatchRequest::hello(peer()))];
+                link(1)
+                    .open(Inbound::new(tokio_stream::iter(frames)))
+                    .await
+                    .unwrap();
+            });
+        });
+        assert!(
+            server.contains("hello accepted") && server.contains("side=\"server\""),
+            "{server}"
+        );
+        let client = capture(|| {
+            rt.block_on(async {
+                let frames = vec![Ok(ImportBatchRequest::hello(peer()))];
+                link(1)
+                    .open(Inbound::from_server(tokio_stream::iter(frames)))
+                    .await
+                    .unwrap();
+            });
+        });
+        assert!(
+            client.contains("hello accepted") && client.contains("side=\"client\""),
+            "{client}"
+        );
+    }
+
+    #[test]
+    fn a_successful_hello_logs_the_link_name() {
+        let local = named_link("cl-engine/test");
+        let mut theirs = local.local();
+        theirs.build = "cl-chain/test".into();
+        theirs.max_api_version = 1;
+        let log = capture(|| {
+            assert_eq!(local.negotiate(&theirs), Ok(1));
+        });
+        assert!(
+            log.contains("hello accepted")
+                && log.contains("cl-engine/test")
+                && log.contains("cl-chain/test")
+                && log.contains("version")
+                && log.contains("client"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn a_refused_hello_names_the_link() {
+        let local = named_link("cl-engine/test");
+        let mut theirs = local.local();
+        theirs.build = "cl-chain/test".into();
+        theirs.current_fork_digest = vec![9; 4];
+        let log = capture(|| {
+            assert!(local.negotiate(&theirs).is_err());
+        });
+        assert!(
+            log.contains("hello refused")
+                && log.contains("cl-engine/test")
+                && log.contains("cl-chain/test"),
+            "{log}"
+        );
     }
 
     async fn opened(

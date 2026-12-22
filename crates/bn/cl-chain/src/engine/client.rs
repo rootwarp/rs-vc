@@ -1351,6 +1351,11 @@ impl NewPayloadClient {
     ) -> ElVerdict {
         let verdict = self.call(envelope, bid).await;
         self.metrics.count(&verdict);
+        tracing::info!(
+            block_hash = %envelope.payload.block_hash,
+            verdict = verdict.label(),
+            "newPayload verdict"
+        );
         if let ElVerdict::NotVerified(reason) = verdict {
             tracing::warn!(
                 block_hash = %envelope.payload.block_hash,

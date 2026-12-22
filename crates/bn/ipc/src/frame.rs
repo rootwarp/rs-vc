@@ -264,6 +264,8 @@ pub struct Inbound<S> {
     map_status: fn(&Status) -> ContractError,
     /// The caller decides when the hello is due: `body` does not demand one first.
     caller_ordered: bool,
+    /// The side that logs this stream's Hello: `server` or `client`.
+    side: &'static str,
 }
 
 impl<S, T> Inbound<S>
@@ -279,6 +281,7 @@ where
             guard: FrameGuard::new(),
             map_status: |s| inbound_error(s).into(),
             caller_ordered: false,
+            side: "server",
         }
     }
 
@@ -300,7 +303,13 @@ where
             guard: FrameGuard::new(),
             map_status: ContractError::from_status,
             caller_ordered: false,
+            side: "client",
         }
+    }
+
+    /// The side that logs this stream's Hello.
+    pub(crate) fn hello_side(&self) -> &'static str {
+        self.side
     }
 
     /// The opening frame, which must be `hello`.
