@@ -4,8 +4,10 @@
 //!
 //! This record is the only source of the count. [`NodeCustody::raise`] is the only way to change it, and it
 //! only goes up: a lower count changes nothing. The start of the core calls it with
-//! `custody_groups` of `[chain]`. The count that the validators of the node need
-//! (`get_validators_custody_requirement`, `fulu/validator.md`) comes in by the same call.
+//! `custody_groups` of `[chain]`. A start below 128 after a configured supernode is refused
+//! unless the DB is wiped. A raise to 128 from the validators is not that start. The count
+//! that the validators of the node need (`get_validators_custody_requirement`,
+//! `fulu/validator.md`) comes in by the same call.
 //! The larger of the two then counts.
 //!
 //! These follow a raise, with no restart:
@@ -316,6 +318,33 @@ mod tests {
         assert_eq!(body(&custody).metadata_seq, raised.metadata_seq + 1);
     }
 
+    /// A node that starts with 4, then raises to 128 from its validators, restarts with 4
+    /// and keeps `cgc` 128. The raise is not a configured supernode start.
+    #[test]
+    fn a_validator_raise_to_128_restarts_with_the_least_count() {
+        let node_id = U256::from(7u64);
+        let dir = tempfile::tempdir().unwrap();
+        let net = devnet();
+        let open = || {
+            let writer = Arc::new(ColumnWriter::open(dir.path()).unwrap());
+            Arc::new(NodeCustody::open(writer, node_id).unwrap())
+        };
+
+        let custody = open();
+        stamp(&net, &custody);
+        custody.write(4, 8).unwrap();
+        assert_eq!(custody.now().cgc(), 4);
+        assert!(custody.raise(128, 20).unwrap());
+        assert_eq!(custody.now().cgc(), 128);
+        assert!(!custody.now().record().configured_supernode);
+        drop(custody);
+
+        let custody = open();
+        custody.write(4, 30).unwrap();
+        assert_eq!(custody.now().cgc(), 128);
+        assert!(!custody.now().record().configured_supernode);
+    }
+
     /// A store without a custody record gets the count of the config in one write, with the first MetaData
     /// `seq_number`. It can have blocks already, so the count is set at the head.
     #[test]
@@ -333,6 +362,7 @@ mod tests {
             metadata_seq: 0,
             advertised_cgc: 128,
             attnets: 0,
+            configured_supernode: true,
         };
         assert_eq!(custody.writer.load().unwrap(), Some(record));
         assert_eq!(custody.now().record(), record);

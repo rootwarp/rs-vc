@@ -15,7 +15,7 @@ const REOPEN: u8 = STORE_REOPEN_BIT;
 const RAW_4: u8 = STORE_RAW_KEY_BIT | 3;
 
 /// The number of valid rows of each kind, in selector order. A file has no row.
-pub const STORE_ROWS: [u8; STORE_KINDS] = [2, 2, 22, 2, 3, 3, 3, 1, 1, 2, 1, 0, 0];
+pub const STORE_ROWS: [u8; STORE_KINDS] = [2, 2, 23, 2, 3, 3, 3, 1, 1, 2, 1, 0, 0];
 
 /// `(name, kind, bits, key byte, the rest, accepted)`. A file has no key byte.
 type StoreCase = (
@@ -46,8 +46,8 @@ pub const STORE_CASES: &[StoreCase] = &[
     ("budget-15-bytes", "meta", 0, Some(5), &[0; 15], false),
     ("budget-full", "meta", 0, Some(9), &[0xff; 16], true),
     ("cgc-7-bytes", "meta", 0, Some(11), &[0; 7], false),
-    ("custody-columns-9-bytes", "meta", 0, Some(21), &[0; 9], false),
-    ("custody-columns-129", "meta", 0, Some(21), &[0; 1032], false),
+    ("custody-columns-9-bytes", "meta", 0, Some(22), &[0; 9], false),
+    ("custody-columns-129", "meta", 0, Some(22), &[0; 1032], false),
     ("link-unknown-kind", "column_links", PATCH, Some(1), b"\0\0\x05", false),
     ("link-pending", "column_links", 0, Some(1), &[3; 41], true),
     ("link-pending-without-slot", "column_links", PATCH, Some(1), b"\0\0\x02", true),

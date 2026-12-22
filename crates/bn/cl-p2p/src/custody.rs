@@ -212,10 +212,14 @@ pub fn subscribe(
 mod tests {
     use super::*;
     use crate::gossip::GossipConfig;
+    use cl_chain::da::custody::{Advertise, Custody, EnrCgc, EnrError};
+    use cl_chain_columns::ColumnWriter;
+    use cl_discv5::enr::{build_local_enr, set_cgc, CombinedKey, EnrFields, LocalAddr};
     use consensus_types::caps::NetworkCaps;
-    use consensus_types::das::custody_columns;
+    use consensus_types::das::{custody_columns, NUMBER_OF_CUSTODY_GROUPS};
     use consensus_types::primitives::U256;
     use consensus_types::Mainnet;
+    use ipc::testkit::devnet::{devnet_config, DEVNET_GENESIS};
     use libp2p::gossipsub::{DataTransform as _, RawMessage, TopicHash};
     use p2p_wire::gossip::{SnappyTransform, TopicCaps};
     use prometheus_client::registry::Registry;
@@ -267,6 +271,52 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A supernode advertises `cgc` 128 in the ENR and in the MetaData, and joins each of
+    /// the 128 column subnets.
+    #[test]
+    fn supernode_cgc_128() {
+        struct NoEnr;
+        impl EnrCgc for NoEnr {
+            fn set_cgc(&mut self, _: u64) -> Result<(), EnrError> {
+                Ok(())
+            }
+        }
+
+        let node = U256::from_be_bytes(NODE_ID);
+        let dir = tempfile::tempdir().unwrap();
+        let store = ColumnWriter::open_seeded(dir.path()).unwrap();
+        let chain = Custody::open_at_least(
+            store,
+            NoEnr,
+            node,
+            Advertise::Custody,
+            0,
+            NUMBER_OF_CUSTODY_GROUPS,
+        )
+        .unwrap();
+        assert_eq!(chain.cgc(), 128);
+        assert_eq!(chain.advertised_cgc(), 128);
+        assert_eq!(chain.metadata().custody_group_count, 128);
+
+        let key = CombinedKey::generate_secp256k1();
+        let root = DEVNET_GENESIS.genesis_validators_root;
+        let fork = p2p_wire::enr::ForkFields::from_schedule(&devnet_config(), &root, 0).unwrap();
+        let addr = LocalAddr::new(std::net::Ipv4Addr::LOCALHOST);
+        let mut enr = build_local_enr(&key, &fork, chain.advertised_cgc(), &addr).unwrap();
+        set_cgc(&mut enr, &key, chain.advertised_cgc()).unwrap();
+        assert_eq!(EnrFields::read(&enr).unwrap().cgc, Some(128));
+
+        let body = chain.subscriptions(&[DIGEST]);
+        assert_eq!(body.custody_columns.len(), 128);
+        let subs = CustodySubscriptions::from_chain(&body).unwrap();
+        assert_eq!(subs.metadata(chain.cgc()).custody_group_count, 128);
+        let mut gossip = gossip();
+        assert_eq!(subscribe(&mut gossip, &subs).unwrap(), 128);
+        let want: BTreeSet<(ForkDigest, u64)> = (0..128).map(|subnet| (DIGEST, subnet)).collect();
+        assert_eq!(subscribed_column_subnets(&gossip), want);
+        assert_eq!(gossip.gossipsub().topics().count(), 1 + 128);
     }
 
     /// The subscribed column subnets are exactly those of the node's four custody groups:

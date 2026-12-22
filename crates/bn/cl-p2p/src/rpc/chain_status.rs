@@ -438,6 +438,7 @@ mod tests {
                 metadata_seq: 1,
                 advertised_cgc: 4,
                 attnets: 0,
+                configured_supernode: false,
             })
             .unwrap();
         writer.set_custody_columns(&[1, 2]).unwrap();

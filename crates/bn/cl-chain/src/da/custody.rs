@@ -3,8 +3,11 @@
 //! - **Never decreasing, persisted.** The count starts at `CUSTODY_REQUIREMENT` (4,
 //!   `fulu/das-core.md`). [`Custody::set_cgc`] refuses a decrease ([`CustodyError::Decrease`])
 //!   and leaves the stored value as it is: a node SHOULD NOT lower its `custody_group_count`,
-//!   and the highest one SHOULD persist across restarts (`fulu/validator.md`). The record
-//!   ([`CustodyRecord`]) is stored through a [`CustodyStore`]: for now the `cl-chain-columns`
+//!   and the highest one SHOULD persist across restarts (`fulu/validator.md`). A start that
+//!   turns a configured supernode off (`cgc` 128 from `custody_groups` 128, then a lower
+//!   `custody_groups`) is refused ([`CustodyError::SupernodeOff`]) unless the DB is wiped.
+//!   A node whose validators raised `cgc` to 128 restarts with a lower `custody_groups` and
+//!   keeps 128. The record ([`CustodyRecord`]) is stored through a [`CustodyStore`]: for now the `cl-chain-columns`
 //!   env, written in one durable MDBX transaction, which the column store also checks against a
 //!   decrease.
 //! - **`cgc_set_slot`.** The slot the count was last raised at, the value Status
@@ -147,6 +150,12 @@ pub enum CustodyError {
     /// Above `NUMBER_OF_CUSTODY_GROUPS`; nothing changed.
     #[error("cgc {0} exceeds NUMBER_OF_CUSTODY_GROUPS ({NUMBER_OF_CUSTODY_GROUPS})")]
     OutOfRange(u64),
+    /// The stored count is a configured supernode, and this start asks for fewer groups.
+    /// Wipe the DB to start below 128.
+    #[error(
+        "supernode is on (cgc {stored}): a start with custody_groups {requested} is refused unless the DB is wiped"
+    )]
+    SupernodeOff { stored: u64, requested: u64 },
     /// The store failed; nothing changed.
     #[error("custody store: {0}")]
     Store(#[from] cl_chain_columns::Error),
@@ -192,7 +201,8 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
     /// # Errors
     ///
     /// [`CustodyError::OutOfRange`] for `groups` or a stored count above `NUMBER_OF_CUSTODY_GROUPS`,
-    /// [`CustodyError::Store`] and [`CustodyError::Enr`].
+    /// [`CustodyError::SupernodeOff`] when the stored record is a configured supernode
+    /// (`cgc` 128) and `groups` is 4 to 127, [`CustodyError::Store`] and [`CustodyError::Enr`].
     pub fn open_at_least(
         store: S,
         enr: E,
@@ -203,6 +213,19 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
     ) -> Result<Self, CustodyError> {
         let stored = store.load()?;
         let current = stored.unwrap_or_default();
+        // `groups` 0 is a read of the stored count (`Custody::open`, `NodeCustody::open`).
+        // A start that names a count below 128 after a configured supernode is refused.
+        // A raise to 128 from the validators does not set that flag, so that node restarts.
+        if current.configured_supernode
+            && current.cgc == NUMBER_OF_CUSTODY_GROUPS
+            && (CUSTODY_REQUIREMENT..NUMBER_OF_CUSTODY_GROUPS).contains(&groups)
+        {
+            return Err(CustodyError::SupernodeOff {
+                stored: current.cgc,
+                requested: groups,
+            });
+        }
+        let configured_start = groups >= NUMBER_OF_CUSTODY_GROUPS;
         let groups = groups.max(CUSTODY_REQUIREMENT);
         let highest = current.cgc.max(groups);
         if highest > NUMBER_OF_CUSTODY_GROUPS {
@@ -212,6 +235,9 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
         if record.cgc < groups {
             record.cgc = groups;
             record.cgc_set_slot = slot;
+        }
+        if configured_start {
+            record.configured_supernode = true;
         }
         record.advertised_cgc = advertise.of(record.cgc);
         if stored.is_some() && record.advertised_cgc != current.advertised_cgc {
@@ -633,6 +659,97 @@ mod tests {
         assert!(matches!(err, CustodyError::OutOfRange(129)), "{err:?}");
         assert!(custody.set_cgc(128, 200).unwrap());
         assert_eq!(custody.custody_columns(), (0..128).collect::<Vec<_>>());
+    }
+
+    /// A supernode advertises `cgc` 128 in the ENR and in the MetaData. The subscriptions
+    /// name each of the 128 columns.
+    #[test]
+    fn supernode_cgc_128() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+        let custody = Custody::open_at_least(
+            writer,
+            LocalEnr::new(),
+            NODE,
+            Advertise::Custody,
+            100,
+            NUMBER_OF_CUSTODY_GROUPS,
+        )
+        .unwrap();
+        assert_eq!(custody.cgc(), NUMBER_OF_CUSTODY_GROUPS);
+        assert_eq!(custody.enr().cgc(), Some(128));
+        assert_eq!(custody.metadata().custody_group_count, 128);
+        let body = custody.subscriptions(&[[1, 2, 3, 4]]);
+        assert_eq!(body.custody_columns, (0..128).collect::<Vec<_>>());
+        assert_eq!(custody.custody_groups(), (0..128).collect::<Vec<_>>());
+    }
+
+    /// A restart with supernode off after it was on is refused. A wiped DB starts again
+    /// with the least count. The stored count stays 128 until that wipe.
+    #[test]
+    fn cgc_never_decreases() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+            let custody = Custody::open_at_least(
+                writer,
+                LocalEnr::new(),
+                NODE,
+                Advertise::Custody,
+                100,
+                NUMBER_OF_CUSTODY_GROUPS,
+            )
+            .unwrap();
+            assert_eq!(custody.cgc(), 128);
+            assert_eq!(custody.enr().cgc(), Some(128));
+        }
+        let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+        let err = match Custody::open_at_least(
+            writer,
+            LocalEnr::new(),
+            NODE,
+            Advertise::Custody,
+            200,
+            CUSTODY_REQUIREMENT,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("a restart with supernode off must refuse"),
+        };
+        assert!(
+            matches!(
+                err,
+                CustodyError::SupernodeOff {
+                    stored: 128,
+                    requested: 4
+                }
+            ),
+            "{err:?}"
+        );
+        let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+        let kept = Custody::open_at_least(
+            writer,
+            LocalEnr::new(),
+            NODE,
+            Advertise::Custody,
+            300,
+            NUMBER_OF_CUSTODY_GROUPS,
+        )
+        .unwrap();
+        assert_eq!(kept.cgc(), 128, "a restart with supernode on still starts");
+        drop(kept);
+
+        let wiped = tempfile::tempdir().unwrap();
+        let writer = ColumnWriter::open_seeded(wiped.path()).unwrap();
+        let custody = Custody::open_at_least(
+            writer,
+            LocalEnr::new(),
+            NODE,
+            Advertise::Custody,
+            400,
+            CUSTODY_REQUIREMENT,
+        )
+        .unwrap();
+        assert_eq!(custody.cgc(), CUSTODY_REQUIREMENT);
     }
 
     #[test]

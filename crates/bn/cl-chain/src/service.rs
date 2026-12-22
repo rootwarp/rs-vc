@@ -60,8 +60,11 @@
 //!   and then cl-chain does not start.
 //! - **`custody_groups`** is the least custody group count of the node, 4 (`CUSTODY_REQUIREMENT`, the
 //!   default) to 128 (a supernode, which has each column). It is the only setting of the count: the
-//!   MetaData, the ENR and the subnets follow it. The stored count never goes down, so a lower value changes
-//!   nothing. After a raise the node serves columns only from the head of that start on, until it has the
+//!   MetaData, the ENR and the subnets follow it. The stored count never goes down. A start with
+//!   `custody_groups` below 128 after a configured supernode is refused unless the DB is wiped.
+//!   A raise to 128 from the validators is not that start. A supernode
+//!   needs at least 16 cores (`std::thread::available_parallelism`); a host with fewer cores
+//!   refuses the start. After a raise the node serves columns only from the head of that start on, until it has the
 //!   older ones (#1541).
 //! - **`fast_confirmation`** set to `true` updates the fast confirmation rule in each slot, and its
 //!   confirmed block gives the safe block of the execution layer. `false` unless given: the safe block is
@@ -185,6 +188,39 @@ pub const DEFAULT_P2P_SOCKET: &str = "/run/ethswarm/cl-p2p/cl-p2p.sock";
 /// The environment variable that names the config of the test binary `cl-chain-test`. The
 /// `cl-chain` binary never reads it.
 pub const TEST_CONFIG_ENV: &str = "CL_CHAIN_TEST_CONFIG";
+
+/// The least core count of a supernode (ARCH §9).
+const SUPERNODE_MIN_CORES: usize = 16;
+
+/// Refuses a supernode on a host with fewer than [`SUPERNODE_MIN_CORES`] cores.
+///
+/// # Errors
+///
+/// [`SettingsError::Key`] when `custody_groups` is 128 and `cores` is below 16.
+fn check_supernode_host(custody_groups: u64, cores: usize) -> Result<(), SettingsError> {
+    if custody_groups >= NUMBER_OF_CUSTODY_GROUPS && cores < SUPERNODE_MIN_CORES {
+        return Err(SettingsError::Key {
+            key: "custody_groups",
+            why: format!("an {cores}-core host cannot run a supernode"),
+        });
+    }
+    Ok(())
+}
+
+/// Cores of this host. `cl-chain-test` reads `CL_CHAIN_TEST_CORES` when it is set, so a test
+/// can mock the count. The deployed binary uses [`std::thread::available_parallelism`].
+fn host_cores(build: Build) -> usize {
+    if matches!(build, Build::Test) {
+        if let Ok(text) = std::env::var("CL_CHAIN_TEST_CORES") {
+            if let Ok(cores) = text.parse::<usize>() {
+                return cores;
+            }
+        }
+    }
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+}
 
 /// The build string of our hellos.
 pub const BUILD: &str = concat!("cl-chain/", env!("CARGO_PKG_VERSION"));
@@ -719,6 +755,7 @@ pub fn load(build: Build) -> Result<(Config, ChainSettings), SettingsError> {
         }
     };
     let settings = settings(&config)?;
+    check_supernode_host(settings.custody_groups, host_cores(build))?;
     Ok((config, settings))
 }
 
@@ -892,6 +929,20 @@ mod tests {
             matches!(&err, SettingsError::Key { key, .. } if *key == "reconstruct.max_pending"),
             "{err}"
         );
+    }
+
+    /// An 8-core host cannot run a supernode. A 16-core host can. A host with 8 cores
+    /// still starts when supernode is off.
+    #[test]
+    fn an_eight_core_host_cannot_run_a_supernode() {
+        let err = check_supernode_host(NUMBER_OF_CUSTODY_GROUPS, 8).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "[chain] custody_groups: an 8-core host cannot run a supernode"
+        );
+        check_supernode_host(NUMBER_OF_CUSTODY_GROUPS, 16).unwrap();
+        check_supernode_host(CUSTODY_REQUIREMENT, 8).unwrap();
+        check_supernode_host(NUMBER_OF_CUSTODY_GROUPS, 15).unwrap_err();
     }
 
     /// The config of a node with each caller, and `extra` in its `[chain]` table.

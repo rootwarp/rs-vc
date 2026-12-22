@@ -24,9 +24,9 @@ use crate::{
     keys::{
         block_prefix, column_key, decode_column_key, BlockLink, BlockRoot, ADVERTISED_CGC_KEY,
         ATTNETS_KEY, BACKFILL_FROM_KEY, CGC_KEY, CGC_SET_SLOT_KEY, COLUMNS_TABLE,
-        COMPLETE_THROUGH_KEY, CONTIGUOUS_FROM_KEY, CUSTODY_COLUMNS_KEY, FINALIZED_SLOT_KEY,
-        FIRST_STORED_SLOT_KEY, INCOMPLETE_SLOT_KEY, LINKS_TABLE, METADATA_SEQ_KEY, META_TABLE,
-        RETAINED_FROM_KEY, ROOTS_TABLE,
+        COMPLETE_THROUGH_KEY, CONFIGURED_SUPERNODE_KEY, CONTIGUOUS_FROM_KEY, CUSTODY_COLUMNS_KEY,
+        FINALIZED_SLOT_KEY, FIRST_STORED_SLOT_KEY, INCOMPLETE_SLOT_KEY, LINKS_TABLE,
+        METADATA_SEQ_KEY, META_TABLE, RETAINED_FROM_KEY, ROOTS_TABLE,
     },
     reader::{
         meta_u64, read_custody_columns, retained_from, scan_block, stored_link, stored_slot,
@@ -952,6 +952,7 @@ impl ColumnWriter {
                 (METADATA_SEQ_KEY, record.metadata_seq),
                 (ADVERTISED_CGC_KEY, record.advertised_cgc),
                 (ATTNETS_KEY, record.attnets),
+                (CONFIGURED_SUPERNODE_KEY, u64::from(record.configured_supernode)),
             ] {
                 txn.put(&meta, key, value.to_be_bytes(), WriteFlags::UPSERT)?;
             }
@@ -3001,7 +3002,14 @@ mod tests {
     }
 
     fn custody(cgc: u64, cgc_set_slot: u64, metadata_seq: u64) -> CustodyRecord {
-        CustodyRecord { cgc, cgc_set_slot, metadata_seq, advertised_cgc: cgc, attnets: 3 << 62 }
+        CustodyRecord {
+            cgc,
+            cgc_set_slot,
+            metadata_seq,
+            advertised_cgc: cgc,
+            attnets: 3 << 62,
+            configured_supernode: false,
+        }
     }
 
     #[test]
@@ -3270,6 +3278,25 @@ mod tests {
         assert_eq!(writer.reader().custody().unwrap(), Some(old));
         writer.set_custody(&custody(4, 10, 8)).unwrap();
         assert_eq!(writer.reader().custody().unwrap(), Some(custody(4, 10, 8)));
+    }
+
+    /// A record written before [`CONFIGURED_SUPERNODE_KEY`] existed has no such row. It reads as
+    /// false, so a restart of a node whose validators raised `cgc` to 128 still starts.
+    #[test]
+    fn a_record_from_before_the_configured_supernode_flag_reads_as_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+        writer
+            .set_custody(&CustodyRecord { configured_supernode: true, ..custody(128, 10, 7) })
+            .unwrap();
+        let txn = writer.reader.db.raw().begin_rw_txn().unwrap();
+        let meta = txn.open_table(Some(META_TABLE)).unwrap();
+        assert!(txn.del(&meta, CONFIGURED_SUPERNODE_KEY, None).unwrap());
+        txn.commit().unwrap();
+        let old = custody(128, 10, 7);
+        assert_eq!(writer.reader().custody().unwrap(), Some(old));
+        writer.set_custody(&old).unwrap();
+        assert_eq!(writer.reader().custody().unwrap(), Some(old));
     }
 
     #[test]

@@ -726,6 +726,10 @@ fn read_columns(reader: &ColumnReader) -> bool {
             (column_keys::METADATA_SEQ_KEY, record.metadata_seq),
             (column_keys::ADVERTISED_CGC_KEY, record.advertised_cgc),
             (column_keys::ATTNETS_KEY, record.attnets),
+            (
+                column_keys::CONFIGURED_SUPERNODE_KEY,
+                u64::from(record.configured_supernode),
+            ),
         ] {
             assert_eq!(Some(value.to_be_bytes().to_vec()), raw(META, key));
         }
@@ -817,6 +821,7 @@ fn column_rows() -> Vec<(&'static str, Vec<Row>)> {
         (column_keys::METADATA_SEQ_KEY, 1),
         (column_keys::ADVERTISED_CGC_KEY, 4),
         (column_keys::ATTNETS_KEY, 3),
+        (column_keys::CONFIGURED_SUPERNODE_KEY, 0),
         (column_keys::FINALIZED_SLOT_KEY, 8),
         (column_keys::RETAINED_FROM_KEY, 8),
         (column_keys::FIRST_STORED_SLOT_KEY, 8),

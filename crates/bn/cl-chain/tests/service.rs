@@ -445,7 +445,7 @@ async fn node_mode_restarts_on_the_head_of_its_imports() {
 
 /// `custody_groups` sets the custody of a store with blocks at the head of the start. The subscriptions, the
 /// MetaData and the EL follow, and the Status claims nothing before that head. A later start with fewer
-/// groups keeps the count.
+/// groups than a supernode is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn node_mode_raises_its_custody_and_keeps_it() {
     let network = node::Net::new();
@@ -454,11 +454,7 @@ async fn node_mode_raises_its_custody_and_keeps_it() {
     let host = node::host(&network, &engine);
     node::import_before(&node::data_dir(&host), &network, &el, 7).await;
     let _verify = node::ClVerify::start(&host.verify, &network);
-    for (groups, want) in [
-        ("", 4),
-        ("custody_groups = 128\n", 128),
-        ("custody_groups = 8\n", 128),
-    ] {
+    for (groups, want) in [("", 4), ("custody_groups = 128\n", 128)] {
         let table = "[chain]\n";
         host.edit(table, &format!("{table}{groups}"));
         let child = host.start();
@@ -502,6 +498,30 @@ async fn node_mode_raises_its_custody_and_keeps_it() {
             groups.contains("128")
         );
     }
+    host.edit("[chain]\n", "[chain]\ncustody_groups = 8\n");
+    let mut child = host.start();
+    let code = child.wait();
+    let log = child.log();
+    assert_ne!(code, Some(0), "{log}");
+    assert!(
+        log.contains("supernode is on") || log.contains("refused"),
+        "{log}"
+    );
+}
+
+/// An 8-core host refuses a supernode start. The error names the core count.
+#[test]
+fn an_eight_core_start_refuses_a_supernode() {
+    let network = node::Net::new();
+    let host = node::host(&network, "");
+    host.edit("[chain]\n", "[chain]\ncustody_groups = 128\n");
+    let mut child = host.start_with_cores(8);
+    assert_eq!(child.wait(), Some(2), "{}", child.log());
+    let log = child.log();
+    assert!(
+        log.contains("an 8-core host cannot run a supernode"),
+        "{log}"
+    );
 }
 
 /// The callers of node mode read the chain through the method ACL of `NODE_CALLERS`: no status
