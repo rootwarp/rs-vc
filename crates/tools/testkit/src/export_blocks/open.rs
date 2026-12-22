@@ -249,7 +249,7 @@ fn open_segments(dir: &Path, manifest: &ExportManifest) -> Result<Vec<Archive>, 
 }
 
 /// The manifest's fork schedule; a fork it does not list is not scheduled.
-fn fork_schedule(manifest: &ExportManifest) -> Result<ForkSchedule, ExportError> {
+pub(crate) fn fork_schedule(manifest: &ExportManifest) -> Result<ForkSchedule, ExportError> {
     let scheduled = |fork: ForkName| {
         manifest
             .fork_schedule

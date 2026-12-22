@@ -62,6 +62,10 @@ test-support = ["p2p-wire/testkit", "dep:ssz_types", "hyper/server"]
 # `crypto-bls/verify` (scripts/check-cl-chain-features.sh). `cargo run --bin replay` turns it on.
 replay = ["dep:crypto-bls", "dep:state-transition"]
 
+# Per-side proposer-domain check of an export (issue 1531). Not a default: a
+# service that links this crate does not pull `crypto-bls/verify`.
+domain-check = ["dep:crypto-bls"]
+
 # Scriptable loopback Engine API fixture; consumers opt in from dev-dependencies only.
 mock-el = ["dep:engine-api", "dep:hmac", "dep:sha2-hmac", "dep:base64", "hyper/server"]
 
@@ -131,7 +135,8 @@ ethereum_ssz = { workspace = true }
 ssz_types = { workspace = true, optional = true }
 
 [dev-dependencies]
-testkit = { path = ".", features = ["test-support", "replay", "mock-el", "checkpoint-server", "soak", "da-peers", "sybil", "exit8-dial"] }
+testkit = { path = ".", features = ["test-support", "replay", "domain-check", "mock-el", "checkpoint-server", "soak", "da-peers", "sybil", "exit8-dial"] }
+milhouse = { workspace = true }
 tempfile = { workspace = true }
 # The replay fixture chain (tests/support/chain.rs): real validator keys and the test inputs
 # (`genesis_state`, `bid_for_state`). `testing` is dev-only (scripts/check-stf-testing.sh).
