@@ -37,9 +37,41 @@ jobs:
   #   It runs each job but the two fast ones.
   # The result jobs are "Full CI" and "Fast CI". A merge needs a "Full CI" with
   # the conclusion success. In a fast run that job is skipped.
+  #
+  # A pull_request run starts with the no-op rebase guard. The guard reads the
+  # tree of github.event.pull_request.head.sha, not the merge commit. When that
+  # tree equals the tree of the last successful Full CI run of the same pull
+  # request, the pipeline skips and "Full CI" reports success. A lookup error
+  # runs the pipeline. A push run does not skip.
+  noop-guard:
+    name: No-op rebase guard
+    if: "github.event.action != 'labeled' || github.event.label.name == 'full-ci'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.guard.outputs.skip }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the tree with the last successful Full CI run
+        id: guard
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_PR_NUMBER: ${{ github.event.pull_request.number }}
+          CI_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_noop_guard.py
+
   changes:
     name: Changes
-    if: "github.event.action != 'labeled' || github.event.label.name == 'full-ci'"
+    needs: noop-guard
+    if: "always() && !cancelled() && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') && (needs.noop-guard.result != 'success' || needs.noop-guard.outputs.skip != 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -1574,12 +1606,16 @@ jobs:
           retention-days: 14
 
   # The result of each level. scripts/ci_result.py fails when a job that the
-  # level needs did not succeed, a skipped job too. The names are fixed: GitHub
-  # shows the raw expression as the name of a job in a cancelled run. A merge
-  # needs a "Full CI" with the conclusion success. In a fast run it is skipped.
+  # level needs did not succeed, a skipped job too. When the no-op rebase guard
+  # skips the pipeline, each pipeline job is skipped, and this script still
+  # reports success so that "Full CI" stays a passing merge check. The names
+  # are fixed: GitHub shows the raw expression as the name of a job in a
+  # cancelled run. A merge needs a "Full CI" with the conclusion success. In a
+  # fast run it is skipped.
   full-result:
     name: Full CI
     needs:
+      - noop-guard
       - changes
       - fast-lint
       - fast-tests
@@ -1599,7 +1635,7 @@ jobs:
       - root-tests
       - fuzz-build
       - gates
-    if: "always() && !cancelled() && needs.changes.outputs.level == 'full'"
+    if: "always() && !cancelled() && (needs.noop-guard.outputs.skip == 'true' || needs.changes.outputs.level == 'full')"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -1610,6 +1646,7 @@ jobs:
         env:
           LEVEL: full
           RUN_SCRIPTS: ${{ needs.changes.outputs.run_scripts }}
+          SKIP: ${{ needs.noop-guard.outputs.skip }}
           NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/ci_result.py
 
@@ -1617,6 +1654,7 @@ jobs:
   fast-result:
     name: Fast CI
     needs:
+      - noop-guard
       - changes
       - fast-lint
       - fast-tests
@@ -1636,7 +1674,7 @@ jobs:
       - root-tests
       - fuzz-build
       - gates
-    if: "always() && !cancelled() && needs.changes.outputs.level != 'full' && (github.event.action != 'labeled' || github.event.label.name == 'full-ci')"
+    if: "always() && !cancelled() && (needs.noop-guard.outputs.skip == 'true' || (needs.changes.outputs.level != 'full' && (github.event.action != 'labeled' || github.event.label.name == 'full-ci')))"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -1647,5 +1685,6 @@ jobs:
         env:
           LEVEL: ${{ needs.changes.outputs.level }}
           RUN_SCRIPTS: ${{ needs.changes.outputs.run_scripts }}
+          SKIP: ${{ needs.noop-guard.outputs.skip }}
           NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/ci_result.py
