@@ -4,7 +4,9 @@
 A job that the level needs must have the result "success". Each other job must have the
 result "skipped". Thus a skipped job of the full set is a failure.
 
-The input is the environment: LEVEL, RUN_SCRIPTS and NEEDS (`toJSON(needs)`).
+The input is the environment: LEVEL, RUN_SCRIPTS, SKIP and NEEDS (`toJSON(needs)`).
+When SKIP is `true`, the no-op rebase guard skipped the pipeline, and this script
+succeeds if the guard job succeeded.
 """
 
 from __future__ import annotations
@@ -19,10 +21,17 @@ FAST_ONLY = frozenset({"fast-lint", "fast-tests"})
 ALWAYS = frozenset({"changes", "proto", "secret-scan"})
 # A fast run has this job only when the change needs it.
 SCRIPTS = "scripts"
+# The guard may fail. The pipeline then runs, and the result ignores that failure.
+GUARD = "noop-guard"
 
 
 def failures(level: str, run_scripts: str, results: dict[str, str]) -> list[str]:
     """One line for each job whose result is not the one that the level needs."""
+    if os.environ.get("SKIP") == "true":
+        if results.get(GUARD) != "success":
+            found = results.get(GUARD, "missing")
+            return [f"{GUARD}: {found}, not success"]
+        return []
     if level not in ("fast", "full"):
         return [f"the changes job gave no level: {level!r}"]
     if level == "fast" and run_scripts not in ("true", "false"):
@@ -32,8 +41,10 @@ def failures(level: str, run_scripts: str, results: dict[str, str]) -> list[str]
     if level == "fast":
         required = FAST_ONLY | ALWAYS | ({SCRIPTS} if run_scripts == "true" else set())
     else:
-        required = results.keys() - FAST_ONLY
+        required = results.keys() - FAST_ONLY - {GUARD}
     for job, result in sorted(results.items()):
+        if job == GUARD:
+            continue
         wanted = "success" if job in required else "skipped"
         if result != wanted:
             found.append(f"{job}: {result}, not {wanted}")
@@ -47,7 +58,10 @@ def main() -> int:
     for line in found:
         print(f"ERROR: {line}", file=sys.stderr)
     if not found:
-        print(f"{level}: each needed job succeeded")
+        if os.environ.get("SKIP") == "true":
+            print("skip: the tree already passed Full CI")
+        else:
+            print(f"{level}: each needed job succeeded")
     return 1 if found else 0
 
 

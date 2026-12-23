@@ -237,7 +237,12 @@ NOT_ANOTHER_LABEL = "github.event.action != 'labeled' || github.event.label.name
 
 def test_the_changes_job_reads_a_full_clone_and_the_label():
     job = _workflow()["jobs"]["changes"]
-    assert job.get("if") == NOT_ANOTHER_LABEL
+    assert job["needs"] == "noop-guard"
+    assert job.get("if") == (
+        "always() && !cancelled() && (github.event.action != 'labeled' || "
+        "github.event.label.name == 'full-ci') && (needs.noop-guard.result != 'success' || "
+        "needs.noop-guard.outputs.skip != 'true')"
+    )
     assert job["outputs"] == {
         key: f"${{{{ steps.area.outputs.{key} }}}}" for key in ("level", "run_scripts")
     }
@@ -267,7 +272,7 @@ def test_each_job_has_the_condition_of_its_level():
     """The sets of ci_result.py and the `if` of each job agree."""
     jobs = _workflow()["jobs"]
     for job_id, job in jobs.items():
-        if job_id == "changes" or job_id in RESULTS:
+        if job_id in {"changes", "noop-guard"} or job_id in RESULTS:
             continue
         assert job["needs"] == "changes", job_id
         if job_id in ci_result.ALWAYS:
@@ -293,11 +298,16 @@ def test_no_job_name_is_an_expression():
 @pytest.mark.parametrize(
     ("job_id", "level", "condition"),
     [
-        ("full-result", "full", "needs.changes.outputs.level == 'full'"),
+        (
+            "full-result",
+            "full",
+            "(needs.noop-guard.outputs.skip == 'true' || needs.changes.outputs.level == 'full')",
+        ),
         (
             "fast-result",
             "${{ needs.changes.outputs.level }}",
-            f"needs.changes.outputs.level != 'full' && ({NOT_ANOTHER_LABEL})",
+            "(needs.noop-guard.outputs.skip == 'true' || "
+            f"(needs.changes.outputs.level != 'full' && ({NOT_ANOTHER_LABEL})))",
         ),
     ],
 )
@@ -315,6 +325,7 @@ def test_each_level_has_a_result_job_that_needs_each_job(job_id: str, level: str
     assert step["env"] == {
         "LEVEL": level,
         "RUN_SCRIPTS": "${{ needs.changes.outputs.run_scripts }}",
+        "SKIP": "${{ needs.noop-guard.outputs.skip }}",
         "NEEDS": "${{ toJSON(needs) }}",
     }
 

@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "ci_result.py"
 
 FAST = {
+    "noop-guard": "success",
     "changes": "success",
     "proto": "success",
     "secret-scan": "success",
