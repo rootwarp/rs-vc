@@ -46,6 +46,15 @@ def test_spec_vectors_nightly_covers_all_seven_sets_and_policy_job() -> None:
 
     vectors = doc["jobs"]["spec-vectors"]
     assert "permissions" not in vectors
+    # Python 3.13.7 has linux builds for 22.04 and 24.04 only. ubuntu-latest
+    # is 26.04, and setup-python then fails.
+    assert vectors["runs-on"] == "ubuntu-24.04"
+    python_step = next(
+        step
+        for step in vectors["steps"]
+        if action_name(step.get("uses", "")) == "actions/setup-python"
+    )
+    assert python_step["with"]["python-version"] == "3.13.7"
     assert vectors["env"]["RVC_SPEC_VECTORS_REQUIRED"] == "1"
     assert vectors["env"]["INCLUDE_OPTIONAL"] == "1"
     assert "PRESETS" not in vectors["env"]
@@ -74,6 +83,7 @@ def test_spec_vectors_nightly_covers_all_seven_sets_and_policy_job() -> None:
 
     policy = doc["jobs"]["policy"]
     assert "permissions" not in policy
+    assert policy["runs-on"] == "ubuntu-24.04"
     policy_uses = [action_name(step["uses"]) for step in iter_use_steps(policy)]
     assert "dtolnay/rust-toolchain" in policy_uses
     policy_runs = _runs(policy)

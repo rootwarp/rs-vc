@@ -86,8 +86,10 @@ def test_jobs_are_build_then_soak():
     assert "timeout-minutes: 60" in jobs["build"]
     assert "timeout-minutes: 110" in jobs["soak"]
     assert "needs: build" in jobs["soak"]
-    assert "runs-on: ubuntu-latest" in jobs["build"]
-    assert "runs-on: ubuntu-latest" in jobs["soak"]
+    assert "runs-on: ubuntu-24.04" in jobs["build"]
+    assert "runs-on: ubuntu-24.04" in jobs["soak"]
+    assert "ubuntu-latest" not in jobs["build"]
+    assert "ubuntu-latest" not in jobs["soak"]
     assert "continue-on-error" not in text
 
 
@@ -141,6 +143,21 @@ def test_soak_downloads_to_run_sh_path_and_chmod():
     assert "cargo" not in soak.lower()
     assert "dtolnay" not in soak
     assert "rust-toolchain" not in soak
+
+
+def test_soak_installs_the_ci_uv_pin_before_run_sh():
+    """Soak scripts use `uv run --script`. The runner image does not ship uv."""
+    nightly = NIGHTLY.read_text(encoding="utf-8")
+    ci = CI_YML.read_text(encoding="utf-8")
+    soak = _jobs(nightly)["soak"]
+    scripts = _jobs(ci)["scripts"]
+    uv_pin = _sha_pin(scripts, "astral-sh/setup-uv")
+    assert uv_pin == _sha_pin(soak, "astral-sh/setup-uv")
+    assert 'version: "0.12.13"' in soak
+    assert 'checksum: "745765a3b6e360ad76743599ae5c42e9278c7edf8bbff9fc76d05bf2623a04dd"' in soak
+    uv_idx = soak.index("astral-sh/setup-uv")
+    run_idx = soak.index("scripts/devnet/run.sh")
+    assert uv_idx < run_idx
 
 
 def test_soak_always_uploads_and_tears_down():
