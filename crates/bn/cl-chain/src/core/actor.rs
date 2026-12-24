@@ -6762,12 +6762,22 @@ mod tests {
             "chain_gossip_queue_depth",
             "chain_gossip_deadline_drops_total",
             "chain_block_import_seconds",
+            "chain_block_import_duration_nanoseconds",
         ] {
             assert!(text.contains(name), "metrics must export {name}: {text}");
         }
         assert!(
             text.contains("topic=\"voluntary_exit\""),
             "drops must carry the topic: {text}"
+        );
+        let raw: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("chain_block_import_duration_nanoseconds{"))
+            .collect();
+        assert_eq!(
+            raw.len(),
+            1,
+            "the committed import must keep one raw duration: {text}"
         );
     }
 }
