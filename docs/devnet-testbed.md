@@ -507,14 +507,14 @@ When the two `run.json` fingerprints differ **or either is missing**, compare pr
 
 ## Nightly CI
 
-Unattended `--profile safe` on `ubuntu-latest`. Workflow: [`.github/workflows/devnet-nightly.yml`](../.github/workflows/devnet-nightly.yml). It is **not** a PR gate (R2): triggers are `schedule` (`cron: "0 2 * * *"` — 02:00 UTC; GitHub fires `schedule` only on the default branch) and `workflow_dispatch` (inputs `profile`, `epochs`). `concurrency` group `devnet-nightly` with `cancel-in-progress: true`. The PR path that keeps the scripts reviewable is the existing `scripts` job in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) (`shellcheck` + `pytest scripts/tests/ -q`, no cargo, no live chain).
+Unattended `--profile safe` on `ubuntu-24.04`. Workflow: [`.github/workflows/devnet-nightly.yml`](../.github/workflows/devnet-nightly.yml). It is **not** a PR gate (R2): triggers are `schedule` (`cron: "0 2 * * *"` — 02:00 UTC; GitHub fires `schedule` only on the default branch) and `workflow_dispatch` (inputs `profile`, `epochs`). `concurrency` group `devnet-nightly` with `cancel-in-progress: true`. The PR path that keeps the scripts reviewable is the existing `scripts` job in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) (`shellcheck` + `pytest scripts/tests/ -q`, no cargo, no live chain).
 
 Two jobs:
 
 | Job | Timeout | What |
 |-----|---------|------|
 | `build` | 60 min | `dtolnay/rust-toolchain@stable`, `arduino/setup-protoc@v3`, `actions/cache@v4` keyed as the CI `check` job, `cargo build --release --locked -p rvc-bin`, upload `target/release/rvc` as artifact `rvc-bin`. |
-| `soak` | **110 min** | Download that artifact to `target/release/` (so `run.sh` finds `target/release/rvc`), `chmod +x`, `run.sh --profile safe --epochs 8 --run-id "$GITHUB_RUN_ID"`. |
+| `soak` | **110 min** | Install the CI `uv` pin, download that artifact to `target/release/` (so `run.sh` finds `target/release/rvc`), `chmod +x`, `run.sh --profile safe --epochs 8 --run-id "$GITHUB_RUN_ID"`. |
 
 `upload-artifact` strips common leading directories, so a path of `target/release/rvc` stores a file named `rvc`. `download-artifact` therefore uses `path: target/release`. The executable bit does not survive the round trip; `chmod +x` is a required step — omitting it is usage **2** (`RVC_BIN is not executable`) before a run dir is minted.
 
