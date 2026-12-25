@@ -248,7 +248,10 @@ async fn a_call_dropped_after_its_send_closes_its_stream_and_frees_its_slot() {
     );
 }
 
-#[tokio::test]
+// Paused time: the stub answers after `wait` of tokio time, and the deadlines use
+// tokio::time::Instant, so a slow runner cannot spend the 100 ms left before the
+// third request of the first batch and make that request stay unsent.
+#[tokio::test(start_paused = true)]
 async fn the_requests_of_one_batch_share_its_deadline() {
     // 600 sets go out as three requests (256, 256 and 88 sets), one after the other. The stub
     // answers each one after `wait`.

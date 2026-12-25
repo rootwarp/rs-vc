@@ -199,10 +199,79 @@ def test_a_fast_run_without_full_ci_success_runs_the_pipeline():
     assert _decide(api) == "false"
 
 
+PUSH_SHA = "1212121212121212121212121212121212121212"
+
+
+def _pull(number: int = PR, *, merged: bool = True, base: str = "develop", branch: str = HEAD_REF) -> dict:
+    return {
+        "number": number,
+        "merged_at": "2026-12-24T05:46:21Z" if merged else None,
+        "base": {"ref": base},
+        "head": {"ref": branch, "sha": PREVIOUS_SHA},
+    }
+
+
+def _push_routes(
+    *,
+    pushed_tree: str = TREE,
+    passed_tree: str = TREE,
+    pulls: object = None,
+    previous_full_ci: str = "success",
+    runs: list[dict] | None = None,
+) -> dict[str, object]:
+    routes = _routes(previous_tree=passed_tree, previous_full_ci=previous_full_ci, runs=runs)
+    routes[f"/repos/{REPO}/git/commits/{PUSH_SHA}"] = _commit(PUSH_SHA, pushed_tree)
+    routes[f"/repos/{REPO}/commits/{PUSH_SHA}/pulls?per_page=100"] = [_pull()] if pulls is None else pulls
+    return routes
+
+
+def _decide_push(api: FakeGitHub, **overrides: str) -> str:
+    push = {"CI_EVENT_NAME": "push", "CI_PUSH_REF": "refs/heads/develop", "CI_PUSH_SHA": PUSH_SHA}
+    push.update(overrides)
+    return _decide(api, **push)
+
+
 def test_a_push_event_runs_the_pipeline():
-    api = FakeGitHub(_routes())
+    """A push without the develop ref, and a push to main, never skip."""
+    api = FakeGitHub(_push_routes())
     assert _decide(api, CI_EVENT_NAME="push") == "false"
     assert api.calls == []
+    api = FakeGitHub(_push_routes())
+    assert _decide_push(api, CI_PUSH_REF="refs/heads/main") == "false"
+    assert api.calls == []
+
+
+def test_a_push_to_develop_skips_when_the_merged_pull_request_passed_the_same_tree():
+    api = FakeGitHub(_push_routes())
+    assert _decide_push(api) == "true"
+
+
+def test_a_push_to_develop_runs_when_the_tree_differs_from_the_passed_tree():
+    api = FakeGitHub(_push_routes(passed_tree=OTHER_TREE))
+    assert _decide_push(api) == "false"
+
+
+def test_a_push_to_develop_runs_when_the_pull_request_did_not_pass_full_ci():
+    api = FakeGitHub(_push_routes(previous_full_ci="skipped"))
+    assert _decide_push(api) == "false"
+
+
+def test_a_push_to_develop_runs_when_no_merged_pull_request_has_the_commit():
+    for pulls in ([], [_pull(merged=False)], [_pull(base="main")]):
+        api = FakeGitHub(_push_routes(pulls=pulls))
+        assert _decide_push(api) == "false"
+
+
+def test_a_push_to_develop_runs_on_a_lookup_error():
+    routes = _push_routes()
+    routes[f"/repos/{REPO}/commits/{PUSH_SHA}/pulls?per_page=100"] = RuntimeError("boom")
+    assert _decide_push(FakeGitHub(routes)) == "false"
+    routes = _push_routes()
+    del routes[f"/repos/{REPO}/git/commits/{PUSH_SHA}"]
+    assert _decide_push(FakeGitHub(routes)) == "false"
+    routes = _push_routes(pulls={"message": "not a list"})
+    assert _decide_push(FakeGitHub(routes)) == "false"
+    assert _decide_push(FakeGitHub(_push_routes()), GITHUB_TOKEN="") == "false"
 
 
 def test_a_missing_token_runs_the_pipeline():
@@ -266,12 +335,18 @@ def test_the_guard_job_runs_at_the_start_of_a_pull_request():
     job = _workflow()["jobs"]["noop-guard"]
     assert job["name"] == "No-op rebase guard"
     assert job.get("if") == NOT_ANOTHER_LABEL
-    assert job["permissions"] == {"contents": "read", "actions": "read"}
+    assert job["permissions"] == {
+        "contents": "read",
+        "actions": "read",
+        "pull-requests": "read",
+    }
     assert job["outputs"] == {"skip": "${{ steps.guard.outputs.skip }}"}
     checkout = next(step for step in job["steps"] if "uses" in step)
     assert checkout["with"]["persist-credentials"] is False
     step = next(step for step in job["steps"] if step.get("id") == "guard")
     assert step["run"] == "python3 scripts/ci_noop_guard.py"
+    assert step["env"]["CI_PUSH_SHA"] == "${{ github.sha }}"
+    assert step["env"]["CI_PUSH_REF"] == "${{ github.ref }}"
     assert step["env"]["CI_PR_HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
     assert step["env"]["GITHUB_TOKEN"] == "${{ github.token }}"
     assert "secrets." not in json.dumps(step)

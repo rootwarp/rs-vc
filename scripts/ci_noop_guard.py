@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Skip a pull-request CI run when the head tree already passed Full CI.
+"""Skip a CI run when the tree already passed Full CI.
 
 The guard reads the tree SHA of `github.event.pull_request.head.sha`. It does not
 read the ephemeral merge commit. It finds the last successful `ci.yml` run of the
@@ -9,6 +9,14 @@ case sets `skip=false`.
 
 The script always exits 0. A missing token, a lookup error, or an unreadable run
 fails open: the pipeline runs.
+
+A push to `develop` skips the same way. The guard reads the tree SHA of the pushed
+commit (`github.sha`). It lists the pull requests that contain that commit and
+keeps the merged ones whose base is `develop`. For each of them it finds the last
+successful `ci.yml` run of that pull request whose `Full CI` job succeeded, and
+reads the tree SHA of the head that run tested. When one of those trees equals the
+tree of the pushed commit, the pipeline skips and `Full CI` reports success. A push
+to `main` never skips.
 """
 
 from __future__ import annotations
@@ -89,9 +97,106 @@ def _full_ci_succeeded(jobs_body: object) -> bool:
     )
 
 
+def _pr_tree_passed(
+    get: Callable[[str], object],
+    repo: str,
+    pr_number: int,
+    head_ref: str,
+    current_run: int,
+    tree: str,
+) -> bool:
+    """True when the last successful Full CI run of the pull request tested `tree`."""
+    query = urllib.parse.urlencode(
+        {
+            "branch": head_ref,
+            "event": "pull_request",
+            "status": "success",
+            "per_page": str(PER_PAGE),
+        }
+    )
+    previous: dict[str, Any] | None = None
+    for page in range(1, MAX_PAGES + 1):
+        path = f"/repos/{repo}/actions/workflows/{WORKFLOW}/runs?{query}"
+        if page > 1:
+            path = f"{path}&page={page}"
+        body = get(path)
+        if not isinstance(body, dict):
+            return False
+        runs = body.get("workflow_runs")
+        if not isinstance(runs, list):
+            return False
+        for run in runs:
+            if not isinstance(run, dict):
+                continue
+            run_id = _run_id(run.get("id"))
+            if run_id is None or run_id == current_run:
+                continue
+            if run.get("conclusion") != "success":
+                continue
+            if not _matches_pr(run, pr_number, head_ref):
+                continue
+            previous = run
+            break
+        if previous is not None or len(runs) < PER_PAGE:
+            break
+    if previous is None:
+        return False
+
+    previous_id = _run_id(previous.get("id"))
+    if previous_id is None:
+        return False
+    jobs = get(f"/repos/{repo}/actions/runs/{previous_id}/jobs?per_page={PER_PAGE}")
+    if not _full_ci_succeeded(jobs):
+        return False
+
+    previous_sha = _previous_head_sha(previous)
+    if not previous_sha:
+        return False
+    previous_tree = _tree_sha(get(f"/repos/{repo}/git/commits/{previous_sha}"))
+    return bool(previous_tree) and previous_tree == tree
+
+
+def _decide_push(env: dict[str, str], get: Callable[[str], object]) -> str:
+    """Return `true` only when a merged pull request passed Full CI on the pushed tree."""
+    if env.get("CI_PUSH_REF") != "refs/heads/develop":
+        return "false"
+    token = env.get("GITHUB_TOKEN", "").strip()
+    repo = env.get("GITHUB_REPOSITORY", "").strip()
+    sha = _sha(env.get("CI_PUSH_SHA"))
+    current_run = _run_id(env.get("GITHUB_RUN_ID"))
+    if not token or not repo or not sha or not current_run:
+        return "false"
+
+    tree = _tree_sha(get(f"/repos/{repo}/git/commits/{sha}"))
+    if not tree:
+        return "false"
+
+    pulls = get(f"/repos/{repo}/commits/{sha}/pulls?per_page={PER_PAGE}")
+    if not isinstance(pulls, list):
+        return "false"
+    for pull in pulls:
+        if not isinstance(pull, dict) or not pull.get("merged_at"):
+            continue
+        base = pull.get("base")
+        head = pull.get("head")
+        if not isinstance(base, dict) or base.get("ref") != "develop":
+            continue
+        if not isinstance(head, dict):
+            continue
+        pr_number = _run_id(pull.get("number")) or 0
+        head_ref = str(head.get("ref") or "").strip()
+        if pr_number <= 0 or not head_ref:
+            continue
+        if _pr_tree_passed(get, repo, pr_number, head_ref, current_run, tree):
+            return "true"
+    return "false"
+
+
 def decide(env: dict[str, str], get: Callable[[str], object]) -> str:
-    """Return `true` only when the earlier Full CI tree equals the current head tree."""
+    """Return `true` only when the earlier Full CI tree equals the current tree."""
     try:
+        if env.get("CI_EVENT_NAME") == "push":
+            return _decide_push(env, get)
         if env.get("CI_EVENT_NAME") != "pull_request":
             return "false"
         token = env.get("GITHUB_TOKEN", "").strip()
@@ -110,54 +215,7 @@ def decide(env: dict[str, str], get: Callable[[str], object]) -> str:
         if not current_tree:
             return "false"
 
-        query = urllib.parse.urlencode(
-            {
-                "branch": head_ref,
-                "event": "pull_request",
-                "status": "success",
-                "per_page": str(PER_PAGE),
-            }
-        )
-        previous: dict[str, Any] | None = None
-        for page in range(1, MAX_PAGES + 1):
-            path = f"/repos/{repo}/actions/workflows/{WORKFLOW}/runs?{query}"
-            if page > 1:
-                path = f"{path}&page={page}"
-            body = get(path)
-            if not isinstance(body, dict):
-                return "false"
-            runs = body.get("workflow_runs")
-            if not isinstance(runs, list):
-                return "false"
-            for run in runs:
-                if not isinstance(run, dict):
-                    continue
-                run_id = _run_id(run.get("id"))
-                if run_id is None or run_id == current_run:
-                    continue
-                if run.get("conclusion") != "success":
-                    continue
-                if not _matches_pr(run, pr_number, head_ref):
-                    continue
-                previous = run
-                break
-            if previous is not None or len(runs) < PER_PAGE:
-                break
-        if previous is None:
-            return "false"
-
-        previous_id = _run_id(previous.get("id"))
-        if previous_id is None:
-            return "false"
-        jobs = get(f"/repos/{repo}/actions/runs/{previous_id}/jobs?per_page={PER_PAGE}")
-        if not _full_ci_succeeded(jobs):
-            return "false"
-
-        previous_sha = _previous_head_sha(previous)
-        if not previous_sha:
-            return "false"
-        previous_tree = _tree_sha(get(f"/repos/{repo}/git/commits/{previous_sha}"))
-        if previous_tree and previous_tree == current_tree:
+        if _pr_tree_passed(get, repo, pr_number, head_ref, current_run, current_tree):
             return "true"
         return "false"
     except Exception:

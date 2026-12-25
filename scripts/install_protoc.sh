@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the pinned protoc release on a Linux x64 runner and add it to
+# Install the pinned protoc release on a Linux x64 or arm64 runner and add it to
 # GITHUB_PATH. Each CI job that builds crates/vc/signer-proto calls this script
 # through .github/actions/install-protoc, so all jobs use one pin.
 #
@@ -11,10 +11,17 @@ set -euo pipefail
 
 PROTOC_VERSION=27.5
 PROTOC_SHA256=33abede6330dd22fb9af47c2d9804ead3d86c82e025b9eef361a9ac2e955ecce
+PROTOC_SHA256_ARM64=9fdb165737b6dc8138473fa6a18e8a9e21a85f567102f3ab20d4e70442eef6db
 
 cache_dir=${PROTOC_CACHE_DIR:?PROTOC_CACHE_DIR is not set}
 install_dir=${PROTOC_INSTALL_DIR:?PROTOC_INSTALL_DIR is not set}
 asset="protoc-${PROTOC_VERSION}-linux-x86_64.zip"
+case "$(uname -m)" in
+  aarch64 | arm64)
+    asset="protoc-${PROTOC_VERSION}-linux-aarch_64.zip"
+    PROTOC_SHA256=$PROTOC_SHA256_ARM64
+    ;;
+esac
 url="https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/${asset}"
 zip="$cache_dir/$asset"
 

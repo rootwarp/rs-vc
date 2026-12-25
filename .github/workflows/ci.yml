@@ -42,7 +42,11 @@ jobs:
   # tree of github.event.pull_request.head.sha, not the merge commit. When that
   # tree equals the tree of the last successful Full CI run of the same pull
   # request, the pipeline skips and "Full CI" reports success. A lookup error
-  # runs the pipeline. A push run does not skip.
+  # runs the pipeline.
+  #
+  # A push to develop skips the same way when the tree of the pushed commit
+  # equals the tree that the merged pull request of that commit passed Full CI
+  # on. A push to main does not skip.
   noop-guard:
     name: No-op rebase guard
     if: "github.event.action != 'labeled' || github.event.label.name == 'full-ci'"
@@ -51,6 +55,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+      # A push to develop lists the pull requests of the pushed commit.
+      pull-requests: read
     outputs:
       skip: ${{ steps.guard.outputs.skip }}
     steps:
@@ -58,13 +64,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Compare the tree with the last successful Full CI run
+      - name: Compare the tree with a tree that passed Full CI
         id: guard
         env:
           CI_EVENT_NAME: ${{ github.event_name }}
           CI_PR_NUMBER: ${{ github.event.pull_request.number }}
           CI_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           CI_PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          CI_PUSH_SHA: ${{ github.sha }}
+          CI_PUSH_REF: ${{ github.ref }}
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/ci_noop_guard.py
 
@@ -913,7 +921,8 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.12.13"
-          checksum: "745765a3b6e360ad76743599ae5c42e9278c7edf8bbff9fc76d05bf2623a04dd"
+          # uv-x86_64-unknown-linux-gnu on an x64 runner, uv-aarch64-unknown-linux-gnu on an arm64 runner.
+          checksum: ${{ runner.arch == 'ARM64' && '2eaa5d94f5db7b3a1a092156b9420459e42ab0217d917fe74a876309cef9b5e9' || '745765a3b6e360ad76743599ae5c42e9278c7edf8bbff9fc76d05bf2623a04dd' }}
 
       - name: Shellcheck
         run: |
@@ -1123,7 +1132,8 @@ jobs:
         with:
           setup_only: true
           version: 1.74.0
-          checksum: 92326d957d613712669fb55f9e4340946a8142a92120e09008459118778273d2 # buf-Linux-x86_64
+          # buf-Linux-x86_64 on an x64 runner, buf-Linux-aarch64 on an arm64 runner.
+          checksum: ${{ runner.arch == 'ARM64' && 'd42b471501a85dbadb40062960492dd81ce5ca4e413f4133d514d3ae3c0af4df' || '92326d957d613712669fb55f9e4340946a8142a92120e09008459118778273d2' }}
 
       - name: buf lint and build
         working-directory: proto
@@ -1586,9 +1596,15 @@ jobs:
           sudo apt-get install -y --no-install-recommends gcc libc6-dev pkg-config libclang-dev curl
           # The apt package is 1.15.2. That CLI cannot run the pinned ethereum-package.
           # 1.22.1 is the CLI of the recorded Gloas runs in testing/kurtosis/README.md.
-          curl -sSfL -o /tmp/kurtosis-cli.tar.gz \
-            https://github.com/kurtosis-tech/kurtosis-cli-release-artifacts/releases/download/1.22.1/kurtosis-cli_1.22.1_linux_amd64.tar.gz
-          echo "d0dc603bafc9faae853e89a7886c4d136c5af2e87661dbc312f1f09c02ea881f  /tmp/kurtosis-cli.tar.gz" | sha256sum -c -
+          # An arm64 runner takes the arm64 CLI. Each archive has its own pinned checksum.
+          kurtosis_arch=amd64
+          kurtosis_sha256=d0dc603bafc9faae853e89a7886c4d136c5af2e87661dbc312f1f09c02ea881f
+          if [ "$(uname -m)" = aarch64 ] || [ "$(uname -m)" = arm64 ]; then
+            kurtosis_arch=arm64
+            kurtosis_sha256=05692f9ef8b00268f0c38f53c48885168f6d8d70c50b6417e0170df9fc63f400
+          fi
+          curl -sSfL -o /tmp/kurtosis-cli.tar.gz "https://github.com/kurtosis-tech/kurtosis-cli-release-artifacts/releases/download/1.22.1/kurtosis-cli_1.22.1_linux_${kurtosis_arch}.tar.gz"
+          echo "${kurtosis_sha256}  /tmp/kurtosis-cli.tar.gz" | sha256sum -c -
           sudo tar -xz -C /usr/local/bin -f /tmp/kurtosis-cli.tar.gz kurtosis
           kurtosis version
           kurtosis engine start
