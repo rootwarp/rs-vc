@@ -35,6 +35,7 @@ pub mod anchor;
 pub mod archive;
 pub mod collector;
 pub mod export_blocks;
+pub mod gossip_replay;
 #[cfg(feature = "replay")]
 pub mod replay;
 
