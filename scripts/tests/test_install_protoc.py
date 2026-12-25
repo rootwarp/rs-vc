@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import platform
 import re
 import stat
 import subprocess
@@ -55,6 +56,7 @@ PROTOC_JOBS = {
 
 _VERSION_RE = re.compile(r"^PROTOC_VERSION=(\d+\.\d+(?:\.\d+)?)$", re.MULTILINE)
 _SHA_RE = re.compile(r"^PROTOC_SHA256=([0-9a-f]{64})$", re.MULTILINE)
+_SHA_ARM64_RE = re.compile(r"^PROTOC_SHA256_ARM64=([0-9a-f]{64})$", re.MULTILINE)
 
 
 def _load(path: Path) -> dict:
@@ -223,7 +225,10 @@ class _Sandbox:
     def __init__(self, root: Path, version: str):
         self.root = root
         self.version = version
-        self.asset = f"protoc-{version}-linux-x86_64.zip"
+        # install_protoc.sh picks the arm64 zip and PROTOC_SHA256_ARM64 on aarch64.
+        arm = platform.machine() in ("aarch64", "arm64")
+        arch = "aarch_64" if arm else "x86_64"
+        self.asset = f"protoc-{version}-linux-{arch}.zip"
         self.cache = root / "cache"
         self.install = root / "install"
         self.github_path = root / "github_path"
@@ -257,6 +262,7 @@ class _Sandbox:
 
     def pin(self, digest: str) -> None:
         text = _SHA_RE.sub(f"PROTOC_SHA256={digest}", SCRIPT.read_text(encoding="utf-8"))
+        text = _SHA_ARM64_RE.sub(f"PROTOC_SHA256_ARM64={digest}", text)
         self.script.write_text(text)
         self.script.chmod(0o755)
 

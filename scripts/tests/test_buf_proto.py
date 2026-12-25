@@ -24,6 +24,7 @@ BASELINE = ROOT / "scripts" / "tests" / "check-proto-baseline-test.sh"
 
 BUF_ACTION = "bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6"
 BUF_SHA256 = "92326d957d613712669fb55f9e4340946a8142a92120e09008459118778273d2"
+BUF_SHA256_ARM64 = "d42b471501a85dbadb40062960492dd81ce5ca4e413f4133d514d3ae3c0af4df"
 BUF_VERSION = "1.74.0"
 
 
@@ -77,7 +78,9 @@ def test_proto_job_pins_buf_and_runs_the_gates() -> None:
     setup = next(step for step in job["steps"] if str(step.get("uses", "")).startswith("bufbuild/buf-action@"))
     assert setup["with"]["setup_only"] is True
     assert setup["with"]["version"] == BUF_VERSION
-    assert setup["with"]["checksum"] == BUF_SHA256
+    assert setup["with"]["checksum"] == (
+        "${{ runner.arch == 'ARM64' && '" + BUF_SHA256_ARM64 + "' || '" + BUF_SHA256 + "' }}"
+    )
     runs = [str(step.get("run", "")).strip() for step in job["steps"]]
     assert "buf lint && buf build" in runs
     assert "bash scripts/buf-breaking.sh refs/remotes/origin/develop" in runs

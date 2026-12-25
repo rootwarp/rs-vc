@@ -33,7 +33,13 @@ def test_the_exit8_job_runs_the_kurtosis_script() -> None:
     runs = [str(step.get("run", "")) for step in job["steps"]]
     assert any("testing/kurtosis/exit8.sh" in run for run in runs)
     assert any("--preserve-env=PATH" in run for run in runs)
-    assert any("kurtosis-cli_1.22.1_linux_amd64.tar.gz" in run for run in runs)
+    assert any("kurtosis-cli_1.22.1_linux_${kurtosis_arch}.tar.gz" in run for run in runs)
+    assert any("kurtosis_arch=amd64" in run for run in runs)
+    assert any("kurtosis_arch=arm64" in run for run in runs)
+    assert any(
+        "05692f9ef8b00268f0c38f53c48885168f6d8d70c50b6417e0170df9fc63f400" in run
+        for run in runs
+    )
     assert any(
         "d0dc603bafc9faae853e89a7886c4d136c5af2e87661dbc312f1f09c02ea881f" in run
         for run in runs
