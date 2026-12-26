@@ -224,6 +224,30 @@ def test_coverage_runs_the_workspace_tests_with_default_features():
     assert steps[-2]["run"] == 'cat coverage-summary.md >> "$GITHUB_STEP_SUMMARY"'
 
 
+def test_coverage_uses_the_pinned_toolchain() -> None:
+    """`RUSTUP_TOOLCHAIN` hides `rust-toolchain.toml`. Coverage must compile with the pin.
+
+    `llvm-tools-preview` must be on that same pin. A component on `stable` is not enough
+    when `stable` is a different release.
+    """
+    doc = _load("coverage.yml")
+    env = doc.get("env") or {}
+    assert "RUSTUP_TOOLCHAIN" not in env, (
+        "coverage.yml must not set RUSTUP_TOOLCHAIN. That name selects a toolchain "
+        "and ignores rust-toolchain.toml."
+    )
+    job = doc["jobs"]["coverage"]
+    job_env = job.get("env") or {}
+    assert "RUSTUP_TOOLCHAIN" not in job_env, (
+        "the coverage job must not set RUSTUP_TOOLCHAIN."
+    )
+    runs = [str(step.get("run", "")) for step in job["steps"]]
+    assert any("rustup component add llvm-tools-preview" in run for run in runs), (
+        "coverage.yml must add llvm-tools-preview to the toolchain that "
+        "rust-toolchain.toml selects."
+    )
+
+
 def test_the_test_job_runs_each_part_of_the_two_groups():
     """The groups have each workspace crate (`test_ci_test_group.py`)."""
     job = _load("ci.yml")["jobs"]["test-all-features"]

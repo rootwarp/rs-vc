@@ -3,8 +3,8 @@
 //! With no version flag, exits 1 when a release input is unpinned. With
 //! `--rustc-version` or `--installed-rustc`, exits 1 when that compiler is not
 //! the channel of `rust-toolchain.toml`. `--installed-rustc` reads
-//! `rustup run stable`, which ignores a `rust-toolchain.toml` in the working
-//! directory, and requires rustfmt and clippy on that stable toolchain.
+//! `rustup run <channel>`, which ignores a `rust-toolchain.toml` in the working
+//! directory, and requires rustfmt and clippy on that pinned toolchain.
 //!
 //! Exit: 0 clean, 1 a finding, 2 usage, 3 the scan or the compiler command failed.
 
@@ -42,7 +42,7 @@ fn main() -> ExitCode {
         return version_exit(&repo, &version, None);
     }
     if installed {
-        let (version, components) = match release_inputs::installed_toolchain() {
+        let (version, components) = match release_inputs::installed_toolchain(&repo) {
             Ok(pair) => pair,
             Err(err) => {
                 eprintln!("ERROR: {err}");
