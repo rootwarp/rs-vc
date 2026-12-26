@@ -7,8 +7,8 @@
 //! headers are skipped, each length-prefixed `RPC` is walked, and its `publish` entries (the
 //! data messages) are counted apart from subscriptions and control.
 
-use super::config::{max_message_size, message_id, GossipConfig, MCACHE_LEN};
-use super::{IgnoreAll, IgnoreAllEvent, WireTransform};
+use super::config::{max_message_size, message_id, GossipConfig, MCACHE_LEN, MESH_N};
+use super::{Captured, Handled, IgnoreAll, IgnoreAllEvent, WireTransform};
 use crate::behaviour::BehaviourEvent;
 use crate::transport::{build_swarm_with_gossip, MuxerBudget, SwarmConfig, TransportMetrics};
 use consensus_types::caps::NetworkCaps;
@@ -21,7 +21,7 @@ use libp2p::core::muxing::{StreamMuxer, StreamMuxerBox, StreamMuxerEvent, Stream
 use libp2p::core::transport::{Boxed, PortUse};
 use libp2p::core::upgrade::{ReadyUpgrade, Version};
 use libp2p::core::Endpoint;
-use libp2p::gossipsub::{self, IdentTopic, MessageAuthenticity, MessageId};
+use libp2p::gossipsub::{self, IdentTopic, MessageAcceptance, MessageAuthenticity, MessageId};
 use libp2p::identity::Keypair;
 use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::swarm::handler::{ConnectionEvent, FullyNegotiatedInbound, FullyNegotiatedOutbound};
@@ -212,6 +212,7 @@ impl Probe {
         let mut gossip_cfg = GossipConfig::new(vec![topic()], caps(), Duration::from_secs(60));
         gossip_cfg.heartbeat_interval = HEARTBEAT;
         gossip_cfg.heartbeat_initial_delay = HEARTBEAT;
+        gossip_cfg.lazy_pull = false;
         let gossip = IgnoreAll::new(&gossip_cfg, &mut registry).unwrap();
         let (req_resp, _) = crate::testkit::control(
             &mut registry,
@@ -920,7 +921,7 @@ impl Scripted {
     }
 
     /// What the centre wrote to this peer.
-    fn traffic(&self) -> Result<Traffic, Unparsed> {
+    pub(super) fn traffic(&self) -> Result<Traffic, Unparsed> {
         let mut total = Traffic::default();
         for stream in self.read.lock().unwrap().iter() {
             total.add(&Traffic::of_rpcs(&stream.lock().unwrap())?);
@@ -1600,6 +1601,193 @@ async fn ihave_gets_no_iwant() {
         1,
         "the pushed marker is counted"
     );
+}
+
+/// The service node: lazy pull on, and a handler that takes each message for a later verdict.
+struct Service {
+    center: Center,
+    registry: Registry,
+}
+
+impl Service {
+    /// The service, running on its own task. The handler takes every message. The swarm task
+    /// reports ACCEPT for each one that the handler took.
+    async fn spawn() -> Self {
+        let mut registry = Registry::default();
+        let transport = TransportMetrics::register(&mut registry);
+        let mut cfg = SwarmConfig::new(MuxerBudget::with_defaults(&transport));
+        cfg.listen_addrs = vec![loopback()];
+        cfg.idle_connection_timeout = WAIT;
+        cfg.connection_timeout = WAIT;
+        // Eight mesh peers and one outsider all dial from 127.0.0.1. The default inbound
+        // cap per IP is 8, so the outsider would be refused.
+        cfg.caps.max_established_incoming_per_ip = 16;
+        cfg.caps.max_established_incoming_per_subnet = 16;
+        let mut gossip_cfg = GossipConfig::new(vec![topic()], caps(), Duration::from_secs(60));
+        gossip_cfg.heartbeat_interval = HEARTBEAT;
+        gossip_cfg.heartbeat_initial_delay = HEARTBEAT;
+        let handler: crate::gossip::Handler = Box::new(|_: Captured| Handled::Later);
+        let gossip = IgnoreAll::new(&gossip_cfg, &mut registry)
+            .unwrap()
+            .with_handler(handler);
+        let (req_resp, _) = crate::testkit::control(
+            &mut registry,
+            crate::testkit::control_config(Some(p2p_wire::testkit::status())),
+        );
+        let mut swarm =
+            build_swarm_with_gossip(Keypair::generate_secp256k1(), &cfg, req_resp, gossip).unwrap();
+        let addr = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = swarm.select_next_some().await {
+                break address;
+            }
+        };
+        let peer = *swarm.local_peer_id();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let (queries_tx, mut queries) = mpsc::unbounded::<Query>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    query = queries.next() => match query {
+                        Some(query) => {
+                            let gossip = swarm.behaviour_mut().gossipsub.as_mut().unwrap();
+                            match query {
+                                Query::Topics(reply) => {
+                                    let _ = reply.send(peer_topics(gossip.gossipsub()));
+                                }
+                                Query::Subscribe(topics, reply) => {
+                                    let _ = reply.send(gossip.subscribe(&topics).unwrap());
+                                }
+                                Query::Mesh(topic, reply) => {
+                                    let hash = super::config::topic_hash(&topic);
+                                    let _ = reply.send(
+                                        gossip.gossipsub().mesh_peers(&hash).copied().collect(),
+                                    );
+                                }
+                            }
+                        }
+                        None => return,
+                    },
+                    event = swarm.select_next_some() => {
+                        if let SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(
+                            IgnoreAllEvent::Handed {
+                                source,
+                                message_id,
+                                ..
+                            },
+                        )) = event
+                        {
+                            let gossip = swarm.behaviour_mut().gossipsub.as_mut().unwrap();
+                            gossip.report(&message_id, &source, MessageAcceptance::Accept);
+                            sink.lock().unwrap().push(Delivered {
+                                id: message_id,
+                                source,
+                                in_cache: None,
+                            });
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            center: Center {
+                peer,
+                addr,
+                delivered: log,
+                queries: queries_tx,
+            },
+            registry,
+        }
+    }
+
+    fn metrics(&self) -> Metrics {
+        Metrics::scrape(&self.registry)
+    }
+}
+
+/// A peer outside the mesh offers a message that no mesh peer has. The node asks for the
+/// message, gets it, and validates it.
+#[tokio::test]
+async fn a_peer_outside_the_mesh_offers_a_message_the_node_gets_and_validates() {
+    let service = Service::spawn().await;
+    let center = &service.center;
+    let topic = topic();
+    let name = topic.to_string();
+
+    let mut neighbours = Vec::new();
+    for _ in 0..MESH_N {
+        let neighbour = Neighbour::spawn().await;
+        neighbour.dial(center.addr.clone()).await;
+        neighbour.wait_for_mesh_with(center.peer).await;
+        neighbours.push(neighbour);
+    }
+    let mesh = eventually_mesh(center, topic, MESH_N).await;
+    for neighbour in &neighbours {
+        assert!(
+            mesh.contains(&neighbour.peer),
+            "mesh peer {} is missing",
+            neighbour.peer
+        );
+    }
+
+    let mut outsider = Scripted::connect(&center.addr).await;
+    outsider.send(&rpc::subscribe(&name)).await;
+    handled_on_mesh(center, &neighbours[0], "after-subscribe").await;
+    let mesh = center.mesh(topic).await;
+    assert!(
+        !mesh.contains(&outsider.peer),
+        "the offering peer is in the mesh: {mesh:?}"
+    );
+
+    let accepted_before = service.metrics().sum("accepted_messages_per_topic");
+    let ssz = payload("lazy", 0, 200);
+    let id = id_of(&ssz);
+    outsider.send(&rpc::ihave(&name, [id.0.as_slice()])).await;
+    eventually("an IWANT for the offered id", || {
+        let t = outsider.traffic().ok()?;
+        (t.iwant_ids >= 1).then_some(t)
+    })
+    .await;
+    outsider
+        .send(&rpc::publish(&name, [&compressed(&ssz)[..]]))
+        .await;
+    eventually("the offered message", || center.has(&id).then_some(())).await;
+    let delivered = center.delivered();
+    assert!(
+        delivered
+            .iter()
+            .any(|d| d.id == id && d.source == outsider.peer),
+        "the node did not get the message from the offering peer: {delivered:?}"
+    );
+    let accepted_after = service.metrics().sum("accepted_messages_per_topic");
+    assert_eq!(
+        accepted_after,
+        accepted_before + 1,
+        "the node did not validate the offered message"
+    );
+}
+
+/// Waits until the centre mesh of `topic` holds `n` peers.
+async fn eventually_mesh(center: &Center, topic: GossipTopic, n: usize) -> Vec<PeerId> {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let mesh = center.mesh(topic).await;
+        if mesh.len() == n {
+            return mesh;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "mesh of {topic:?} has {} peers, want {n}: {mesh:?}",
+            mesh.len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Publishes a marker from a mesh neighbour and waits until the centre delivered it.
+async fn handled_on_mesh(center: &Center, neighbour: &Neighbour, tag: &str) {
+    let id = neighbour.publish(payload(tag, 0, 100)).await;
+    eventually(&format!("marker {tag}"), || center.has(&id).then_some(())).await;
 }
 
 /// A neighbour's dial that fails ends the test with the dial's own error, before any mesh wait.

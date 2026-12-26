@@ -242,6 +242,8 @@ pub fn serving_swarm_in<E: EthSpec>(
             gossip_cfg.scoring.params.ip_colocation_factor_threshold =
                 (scoring::max_peers_per_ip(mode) + cfg.bypass.len()) as f64;
             control.set_score_params(&gossip_cfg.scoring.params);
+            // `devnet-probe` has no handler: it forwards nothing and keeps lazy pull off.
+            gossip_cfg.lazy_pull = gossip.handler.is_some();
             let mut ignore_all =
                 IgnoreAll::new(&gossip_cfg, registry).map_err(|e| format!("gossipsub: {e}"))?;
             if let Some(handler) = gossip.handler {

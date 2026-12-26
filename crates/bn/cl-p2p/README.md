@@ -509,8 +509,14 @@ What this crate bounds in gossipsub:
   of topics and peers.
 - **Payloads**: compressed data at most `max_compressed_len(MAX_PAYLOAD_SIZE)`, decompressed
   data at most the topic's SSZ cap at its fork digest, RPCs at most `max_message_size()`.
-- **IHAVE**: ignored (`max_ihave_messages_heartbeat` 0), so a node gets only what its mesh pushes. #1955
-  decides on lazy pull for the service.
+- **IHAVE and IWANT**: the service accepts 10 IHAVE messages from one peer in one heartbeat.
+  It lists at most 14 ids in one outbound IHAVE, and it requests at most 14 ids from one peer
+  in one heartbeat. It waits 3 s for a message that it requested with IWANT. An inbound IHAVE
+  can list more ids. Its size is at most `MAX_CONTROL_MESSAGE_SIZE`. Ten such messages of one
+  peer fit the muxer budget of that connection (32 MiB). Live promises of a full swarm stay
+  inside 8 MiB, a row of the memory table. A message that a peer then sends follows the gossip
+  caps of this node: `max_message_size()`, the rate caps, and the gossip lanes. `devnet-probe`
+  still ignores IHAVE (`max_ihave_messages_heartbeat` 0).
 
 - **Score state**: gossipsub keeps the score of a peer that left for one epoch (384 s on Mainnet,
   `retain_score`) if it is 0 or less. The application scores are of at most 1,024 peers. The
@@ -703,7 +709,8 @@ rejects the message as `ValidationError::TransformFailed` and returns. What foll
   or announced. It counts in `invalid_messages_per_topic`.
 
 No peer sees the difference on the wire, because we send no id of such a message: an honest client
-does not forward it, and we do not ask for messages (IHAVE is ignored). An id of the
+does not forward it. The service can ask for a message that a peer offers with IHAVE.
+`devnet-probe` does not ask. An id of the
 `MESSAGE_DOMAIN_INVALID_SNAPPY` domain in an IHAVE or IDONTWANT is an unknown id to us.
 `p2p_wire::gossip::message_id::compute_message_id` has the full rule; the node does not
 call it for gossip. `peers::scoring::tests::invalid_snappy_penalised` and
