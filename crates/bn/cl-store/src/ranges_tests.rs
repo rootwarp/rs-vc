@@ -184,7 +184,7 @@ fn a_slot_below_the_index_floor_is_unavailable() {
 
 /// D3a: a parent walk's `finalized` is a point lookup in the index, at any depth: a
 /// canonical block 99,998 slots below the finalized slot reads `true`, its sibling at the same
-/// slot `false` (and so do the blocks below it), each after a few looks at the clock (no walk).
+/// slot `false` (the block that both build on is `true`), each after a few looks at the clock (no walk).
 /// A block below the index's floor reads `false`: not proven, never a false `true`.
 #[test]
 fn blocks_by_head_deep_canonical_and_sibling() {
@@ -214,7 +214,7 @@ fn blocks_by_head_deep_canonical_and_sibling() {
     let (read, canonical_looks) = walk(blocks[2].1);
     assert_eq!(read, [(3, true), (2, true), (1, true)]);
     let (read, sibling_looks) = walk(sibling[0].1);
-    assert_eq!(read, [(2, false), (1, false)], "off the finalized chain");
+    assert_eq!(read, [(2, false), (1, true)], "the sibling alone is off it");
     assert!(
         canonical_looks <= 7 && sibling_looks <= 7,
         "{canonical_looks}, {sibling_looks} looks: no walk to the finalized block"
@@ -239,19 +239,61 @@ fn blocks_by_head_deep_canonical_and_sibling() {
     assert_eq!(
         read,
         [(3, true), (2, true), (1, true)],
-        "decided once, at 3"
+        "proven at 3, so for its ancestors"
     );
 }
 
+/// #1636: a walk that starts on a fork below the finalized slot reads `false` on the fork and
+/// `true` from the block where the fork leaves the finalized chain, as `GetBlock` by root does. A
+/// shared ancestor below the index's floor is not proven, so it stays `false`.
+#[test]
+fn a_fork_that_rejoins_the_finalized_chain_reads_finalized_from_there() {
+    let store = Store::new();
+    let main = chain([0; 32], &[1, 2, 3, 8], 0);
+    let fork = chain(main[1].1, &[4, 5], 7);
+    let all: Vec<_> = fork.iter().chain(&main).cloned().collect();
+    import(&store, &all);
+    let reader = Arc::new(store.reader());
+    let walk = || -> Vec<(u64, bool)> {
+        ParentWalk::new(Arc::clone(&reader), fork[1].1, 8, deadline())
+            .map(|read| read.unwrap().value)
+            .inspect(|block| {
+                let by_root = reader.block(BlockRef::Root(block.root), &deadline());
+                assert_eq!(by_root.unwrap().value, *block);
+            })
+            .map(|block| (block.slot, block.finalized))
+            .collect()
+    };
+    assert_eq!(walk(), [(5, false), (4, false), (2, true), (1, true)]);
+
+    index_from(&store, 3);
+    let below = [(5, false), (4, false), (2, false), (1, false)];
+    assert_eq!(walk(), below, "the shared blocks are below the floor");
+}
+
+/// #1636: a walk of no block still reads the stamp, so a store with none refuses it.
+#[test]
+fn a_walk_of_no_block_reads_the_stamp() {
+    let store = Store::new();
+    let walk = |root| {
+        let reader = Arc::new(store.reader());
+        ParentWalk::new(reader, root, 0, deadline()).collect::<Vec<_>>()
+    };
+    assert_eq!(walk([1; 32]), [Err(ReadError::Unavailable)]);
+    let blocks = chain([0; 32], &[1, 2], 0);
+    import(&store, &blocks);
+    assert_eq!(walk(blocks[1].1), []);
+}
+
 /// `GetBlocksByRoot`'s read: in one transaction under one stamp (head 14, finalized 11), a
-/// point lookup per root, in request order. A finalized root is served as stored, the
+/// point lookup per root, in request order. A finalized root names its block as stored, the
 /// finalized slot's own included; a root not stored is missing; a block above the finalized
 /// slot is held but not served, the head's and a fork's alike; a fork block at or below the
 /// finalized slot is missing, never served, and so is a finalized block below the index's
 /// floor (not proven). A read past its deadline serves nothing.
 #[test]
 fn blocks_by_root_finalized_only() {
-    use crate::ranges::AtRoot;
+    use crate::ranges::{AtRoot, FinalizedRow};
     let store = Store::new();
     let main = chain([0; 32], &[10, 11, 12, 14], 0);
     let fork = chain(main[0].1, &[11, 13], 9);
@@ -267,12 +309,13 @@ fn blocks_by_root_finalized_only() {
     let read = reader.blocks_by_root(&roots, &deadline()).unwrap();
     assert_eq!(read.stamp, stamp(4, head, (11, main[1].1)));
     let served = |b: &(u64, Root, Vec<u8>)| {
-        AtRoot::Finalized(crate::reader::Block {
+        let row = FinalizedRow {
             slot: b.0,
             root: b.1,
-            ssz: b.2.clone(),
-            finalized: true,
-        })
+        };
+        let block = reader.finalized_block(row, &deadline()).unwrap();
+        assert_eq!((block.slot, &block.ssz), (b.0, &b.2));
+        AtRoot::Finalized(row)
     };
     assert_eq!(
         read.value,

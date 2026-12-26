@@ -76,13 +76,10 @@ impl Deadline {
         Self { at, clock }
     }
 
-    /// A new deadline of `timeout` on this clock, measured from now.
-    ///
-    /// The open of a validator list uses the call deadline. Emitting the list uses a fresh
-    /// one, so a Hoodi-sized stream is not cut by the 2 s the decode was given.
+    /// No deadline: [`Self::within`] gives one on `clock`.
     #[must_use]
-    pub(crate) fn restart(&self, timeout: Duration) -> Self {
-        Self::after(Arc::clone(&self.clock), timeout)
+    pub(crate) fn never(clock: Clock) -> Self {
+        Self { at: None, clock }
     }
 
     /// This deadline, or `timeout` from now on its clock if that is sooner.
@@ -532,14 +529,14 @@ impl Snapshot<'_> {
 /// step reads one block in a short transaction of its own, under the walk's deadline (and, with
 /// a step timeout, within it of the step's start), whatever the stamp is by then. The walk ends
 /// after `count` blocks, at a parent that is not stored, after slot 0, or at once for an
-/// unknown root; it fuses after an error.
+/// unknown root; it fuses after an error. A walk of no block reads the stamp alone, so without one
+/// it fails as any other does.
 ///
-/// A block's `finalized` is decided once, at the first block at or below the stamp's finalized
-/// slot (whether it is on the stamp's chain, read in that block's transaction), and holds for
-/// every block below it: a walk that reaches that slot on a fork reads its blocks below as not
-/// finalized, never the other way. Deciding it is a point lookup in the finalized slot index,
-/// at any depth; a first block below the index's floor reads `false`, not proven, never a false
-/// `true`, and so do the blocks below it.
+/// A block's `finalized` is a point lookup in the finalized slot index, at any depth, in that
+/// block's transaction. The first `true` holds for every block below it, as the ancestors of a
+/// finalized block are finalized. A `false` does not: a walk that starts on a fork below the
+/// finalized slot reads `false` until it joins the finalized chain. A walk that comes to the
+/// index's floor without a `true` reads `false` from there on: not proven, never a false `true`.
 pub struct ParentWalk {
     reader: Arc<Reader>,
     deadline: Deadline,
@@ -554,7 +551,8 @@ pub struct ParentWalk {
     stamp: Option<Stamp>,
     /// The last block's slot: each parent's is lower.
     above: Option<u64>,
-    finalized: Option<bool>,
+    /// A block of the walk was finalized: so is each one below it.
+    finalized: bool,
 }
 
 impl ParentWalk {
@@ -569,7 +567,7 @@ impl ParentWalk {
             left: count,
             stamp: None,
             above: None,
-            finalized: None,
+            finalized: false,
         }
     }
 
@@ -595,25 +593,26 @@ impl ParentWalk {
         &self.reader
     }
 
+    /// The deadline of the read transaction of a step that starts now.
+    fn step_deadline(&mut self) -> Deadline {
+        match (self.first.take(), self.step) {
+            (Some(first), _) => first,
+            (None, Some(timeout)) => self.deadline.within(timeout),
+            (None, None) => self.deadline.clone(),
+        }
+    }
+
     /// The block at `root`, if stored, and where the walk goes on.
     fn step(&mut self, root: Root) -> Result<Option<Stamped<Block>>, ReadError> {
-        let decided = self.finalized.is_some();
+        let proven = self.finalized;
         let read = |snap: &Snapshot<'_>, stamp: &Stamp| {
             let Some(Stored { slot, parent, ssz }) = snap.stored(&root)? else {
                 return Ok(None);
             };
-            let finalized = if decided || slot > stamp.finalized_slot {
-                None
-            } else {
-                Some(snap.finalized(stamp, slot, root)?)
-            };
+            let finalized = proven || snap.finalized(stamp, slot, root)?;
             Ok(Some((slot, parent, ssz.into_owned(), finalized)))
         };
-        let deadline = match (self.first.take(), self.step) {
-            (Some(first), _) => first,
-            (None, Some(timeout)) => self.deadline.within(timeout),
-            (None, None) => self.deadline.clone(),
-        };
+        let deadline = self.step_deadline();
         let Stamped { stamp, value } = match self.stamp {
             None => self.reader.read(&deadline, read)?,
             Some(stamp) => Stamped {
@@ -628,11 +627,10 @@ impl ParentWalk {
         if self.above.is_some_and(|above| slot >= above) {
             return Err(ReadError::Internal);
         }
-        self.finalized = self.finalized.or(finalized);
+        self.finalized = finalized;
         self.above = Some(slot);
         self.left -= 1;
         self.next = (slot > 0).then_some(parent);
-        let finalized = self.finalized == Some(true);
         Ok(Some(Stamped {
             stamp,
             value: Block {
@@ -651,7 +649,11 @@ impl Iterator for ParentWalk {
     fn next(&mut self) -> Option<Self::Item> {
         let root = self.next.take()?;
         if self.left == 0 {
-            return None;
+            if self.stamp.is_some() {
+                return None;
+            }
+            let deadline = self.step_deadline();
+            return self.reader.head(&deadline).err().map(Err);
         }
         self.step(root).transpose()
     }

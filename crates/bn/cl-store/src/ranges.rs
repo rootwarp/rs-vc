@@ -14,7 +14,7 @@
 //!
 //! By root ([`Reader::blocks_by_root`], `GetBlocksByRoot`): a point lookup per root in
 //! `block_index` and one in the index, in one read transaction; only a finalized block is
-//! served.
+//! served, and it is read as a block of a range is.
 
 use std::{collections::BTreeSet, ops::ControlFlow};
 
@@ -46,7 +46,7 @@ pub struct FinalizedColumn {
 }
 
 /// Where the finalized slot index has a block of the stamp's finalized chain
-/// ([`Reader::finalized_rows`]).
+/// ([`Reader::finalized_rows`], [`Reader::blocks_by_root`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FinalizedRow {
     pub(crate) slot: u64,
@@ -54,10 +54,10 @@ pub struct FinalizedRow {
 }
 
 /// What the store holds at one requested root ([`Reader::blocks_by_root`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtRoot {
-    /// The block, finalized by the stamp.
-    Finalized(Block),
+    /// A block that the stamp finalizes. [`Reader::finalized_block`] reads it.
+    Finalized(FinalizedRow),
     /// A block above the stamp's finalized slot: not served.
     Unfinalized,
     /// No block, or one off the finalized chain at or below the finalized slot.
@@ -119,7 +119,7 @@ impl Reader {
 
     /// What the stamp's snapshot holds at each of `roots`, in order: a block at or below the
     /// stamp's finalized slot is served only if it is the index's block at its slot (below the
-    /// index's floor: not proven, [`AtRoot::Missing`]).
+    /// index's floor: not proven, [`AtRoot::Missing`]). No block is copied.
     ///
     /// # Errors
     ///
@@ -143,11 +143,9 @@ impl Reader {
                     if !snap.finalized(stamp, stored.slot, *root)? {
                         return Ok(AtRoot::Missing);
                     }
-                    Ok(AtRoot::Finalized(Block {
+                    Ok(AtRoot::Finalized(FinalizedRow {
                         slot: stored.slot,
                         root: *root,
-                        ssz: stored.ssz.into_owned(),
-                        finalized: true,
                     }))
                 })
                 .collect()

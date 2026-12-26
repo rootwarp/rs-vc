@@ -37,6 +37,7 @@ use crate::service::{Discovery, ServiceError};
 use crate::subnet_query::{Finder, SlotClock, SubnetQuery, Wanted, MAX_REQUEST_TIME, MAX_TARGET};
 use consensus_types::das::{CUSTODY_REQUIREMENT, NUMBER_OF_CUSTODY_GROUPS};
 use ethswarm_proto::discv5 as pb;
+use ipc::deadline::grpc_timeout;
 use ipc::frame::OutFrame;
 use ipc::hello::stream_hello;
 use ipc::stub::StubStream;
@@ -295,26 +296,6 @@ fn stopping() -> Status {
 fn deadline(metadata: &MetadataMap) -> Instant {
     let timeout = grpc_timeout(metadata).unwrap_or(MAX_REQUEST_TIME);
     Instant::now() + timeout.min(MAX_REQUEST_TIME)
-}
-
-/// The `grpc-timeout` of a call (gRPC over HTTP/2: 1 to 8 digits, then `H`, `M`, `S`, `m`, `u` or
-/// `n`); none without one or for one that does not parse, as tonic's server reads it.
-fn grpc_timeout(metadata: &MetadataMap) -> Option<Duration> {
-    let text = metadata.get("grpc-timeout")?.to_str().ok()?;
-    let (digits, unit) = text.split_at(text.len().checked_sub(1)?);
-    if !(1..=8).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let n: u64 = digits.parse().ok()?;
-    match unit {
-        "H" => Some(Duration::from_secs(n * 3600)),
-        "M" => Some(Duration::from_secs(n * 60)),
-        "S" => Some(Duration::from_secs(n)),
-        "m" => Some(Duration::from_millis(n)),
-        "u" => Some(Duration::from_micros(n)),
-        "n" => Some(Duration::from_nanos(n)),
-        _ => None,
-    }
 }
 
 /// The subnets of an `UpdateEnr` request, and its custody group count if it has one (see the module

@@ -18,6 +18,8 @@
 //! delivered with the fence of its own request (`Fence::new(tag, 0, hash)`) when the RPC
 //! returns. A call still running when the connection is replaced has already failed as IGNORE,
 //! and its result is dropped as late.
+//!
+//! On the server's side, [`grpc_timeout`] reads how long a caller waits for its call.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,10 +29,32 @@ use std::time::Duration;
 use ethswarm_proto::common::Verdict;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
+use tonic::metadata::MetadataMap;
 
 use crate::error::ContractError;
 use crate::fence::{Fence, FenceError, FencedResult, ItemHash, Outstanding, RequestTag};
 use crate::hello::Generation;
+
+/// The `grpc-timeout` of a call (gRPC over HTTP/2: 1 to 8 digits, then `H`, `M`, `S`, `m`, `u` or
+/// `n`); none without one or for one that does not parse, as tonic's server reads it.
+#[must_use]
+pub fn grpc_timeout(metadata: &MetadataMap) -> Option<Duration> {
+    let text = metadata.get("grpc-timeout")?.to_str().ok()?;
+    let (digits, unit) = text.split_at(text.len().checked_sub(1)?);
+    if !(1..=8).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u64 = digits.parse().ok()?;
+    match unit {
+        "H" => Some(Duration::from_secs(n * 3600)),
+        "M" => Some(Duration::from_secs(n * 60)),
+        "S" => Some(Duration::from_secs(n)),
+        "m" => Some(Duration::from_millis(n)),
+        "u" => Some(Duration::from_micros(n)),
+        "n" => Some(Duration::from_nanos(n)),
+        _ => None,
+    }
+}
 
 /// Why a call ended without a result. Both are IGNORE, never ACCEPT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -362,6 +386,41 @@ mod tests {
         let ((), pending) = c.start(|_| ((), vec![item_hash(b"item")])).unwrap();
         let fence = Fence::new(pending.tag(), 0, item_hash(b"item"));
         (pending, fence)
+    }
+
+    /// The `grpc-timeout` is 1 to 8 digits and a unit, as tonic's server reads it; none without
+    /// one or for one that does not parse.
+    #[test]
+    fn the_grpc_timeout_is_parsed_as_tonic_does() {
+        let mut request = tonic::Request::new(());
+        assert_eq!(grpc_timeout(request.metadata()), None);
+        request.set_timeout(Duration::from_millis(1500));
+        assert_eq!(
+            grpc_timeout(request.metadata()),
+            Some(Duration::from_millis(1500))
+        );
+        let secs = Duration::from_secs;
+        for (value, want) in [
+            ("2H", Some(secs(7200))),
+            ("3M", Some(secs(180))),
+            ("4S", Some(secs(4))),
+            ("5m", Some(Duration::from_millis(5))),
+            ("6u", Some(Duration::from_micros(6))),
+            ("7n", Some(Duration::from_nanos(7))),
+            ("99999999H", Some(secs(99_999_999 * 3600))),
+            ("123456789S", None),
+            ("", None),
+            ("S", None),
+            ("5", None),
+            ("5x", None),
+            ("+5S", None),
+            ("-5S", None),
+            ("5 S", None),
+        ] {
+            let metadata = request.metadata_mut();
+            metadata.insert("grpc-timeout", value.parse().unwrap());
+            assert_eq!(grpc_timeout(metadata), want, "{value:?}");
+        }
     }
 
     #[tokio::test]
