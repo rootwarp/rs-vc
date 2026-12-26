@@ -2863,6 +2863,26 @@ mod tests {
         assert!(matches!(writer.reader().cgc(), Err(Error::Corrupt { table: META_TABLE })));
     }
 
+    /// The `store_values` fuzz crash of #1615: 2 was read as true, which is stored as 1.
+    #[test]
+    fn a_configured_supernode_flag_over_1_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+        writer.set_custody(&custody(128, 10, 7)).unwrap();
+        for value in [2, u64::MAX] {
+            writer
+                .write_txn(Priority::Import, |txn| {
+                    let meta = txn.open_table(Some(META_TABLE))?;
+                    let value = value.to_be_bytes();
+                    txn.put(&meta, CONFIGURED_SUPERNODE_KEY, value, WriteFlags::UPSERT)?;
+                    Ok(Commit::Yes(()))
+                })
+                .unwrap();
+            let read = writer.reader().custody();
+            assert!(matches!(read, Err(Error::Corrupt { table: META_TABLE })), "{value}: {read:?}");
+        }
+    }
+
     #[test]
     fn finality_prune_deletes_at_most_sixteen_rows_per_transaction() {
         let dir = tempfile::tempdir().unwrap();

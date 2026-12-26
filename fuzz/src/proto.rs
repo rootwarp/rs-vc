@@ -64,6 +64,7 @@ use prost_types::{DescriptorProto, FileDescriptorProto, FileDescriptorSet};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::rc::Rc;
 use std::time::Duration;
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::task::yield_now;
@@ -243,13 +244,13 @@ impl Server {
     }
 }
 
-// One server of each package for each thread. It lives as long as the process: libFuzzer ends it
-// without a destructor, so none may be needed.
+// One server of each package for each thread, which owns it: at the end of a run, `exit` drops the
+// thread-locals before LeakSanitizer looks. A crash ends the process without a destructor.
 thread_local! {
-    static SERVERS: RefCell<BTreeMap<&'static str, &'static Server>> = const { RefCell::new(BTreeMap::new()) };
+    static SERVERS: RefCell<BTreeMap<&'static str, Rc<Server>>> = const { RefCell::new(BTreeMap::new()) };
 }
 
-fn server(target: &str) -> &'static Server {
+fn server(target: &str) -> Rc<Server> {
     let package = package(target);
     let start = || {
         let started = match target {
@@ -262,9 +263,9 @@ fn server(target: &str) -> &'static Server {
             "proto_verify_request" => servers::verify(),
             _ => servers::api(),
         };
-        &*Box::leak(Box::new(Server::new(package, started)))
+        Rc::new(Server::new(package, started))
     };
-    SERVERS.with_borrow_mut(|servers| *servers.entry(package).or_insert_with(start))
+    SERVERS.with_borrow_mut(|servers| servers.entry(package).or_insert_with(start).clone())
 }
 
 fn runtime() -> Runtime {
@@ -315,7 +316,7 @@ fn frame(message: &[u8]) -> Kind {
 
 /// A `proto_<svc>_request` target: see the module docs. `None` for an input with no RPC or no flags.
 pub fn proto_request(target: &str, data: &[u8]) -> Option<ProtoAnswer> {
-    request(server(target), data)
+    request(&server(target), data)
 }
 
 fn request(server: &Server, data: &[u8]) -> Option<ProtoAnswer> {
@@ -661,5 +662,17 @@ mod tests {
         let answer = request(&server, &columns.expect("the seed").bytes).expect("an answer");
         assert_eq!(answer.code, Some(Code::Ok), "{answer:?}");
         assert_eq!(answer.bodies().len(), servers::COLUMNS.len());
+    }
+
+    /// The leak of #1566: `exit` drops the thread-locals before the last check of LeakSanitizer, so a
+    /// server that they only point to has no owner then.
+    #[test]
+    fn a_server_is_dropped_with_its_thread() {
+        for target in proto_targets() {
+            let start = move || server(target).runtime.borrow().handle().clone();
+            let runtime = std::thread::spawn(start).join().expect("the server starts");
+            // A runtime that is dropped cancels a new task at once. A leaked one keeps it.
+            assert!(runtime.spawn(async {}).is_finished(), "{target}");
+        }
     }
 }

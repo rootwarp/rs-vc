@@ -46,6 +46,7 @@ pub const STORE_CASES: &[StoreCase] = &[
     ("budget-15-bytes", "meta", 0, Some(5), &[0; 15], false),
     ("budget-full", "meta", 0, Some(9), &[0xff; 16], true),
     ("cgc-7-bytes", "meta", 0, Some(11), &[0; 7], false),
+    ("configured-supernode-2", "meta", 0, Some(16), b"\0\0\0\0\0\0\0\x02", false),
     ("custody-columns-9-bytes", "meta", 0, Some(22), &[0; 9], false),
     ("custody-columns-129", "meta", 0, Some(22), &[0; 1032], false),
     ("link-unknown-kind", "column_links", PATCH, Some(1), b"\0\0\x05", false),
