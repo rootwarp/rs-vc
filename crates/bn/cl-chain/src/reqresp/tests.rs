@@ -2515,3 +2515,73 @@ fn the_earliest_servable_slot_is_the_highest_bound() {
         Some(61)
     );
 }
+
+/// Held Fulu columns are served from a Fulu `start_slot`. A range below the floor is refused.
+#[test]
+fn a_fulu_range_is_served_from_a_fulu_start_slot() {
+    use cl_chain_columns::Column;
+    use p2p_wire::testkit::fulu_sidecar;
+    use ssz::Encode;
+
+    let (_dir, writer) = store();
+    let start = 4u64;
+    let mut link = BlockLink::Start;
+    let mut stored = Vec::new();
+    for slot in start..start + 3 {
+        let sidecar = fulu_sidecar::<consensus_types::Minimal>(slot, CUSTODY[0]);
+        let bytes = sidecar.as_ssz_bytes();
+        writer
+            .write_block_columns(
+                slot,
+                &root(slot),
+                link,
+                &[Column {
+                    index: CUSTODY[0],
+                    ssz: &bytes,
+                }],
+            )
+            .unwrap();
+        stored.push(bytes);
+        link = BlockLink::Parent(root(slot));
+    }
+    writer
+        .finalize_held(
+            start + 2,
+            &HashSet::from([root(start), root(start + 1), root(start + 2)]),
+            start,
+            start,
+        )
+        .unwrap();
+    let writer = Arc::new(writer);
+    open_custody(&writer, start);
+    writer.note_backfill_floor().unwrap();
+    let server = ColumnServer::new(
+        Arc::clone(&writer) as Arc<dyn ColumnStore>,
+        U256::MAX,
+        Arc::new(Fixed),
+        ServeBudget::default(),
+    )
+    .following(following_every_block());
+    assert_eq!(
+        server.earliest_available_slot(),
+        Some(start),
+        "the serving floor is the first held Fulu slot"
+    );
+    let served = server
+        .by_range(start, 3, &[CUSTODY[0]], None)
+        .expect("a Fulu range from the serving floor is served");
+    assert_eq!(
+        served.iter().map(|column| column.slot).collect::<Vec<_>>(),
+        [start, start + 1, start + 2],
+        "each held Fulu slot is served"
+    );
+    assert_eq!(
+        served[0].ssz, stored[0],
+        "the stored Fulu sidecar is served"
+    );
+    let refused = server.by_range(start - 1, 1, &[CUSTODY[0]], None);
+    assert!(
+        refused.is_err(),
+        "a range below the Fulu serving floor is refused: {refused:?}"
+    );
+}

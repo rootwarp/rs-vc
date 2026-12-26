@@ -175,6 +175,18 @@ impl Stream {
         }
     }
 
+    fn wire_ssz(&mut self, slot: u64, ssz: Vec<u8>) -> Envelope {
+        self.seq += 1;
+        Envelope {
+            fork_digest: self.link.fork_digest_at_slot(slot).unwrap().to_vec(),
+            slot,
+            ssz,
+            payload_type: PayloadType::DataColumnSidecar as i32,
+            seq: self.seq,
+            ..Default::default()
+        }
+    }
+
     async fn import_columns(
         &mut self,
         columns: Vec<DataColumnSidecar<Minimal>>,
@@ -183,6 +195,18 @@ impl Stream {
             .iter()
             .map(|column| self.wire_column(column))
             .collect();
+        self.import_wires(data_columns).await
+    }
+
+    async fn import_ssz(&mut self, columns: Vec<(u64, Vec<u8>)>) -> pb::ImportBatchResponseBody {
+        let data_columns = columns
+            .into_iter()
+            .map(|(slot, ssz)| self.wire_ssz(slot, ssz))
+            .collect();
+        self.import_wires(data_columns).await
+    }
+
+    async fn import_wires(&mut self, data_columns: Vec<Envelope>) -> pb::ImportBatchResponseBody {
         let body = pb::ImportBatchRequestBody {
             batch_id: vec![7; 32],
             data_columns,
@@ -375,9 +399,10 @@ async fn a_column_links_past_a_blobless_parent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fulu_ancestor_ends_the_link_walk() {
+async fn a_fulu_blob_ancestor_is_the_pending_parent() {
     let (mut block, config, core) = blob_block();
-    let fulu = p2p_wire::testkit::fulu_block::<Minimal>(0);
+    let mut fulu = p2p_wire::testkit::fulu_block::<Minimal>(0);
+    fulu.message.body.blob_kzg_commitments = vec![COMMITMENT].try_into().unwrap();
     let fulu_root = fulu.message.tree_hash_root();
     block.message.parent_root = fulu_root;
     let dir = tempfile::tempdir().unwrap();
@@ -419,8 +444,8 @@ async fn a_fulu_ancestor_ends_the_link_walk() {
         .unwrap();
     assert_eq!(
         link,
-        Some(cl_chain_columns::BlockLink::Gap),
-        "the walk stops at the block before Gloas"
+        Some(cl_chain_columns::BlockLink::Pending(fulu_root.0, 0)),
+        "a Fulu blob ancestor is the pending parent of the Gloas column"
     );
 }
 
@@ -635,5 +660,293 @@ async fn a_pruned_prefix_does_not_pin_the_serving_floor() {
         columns.reader().backfill_from().unwrap(),
         Some(kept),
         "earliest_available_slot can move to the retained slot"
+    );
+}
+
+fn fulu_schedule() -> ForkSchedule {
+    ForkSchedule::new(
+        ScheduledFork {
+            version: [6, 0, 0, 1],
+            epoch: 0,
+        },
+        ScheduledFork {
+            version: [7, 0, 0, 1],
+            epoch: FAR_FUTURE_EPOCH,
+        },
+    )
+    .unwrap()
+}
+
+/// A minimal config whose slots are all Fulu.
+fn fulu_config() -> ChainConfig {
+    const YAML: &str = "PRESET_BASE: 'minimal'\nCONFIG_NAME: 'replay-minimal'\nGENESIS_FORK_VERSION: 0x00000001\nCAPELLA_FORK_VERSION: 0x03000001\nELECTRA_FORK_EPOCH: 0\nFULU_FORK_VERSION: 0x06000001\nFULU_FORK_EPOCH: 0\nGLOAS_FORK_VERSION: 0x07000001\nGLOAS_FORK_EPOCH: 18446744073709551615\nSLOT_DURATION_MS: 6000\nMAX_PAYLOAD_SIZE: 10485760\nMAX_BLOBS_PER_BLOCK_ELECTRA: 9\n";
+    ChainConfig::from_devnet_yaml(YAML.as_bytes()).expect("the Fulu test config loads")
+}
+
+fn fulu_blob_block(slot: u64, parent: Root) -> consensus_types::fulu::SignedBeaconBlock<Minimal> {
+    let mut block = p2p_wire::testkit::fulu_block::<Minimal>(slot);
+    block.message.parent_root = parent;
+    block.message.body.blob_kzg_commitments = vec![COMMITMENT].try_into().unwrap();
+    block
+}
+
+fn fulu_column(
+    block: &consensus_types::fulu::SignedBeaconBlock<Minimal>,
+    proof: u8,
+) -> consensus_types::fulu::DataColumnSidecar<Minimal> {
+    consensus_types::fulu::DataColumnSidecar {
+        index: COLUMN,
+        column: vec![vec![0; 2048].try_into().unwrap()].try_into().unwrap(),
+        kzg_commitments: vec![COMMITMENT].try_into().unwrap(),
+        kzg_proofs: vec![[proof; 48]].try_into().unwrap(),
+        signed_block_header: consensus_types::common::SignedBeaconBlockHeader {
+            message: consensus_types::common::BeaconBlockHeader {
+                slot: block.message.slot,
+                proposer_index: block.message.proposer_index,
+                parent_root: block.message.parent_root,
+                state_root: block.message.state_root,
+                body_root: block.message.body.tree_hash_root(),
+            },
+            signature: block.signature,
+        },
+        kzg_commitments_inclusion_proof: consensus_types::fulu::kzg_commitments_inclusion_proof(
+            &block.message.body,
+        ),
+    }
+}
+
+fn open_fulu_chain(
+    dir: &Path,
+    blocks: &[consensus_types::fulu::SignedBeaconBlock<Minimal>],
+) -> (Arc<WriterEnv>, Arc<ColumnWriter>) {
+    let env = Arc::new(
+        open_writer(
+            &dir.join("env"),
+            WriterOptions {
+                max_size: MIN_MAX_SIZE,
+            },
+        )
+        .unwrap(),
+    );
+    let txn = txn::begin(&env).unwrap();
+    let mut top = None;
+    for block in blocks {
+        top = Some(
+            store_schema::blocks::put::<Minimal>(&txn, &fulu_schedule(), &block.as_ssz_bytes())
+                .unwrap(),
+        );
+    }
+    let (slot, root) = top.unwrap();
+    txn::commit(
+        txn,
+        Update::New(Stamp {
+            head_seq: 1,
+            head_root: root,
+            head_slot: slot,
+            finalized_root: root,
+            finalized_slot: slot,
+        }),
+    )
+    .unwrap();
+    let columns = ColumnWriter::open_seeded(dir.join("columns")).unwrap();
+    columns.set_custody_columns(&[COLUMN]).unwrap();
+    (env, Arc::new(columns))
+}
+
+/// A Fulu sidecar of a stored Fulu blob block is imported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fulu_column_of_a_stored_fulu_block_is_imported() {
+    let block = fulu_blob_block(4, Root::repeat_byte(1));
+    let dir = tempfile::tempdir().unwrap();
+    let (env, columns) = open_fulu_chain(dir.path(), std::slice::from_ref(&block));
+    let (_, _, core) = blob_block();
+    let mut stream = Stream::open(env, Arc::clone(&columns), fulu_config(), core).await;
+    let answer = stream
+        .import_ssz(vec![(
+            block.message.slot,
+            fulu_column(&block, 0x11).as_ssz_bytes(),
+        )])
+        .await;
+    assert!(
+        answer.error.is_none(),
+        "a Fulu column of a stored Fulu block imports: {:?}",
+        answer.error
+    );
+    assert!(
+        columns
+            .reader()
+            .get(&block.message.tree_hash_root().0, COLUMN)
+            .unwrap()
+            .is_some(),
+        "the column store holds the Fulu custody column"
+    );
+}
+
+/// A Fulu sidecar whose commitments are not the block's is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fulu_column_with_other_commitments_is_not_imported() {
+    let block = fulu_blob_block(4, Root::repeat_byte(1));
+    let dir = tempfile::tempdir().unwrap();
+    let (env, columns) = open_fulu_chain(dir.path(), std::slice::from_ref(&block));
+    let (_, _, core) = blob_block();
+    let mut stream = Stream::open(env, Arc::clone(&columns), fulu_config(), core).await;
+    let mut sidecar = fulu_column(&block, 0x11);
+    sidecar.kzg_commitments = vec![[0x99; 48]].try_into().unwrap();
+    let answer = stream
+        .import_ssz(vec![(block.message.slot, sidecar.as_ssz_bytes())])
+        .await;
+    assert_eq!(
+        answer.error.as_ref().map(|error| error.code),
+        Some(ethswarm_proto::common::ErrorCode::Invalid as i32),
+        "commitments that are not the block's are ERROR_CODE_INVALID"
+    );
+    assert!(
+        columns
+            .reader()
+            .get(&block.message.tree_hash_root().0, COLUMN)
+            .unwrap()
+            .is_none(),
+        "the column store holds no Fulu column of other commitments"
+    );
+}
+
+/// A Fulu sidecar whose inclusion proof is not the branch of the block is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fulu_column_with_an_invalid_inclusion_proof_is_not_imported() {
+    let block = fulu_blob_block(4, Root::repeat_byte(1));
+    let dir = tempfile::tempdir().unwrap();
+    let (env, columns) = open_fulu_chain(dir.path(), std::slice::from_ref(&block));
+    let (_, _, core) = blob_block();
+    let mut stream = Stream::open(env, Arc::clone(&columns), fulu_config(), core).await;
+    let mut sidecar = fulu_column(&block, 0x11);
+    sidecar.kzg_commitments_inclusion_proof[0] = Root::repeat_byte(0xff);
+    let answer = stream
+        .import_ssz(vec![(block.message.slot, sidecar.as_ssz_bytes())])
+        .await;
+    assert_eq!(
+        answer.error.as_ref().map(|error| error.code),
+        Some(ethswarm_proto::common::ErrorCode::Invalid as i32),
+        "an inclusion proof that is not the branch of the block is ERROR_CODE_INVALID"
+    );
+    assert!(
+        columns
+            .reader()
+            .get(&block.message.tree_hash_root().0, COLUMN)
+            .unwrap()
+            .is_none(),
+        "the column store must not hold a Fulu column with an invalid inclusion proof"
+    );
+}
+
+/// A Fulu sidecar whose header signature is not the signature of the stored block is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fulu_column_with_another_header_signature_is_not_imported() {
+    let block = fulu_blob_block(4, Root::repeat_byte(1));
+    let dir = tempfile::tempdir().unwrap();
+    let (env, columns) = open_fulu_chain(dir.path(), std::slice::from_ref(&block));
+    let (_, _, core) = blob_block();
+    let mut stream = Stream::open(env, Arc::clone(&columns), fulu_config(), core).await;
+    let mut sidecar = fulu_column(&block, 0x11);
+    sidecar.signed_block_header.signature = [0x44; 96];
+    let answer = stream
+        .import_ssz(vec![(block.message.slot, sidecar.as_ssz_bytes())])
+        .await;
+    assert_eq!(
+        answer.error.as_ref().map(|error| error.code),
+        Some(ethswarm_proto::common::ErrorCode::Invalid as i32),
+        "a header signature that is not the signature of the stored block is ERROR_CODE_INVALID"
+    );
+    assert!(
+        columns
+            .reader()
+            .get(&block.message.tree_hash_root().0, COLUMN)
+            .unwrap()
+            .is_none(),
+        "the column store must not hold a Fulu column with another header signature"
+    );
+}
+
+/// Truncated Fulu sidecar bytes are not imported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_truncated_fulu_column_is_not_imported() {
+    let block = fulu_blob_block(4, Root::repeat_byte(1));
+    let dir = tempfile::tempdir().unwrap();
+    let (env, columns) = open_fulu_chain(dir.path(), std::slice::from_ref(&block));
+    let (_, _, core) = blob_block();
+    let mut stream = Stream::open(env, Arc::clone(&columns), fulu_config(), core).await;
+    let answer = stream
+        .import_ssz(vec![(block.message.slot, vec![0; 8])])
+        .await;
+    assert_eq!(
+        answer.error.as_ref().map(|error| error.code),
+        Some(ethswarm_proto::common::ErrorCode::SszDecode as i32),
+        "truncated Fulu sidecar bytes are ERROR_CODE_SSZ_DECODE"
+    );
+    assert!(
+        columns
+            .reader()
+            .get(&block.message.tree_hash_root().0, COLUMN)
+            .unwrap()
+            .is_none(),
+        "the column store holds no truncated Fulu column"
+    );
+}
+
+/// The serving floor walks Fulu blob blocks below a later finalized slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fulu_backfill_lowers_the_serving_floor_across_fulu_blob_blocks() {
+    let mut parent = Root::repeat_byte(1);
+    let mut blocks = Vec::new();
+    for slot in 4..7 {
+        let block = fulu_blob_block(slot, parent);
+        parent = block.message.tree_hash_root();
+        blocks.push(block);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (env, columns) = open_fulu_chain(dir.path(), &blocks);
+    let anchor = blocks.last().unwrap();
+    let bytes = fulu_column(anchor, 0x11).as_ssz_bytes();
+    columns
+        .write_block_columns(
+            anchor.message.slot,
+            &anchor.message.tree_hash_root().0,
+            BlockLink::Gap,
+            &[Column {
+                index: COLUMN,
+                ssz: &bytes,
+            }],
+        )
+        .unwrap();
+    columns
+        .finalize_held(
+            anchor.message.slot,
+            &HashSet::from([anchor.message.tree_hash_root().0]),
+            anchor.message.slot,
+            anchor.message.slot,
+        )
+        .unwrap();
+    assert_eq!(
+        columns.reader().contiguous_from().unwrap(),
+        Some(anchor.message.slot)
+    );
+    let (_, _, core) = blob_block();
+    let mut stream = Stream::open(env, Arc::clone(&columns), fulu_config(), core).await;
+    for block in &blocks[..blocks.len() - 1] {
+        let answer = stream
+            .import_ssz(vec![(
+                block.message.slot,
+                fulu_column(block, 0x11).as_ssz_bytes(),
+            )])
+            .await;
+        assert!(
+            answer.error.is_none(),
+            "the Fulu backfill column imports: {:?}",
+            answer.error
+        );
+    }
+    assert_eq!(
+        columns.reader().contiguous_from().unwrap(),
+        Some(blocks[0].message.slot),
+        "the serving floor drops across the Fulu blob blocks"
     );
 }

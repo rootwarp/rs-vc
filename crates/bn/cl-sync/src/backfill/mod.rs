@@ -52,8 +52,10 @@ pub struct KnownBlock {
     pub root: [u8; 32],
     /// `parent_root` of the block. A later block continues the chain only when it names the previous root.
     pub parent: [u8; 32],
-    /// `blob_kzg_commitments` of the block's bid, one per cell.
+    /// `blob_kzg_commitments` of a Fulu body or a Gloas bid, one per cell.
     pub commitments: Vec<[u8; 48]>,
+    /// Signature of the stored block. A Fulu sidecar header must carry the same bytes.
+    pub signature: [u8; 96],
 }
 
 /// The slots to fill: `checkpoint` through the newest block, for `columns`.
@@ -568,6 +570,13 @@ where
                 }
                 if decoded.root != block.root {
                     services.report(&from, Bad::Root.reason()).await?;
+                    failed = true;
+                    break;
+                }
+                if let Err(bad) =
+                    column::check_fulu::<E>(&decoded, block.signature, &block.commitments)
+                {
+                    services.report(&from, bad.reason()).await?;
                     failed = true;
                     break;
                 }

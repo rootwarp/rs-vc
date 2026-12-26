@@ -261,7 +261,7 @@ impl Pruner {
             let work = finality.map(|at| (at, pruner.clock.serve_range().map(|(from, _)| from)));
             if let Some(work) = work.filter(|work| done != Some(*work)) {
                 let pruner = Arc::clone(&pruner);
-                let pruned = tokio::task::spawn_blocking(move || pruner.prune(work)).await;
+                let pruned = tokio::task::spawn_blocking(move || pruner.prune::<E>(work)).await;
                 match pruned.unwrap_or_else(|e| Err(e.into())) {
                     Ok(()) => done = Some(work),
                     Err(error) => tracing::warn!(%error, "old columns stay in the column store"),
@@ -273,9 +273,9 @@ impl Pruner {
         }
     }
 
-    fn prune(&self, (finality, keep_from): Work) -> Result<(), Failure> {
+    fn prune<E: Preset>(&self, (finality, keep_from): Work) -> Result<(), Failure> {
         if let Some((slot, root)) = finality {
-            finalize(&self.writer, &self.env, slot, root)?;
+            finalize::<E>(&self.writer, &self.env, slot, root)?;
         }
         if let Some(from) = keep_from {
             self.writer.prune_before(from)?;
@@ -288,13 +288,18 @@ type ChainDown = (HashSet<BlockRoot>, Slot, Vec<(Slot, BlockRoot)>);
 
 /// Finality at `slot`, with the chain of the block `root` in `env`. The claim of `writer` rises past the last
 /// block of that chain that the node lacks, or whose columns it lacks.
-fn finalize(writer: &ColumnWriter, env: &WriterEnv, slot: Slot, root: Root) -> Result<(), Failure> {
+fn finalize<E: Preset>(
+    writer: &ColumnWriter,
+    env: &WriterEnv,
+    slot: Slot,
+    root: Root,
+) -> Result<(), Failure> {
     let pruned = writer.reader().finalized_slot()?;
     let from = pruned.map_or(0, |slot| slot.saturating_add(1));
     if from > slot {
         return Ok(());
     }
-    let (chain, known_from, blobs) = chain_down_to(&env.begin_ro_txn()?, root, from)?;
+    let (chain, known_from, blobs) = chain_down_to::<E>(&env.begin_ro_txn()?, root, from)?;
     let mut held_from = if known_from > from { known_from } else { 0 };
     let held = writer.reader().snapshot()?;
     // Newest first.
@@ -311,9 +316,9 @@ fn finalize(writer: &ColumnWriter, env: &WriterEnv, slot: Slot, root: Root) -> R
 }
 
 /// The blocks from `root` down to slot `low`, the first slot from which they are the whole chain, and those
-/// that can have blobs in their bid, newest first. That slot is `low`, or the slot of the lowest block if
+/// that have blobs, newest first. That slot is `low`, or the slot of the lowest block if
 /// the one before it is not stored.
-fn chain_down_to(
+fn chain_down_to<E: Preset>(
     txn: &impl ReadTxn,
     root: Root,
     low: Slot,
@@ -325,7 +330,7 @@ fn chain_down_to(
             return Ok::<_, store_schema::Error>(ControlFlow::Break(()));
         }
         chain.insert(root);
-        if blocks::bid_has_blobs(ssz) != Some(false) {
+        if blocks::has_blobs::<E>(ssz) != Some(false) {
             blobs.push((slot, root));
         }
         known_from = slot;
@@ -607,10 +612,10 @@ mod tests {
         };
         let link = cl_chain_columns::BlockLink::Start;
         (writer.write_block_columns(34, &first.0, link, &[column])).unwrap();
-        finalize(&writer, &follower.env, 34, first).unwrap();
+        finalize::<Minimal>(&writer, &follower.env, 34, first).unwrap();
         // The chain begins at the anchor.
         assert_eq!(writer.reader().contiguous_from().unwrap(), Some(33));
-        finalize(&writer, &follower.env, 36, fork).unwrap();
+        finalize::<Minimal>(&writer, &follower.env, 36, fork).unwrap();
         assert_eq!(writer.reader().contiguous_from().unwrap(), Some(36));
         for old in [record, Record::new()] {
             let (record, view) = follower.follow(old, (on_full, true)).unwrap();
@@ -674,15 +679,19 @@ mod tests {
             let held = [first, side, last, above];
             held.map(|root| writer.reader().get(&root.0, 1).unwrap().is_some())
         };
-        pruner.prune((None, Some(0))).unwrap();
+        pruner.prune::<Minimal>((None, Some(0))).unwrap();
         assert_eq!(held(), [true; 4]);
         for _ in 0..2 {
-            pruner.prune((Some((40, last)), Some(0))).unwrap();
+            pruner
+                .prune::<Minimal>((Some((40, last)), Some(0)))
+                .unwrap();
             assert_eq!(held(), [true, false, true, true]);
             assert_eq!(writer.reader().finalized_slot().unwrap(), Some(40));
         }
         assert_eq!(writer.budget().used(Kind::Columns).items, 1);
-        pruner.prune((Some((40, last)), Some(36))).unwrap();
+        pruner
+            .prune::<Minimal>((Some((40, last)), Some(36)))
+            .unwrap();
         assert_eq!(held(), [false, false, true, true]);
     }
 }
