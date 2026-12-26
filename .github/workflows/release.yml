@@ -51,8 +51,9 @@ jobs:
       - name: Lint release inputs
         run: bash scripts/tests/check-release-inputs.test.sh && bash scripts/check-release-inputs.sh
 
-      # `rustup run stable` ignores rust-toolchain.toml. A bare rustc here cannot fail.
-      - name: The stable toolchain matches rust-toolchain.toml
+      # `rustup run <channel>` ignores rust-toolchain.toml. A bare rustc here cannot fail.
+      # The channel is the pin. The name `stable` is a different release when the pin lags.
+      - name: The pinned toolchain matches rust-toolchain.toml
         run: bash scripts/check-release-inputs.sh --installed-rustc
 
       - name: Commit time

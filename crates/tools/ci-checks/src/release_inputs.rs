@@ -567,20 +567,38 @@ fn push_command(out: &mut Vec<String>, current: &mut String) {
     current.clear();
 }
 
-/// Args for `rustup run stable rustc --version`.
+/// Args for `rustup run <channel> rustc --version`.
 ///
-/// The name `stable` ignores `rust-toolchain.toml` in the working directory.
+/// The channel name ignores `rust-toolchain.toml` in the working directory.
 /// A bare `rustc` in this checkout reports the file's channel and cannot fail.
-const STABLE_RUSTC_ARGS: [&str; 4] = ["run", "stable", "rustc", "--version"];
+/// The name `stable` is not the pin when the two releases differ.
+pub fn pinned_rustc_args(channel: &str) -> [String; 4] {
+    [
+        "run".to_owned(),
+        channel.to_owned(),
+        "rustc".to_owned(),
+        "--version".to_owned(),
+    ]
+}
 
-/// Args for the components of the `stable` toolchain directory.
-const STABLE_COMPONENT_ARGS: [&str; 5] =
-    ["component", "list", "--toolchain", "stable", "--installed"];
+/// Args for the components of the pinned toolchain directory.
+pub fn pinned_component_args(channel: &str) -> [String; 5] {
+    [
+        "component".to_owned(),
+        "list".to_owned(),
+        "--toolchain".to_owned(),
+        channel.to_owned(),
+        "--installed".to_owned(),
+    ]
+}
 
-/// `stable` rustc and its components for `--installed-rustc`.
-pub fn installed_toolchain() -> Result<(String, String), String> {
-    let rustc = command_output("rustup", &STABLE_RUSTC_ARGS)?;
-    let components = command_output("rustup", &STABLE_COMPONENT_ARGS)?;
+/// The pinned rustc and its components for `--installed-rustc`.
+pub fn installed_toolchain(root: &Path) -> Result<(String, String), String> {
+    let pin = read_toolchain(root)?;
+    let rustc_args = pinned_rustc_args(&pin.channel);
+    let component_args = pinned_component_args(&pin.channel);
+    let rustc = command_output_strings("rustup", &rustc_args)?;
+    let components = command_output_strings("rustup", &component_args)?;
     Ok((rustc, components))
 }
 
@@ -589,6 +607,11 @@ fn non_comment_text(text: &str) -> String {
         .filter(|line| !line.trim().starts_with('#'))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn command_output_strings(program: &str, args: &[String]) -> Result<String, String> {
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    command_output(program, &refs)
 }
 
 fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
@@ -884,11 +907,19 @@ run: cargo build --release
     }
 
     #[test]
-    fn the_installed_compiler_is_the_stable_toolchain_by_name() {
-        assert_eq!(STABLE_RUSTC_ARGS, ["run", "stable", "rustc", "--version"]);
+    fn the_installed_compiler_is_the_pinned_channel_by_name() {
         assert_eq!(
-            STABLE_COMPONENT_ARGS,
-            ["component", "list", "--toolchain", "stable", "--installed"]
+            pinned_rustc_args("1.100.1"),
+            ["run", "1.100.1", "rustc", "--version"].map(str::to_owned)
+        );
+        assert_eq!(
+            pinned_component_args("1.100.1"),
+            ["component", "list", "--toolchain", "1.100.1", "--installed"].map(str::to_owned)
+        );
+        assert_ne!(
+            pinned_rustc_args("1.100.1")[1],
+            "stable",
+            "rustup run stable ignores rust-toolchain.toml and is not the pin"
         );
     }
 }

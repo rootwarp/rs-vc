@@ -1109,6 +1109,15 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      # trace-e2e.sh traps EXIT. A cancelled job can skip that trap.
+      # A persistent runner keeps a leftover container unless this step removes it.
+      - name: Stop the trace-e2e containers
+        if: always()
+        run: |
+          docker compose -p rvc-trace-e2e -f docker-compose.yml --profile tracing down -v || true
+          docker ps -aq --filter 'name=rvc-trace-e2e' | xargs -r docker rm -f || true
+          docker network ls -q --filter 'name=rvc-trace-e2e' | xargs -r docker network rm || true
+
       # The job deletes nothing from the runner image. This gives the free space.
       - name: Disk use
         if: always()
@@ -1620,6 +1629,16 @@ jobs:
           path: target/kurtosis/exit8
           if-no-files-found: error
           retention-days: 14
+
+      # exit8.sh removes its enclave on EXIT. A cancelled job can skip that trap.
+      # A persistent runner keeps the engine and leftover kurtosis- containers
+      # unless this step stops them.
+      - name: Stop Kurtosis and leftover containers
+        if: always()
+        run: |
+          kurtosis clean -a || true
+          kurtosis engine stop || true
+          docker ps -aq --filter 'name=^/kurtosis-' | xargs -r docker rm -f || true
 
   # The result of each level. scripts/ci_result.py fails when a job that the
   # level needs did not succeed, a skipped job too. When the no-op rebase guard

@@ -1361,6 +1361,34 @@ def test_top_level_permissions_are_exactly_contents_read(permissions, allowed):
     )
 
 
+def test_no_workflow_sets_rustup_toolchain():
+    """`RUSTUP_TOOLCHAIN` selects a compiler and ignores `rust-toolchain.toml`.
+
+    Each workflow that compiles this repository must use the pin in that file.
+    """
+    found: list[str] = []
+    for path, text in _workflow_texts():
+        doc = load_workflow(text)
+        if _mapping_sets_rustup_toolchain(doc.get("env")):
+            found.append(f"{path.name}: workflow env")
+        for job_id, job in (doc.get("jobs") or {}).items():
+            if not isinstance(job, dict):
+                continue
+            if _mapping_sets_rustup_toolchain(job.get("env")):
+                found.append(f"{path.name}: job {job_id}")
+            for step in job.get("steps") or []:
+                if isinstance(step, dict) and _mapping_sets_rustup_toolchain(step.get("env")):
+                    found.append(f"{path.name}: job {job_id} step")
+    assert found == [], (
+        "These workflow places set RUSTUP_TOOLCHAIN and ignore rust-toolchain.toml: "
+        + ", ".join(found)
+    )
+
+
+def _mapping_sets_rustup_toolchain(env: object) -> bool:
+    return isinstance(env, dict) and "RUSTUP_TOOLCHAIN" in env
+
+
 def test_rust_toolchain_and_install_action_keep_their_inputs():
     failures: list[str] = []
     for path, text in _workflow_texts():

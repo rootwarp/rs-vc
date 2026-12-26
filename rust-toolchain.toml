@@ -1,11 +1,11 @@
 # Stable on 2026-11-27: rustc 1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf).
 # Rustup applies this file to every cargo and rustc in this checkout, including
 # every CI job and bench/verify-ipc. That override is deliberate.
-# fuzz/rust-toolchain.toml wins inside fuzz/. The coverage job sets
-# RUSTUP_TOOLCHAIN=stable: llvm-tools-preview is installed on the stable
-# toolchain directory, and that component is not on the 1.100.1 directory.
-# release.yml compares `rustup run stable` with `channel`. A different stable
-# release fails. The directory override does not hide that difference.
+# fuzz/rust-toolchain.toml wins inside fuzz/.
+# The coverage job adds llvm-tools-preview to this pin. It does not set
+# RUSTUP_TOOLCHAIN. That name would ignore this file.
+# release.yml compares `rustup run <channel>` with `channel`. A bare rustc
+# cannot fail, because this file would hide a missing pin.
 # The cargo-chef image digest bakes this same rustc. .dockerignore excludes
 # this file, so the image build does not download a compiler.
 # This is not the eth-swarm pin 1.99.0.
