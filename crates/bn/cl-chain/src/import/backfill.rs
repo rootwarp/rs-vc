@@ -14,8 +14,14 @@
 //!    anchor is in the registry that cl-verify has. The root does not commit to the signature, so a block
 //!    with a good root still needs this. At most [`MAX_BLS_SETS`] sets go in one call, and each call must
 //!    be VALID. There is no state transition.
-//! 3. **The store.** Only now something is written. The chain core is the one writer of the store, so it
-//!    writes the blocks, in its queue of the lowest priority.
+//! 3. **The payload envelopes.** A Gloas envelope of the batch must name a Gloas block of the batch,
+//!    match that block and its bid, and have a valid signature. A Fulu block has no envelope. A missing
+//!    envelope is legal. An envelope that does not match is refused, and nothing of the batch is stored.
+//!    A self-build envelope is checked with the proposer key. A builder envelope is checked for the
+//!    block and bid binding: the post-state that names the builder key is not available below the
+//!    anchor.
+//! 4. **The store.** Only now something is written. The chain core is the one writer of the store, so it
+//!    writes the blocks and the envelopes, in its queue of the lowest priority.
 //!
 //! Steps 1 and 2 run off the core thread. One batch runs at a time. Step 1 cannot stop while it runs: it
 //! keeps the turn and the place of its stream until it ends, also when the caller is gone.
@@ -55,12 +61,19 @@ use crate::core::CoreSender;
 use crate::network::NetworkParams;
 use crate::verify::client::{BlsOutcome, BlsVerifier, UnixClock, MAX_BLS_SETS};
 use consensus_types::codec::DecodeError;
+use consensus_types::forked::SignedBeaconBlock;
+use consensus_types::gloas::SignedExecutionPayloadEnvelope;
 use consensus_types::primitives::{Root, Slot};
-use consensus_types::signing::{compute_signing_root, proposer_domain_at};
+use consensus_types::signing::{
+    compute_domain, compute_signing_root, proposer_domain_at, BUILDER_INDEX_SELF_BUILD,
+    DOMAIN_BEACON_BUILDER,
+};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::verify::{BlsSet, KeyNamespace, Signer};
 use network_config::{digest::current_epoch, window::block_serve_window};
+use ssz::Decode;
 use state_transition::Preset;
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -70,6 +83,7 @@ use store_schema::backfill::{self, HashedBlock, Link, Walk};
 use store_schema::env::WriterEnv;
 use tokio::sync::{oneshot, Mutex};
 use tokio::time::Instant;
+use tree_hash::TreeHash;
 
 /// The most blocks of one transaction \[est\].
 pub const MAX_PART_BLOCKS: usize = 32;
@@ -123,6 +137,25 @@ pub enum BackfillError {
     /// cl-verify gave no verdict.
     #[error("no verdict on the proposer signatures: {0}")]
     NoVerdict(String),
+    /// An envelope does not decode.
+    #[error("envelope {at} of the batch: {why}")]
+    EnvelopeDecode {
+        /// Its index in the batch.
+        at: u32,
+        /// Why.
+        why: DecodeError,
+    },
+    /// An envelope does not match its block or bid, or names a Fulu block.
+    #[error("envelope {at} of the batch: {why}")]
+    BadEnvelope {
+        /// Its index in the batch.
+        at: u32,
+        /// Why.
+        why: String,
+    },
+    /// An envelope signature of the batch is INVALID.
+    #[error("an envelope signature of the batch is not valid")]
+    BadEnvelopeSignature,
     /// The blocks are good, but not all of them are stored.
     #[error("the store: {0}")]
     Store(String),
@@ -137,6 +170,8 @@ impl From<store_schema::Error> for BackfillError {
 /// One part of a batch for the core: blocks that are checked, newest first.
 pub(crate) struct BackfillItem {
     pub(crate) blocks: Vec<HashedBlock>,
+    /// Verified payload envelopes of Gloas blocks of the batch.
+    pub(crate) envelopes: Vec<Vec<u8>>,
     /// The first slot of the serve window.
     pub(crate) window_start: Slot,
     /// `Err` says why nothing of the part is stored.
@@ -144,12 +179,15 @@ pub(crate) struct BackfillItem {
 }
 
 impl BackfillItem {
-    /// The SSZ bytes of its blocks.
+    /// The SSZ bytes of its blocks and envelopes.
     pub(crate) fn bytes(&self) -> u64 {
-        self.blocks
+        let blocks: u64 = self
+            .blocks
             .iter()
             .map(|block| block.ssz().len() as u64)
-            .sum()
+            .sum();
+        let envelopes: u64 = self.envelopes.iter().map(|ssz| ssz.len() as u64).sum();
+        blocks.saturating_add(envelopes)
     }
 }
 
@@ -206,7 +244,20 @@ impl<E: Preset> Backfill<E> {
     ///
     /// Nothing of the batch is stored, but for [`BackfillError::Store`].
     pub async fn import_backfill(&self, batch: Vec<Vec<u8>>) -> Result<(), BackfillError> {
-        self.import_holding(batch, ()).await
+        self.import_holding(batch, Vec::new(), ()).await
+    }
+
+    /// [`Self::import_backfill`] with the payload envelopes of the Gloas blocks of `batch`.
+    ///
+    /// # Errors
+    ///
+    /// Nothing of the batch is stored, but for [`BackfillError::Store`].
+    pub async fn import_with_envelopes(
+        &self,
+        batch: Vec<Vec<u8>>,
+        envelopes: Vec<Vec<u8>>,
+    ) -> Result<(), BackfillError> {
+        self.import_holding(batch, envelopes, ()).await
     }
 
     /// [`Self::import_backfill`] that keeps `hold` until it returns. If it is dropped while the roots
@@ -214,15 +265,20 @@ impl<E: Preset> Backfill<E> {
     pub(crate) async fn import_holding(
         &self,
         batch: Vec<Vec<u8>>,
+        envelopes: Vec<Vec<u8>>,
         hold: impl Send + 'static,
     ) -> Result<(), BackfillError> {
         let turn = Arc::clone(&self.turn).lock_owned().await;
         let (env, params) = (Arc::clone(&self.env), Arc::clone(&self.params));
-        let check = move || (hold, linked::<E>(&env, &params, batch), turn);
-        let (_hold, blocks, _turn) = tokio::task::spawn_blocking(check)
+        let named = batch.clone();
+        let check = move || {
+            let blocks = linked::<E>(&env, &params, batch)?;
+            let envelopes = bind_envelopes::<E>(&params, &named, envelopes)?;
+            Ok::<_, BackfillError>((hold, blocks, envelopes, turn))
+        };
+        let (_hold, blocks, envelopes, _turn) = tokio::task::spawn_blocking(check)
             .await
-            .map_err(|e| BackfillError::Store(format!("the check of the roots: {e}")))?;
-        let blocks = blocks?;
+            .map_err(|e| BackfillError::Store(format!("the check of the roots: {e}")))??;
         let sets = blocks
             .iter()
             .map(|block| proposer_set::<E>(&self.params, block))
@@ -234,10 +290,24 @@ impl<E: Preset> Backfill<E> {
                 BlsOutcome::NoVerdict(why) => return Err(BackfillError::NoVerdict(why)),
             }
         }
+        let envelope_sets = envelopes
+            .iter()
+            .filter_map(|envelope| envelope_set::<E>(&self.params, envelope).transpose())
+            .collect::<Result<Vec<_>, _>>()?;
+        for sets in envelope_sets.chunks(MAX_BLS_SETS) {
+            match (self.verify)(sets.to_vec()).await {
+                BlsOutcome::Valid => {}
+                BlsOutcome::Invalid => return Err(BackfillError::BadEnvelopeSignature),
+                BlsOutcome::NoVerdict(why) => return Err(BackfillError::NoVerdict(why)),
+            }
+        }
+        let stored_envelopes: Vec<Vec<u8>> = envelopes.into_iter().map(|item| item.ssz).collect();
         let window_start = window_start(&self.params, (self.clock)());
         for blocks in parts(blocks) {
+            let envelopes = stored_envelopes.clone();
             let part = |reply| BackfillItem {
                 blocks,
+                envelopes,
                 window_start,
                 reply,
             };
@@ -303,6 +373,153 @@ fn linked<E: Preset>(
         is_last = false;
     }
     Ok(blocks)
+}
+
+/// Checks each envelope against a block of `batch`. A missing envelope is legal.
+fn bind_envelopes<E: Preset>(
+    params: &NetworkParams,
+    batch: &[Vec<u8>],
+    envelopes: Vec<Vec<u8>>,
+) -> Result<Vec<BoundEnvelopeOf<E>>, BackfillError> {
+    let schedule = params.config.fork_schedule();
+    let mut blocks = Vec::with_capacity(batch.len());
+    for ssz in batch {
+        let block =
+            SignedBeaconBlock::<E>::from_ssz_bytes_by_slot(ssz, schedule).map_err(|why| {
+                BackfillError::BadEnvelope {
+                    at: 0,
+                    why: format!("a block of the batch: {why}"),
+                }
+            })?;
+        blocks.push(block);
+    }
+    let mut seen = HashSet::new();
+    let mut bound = Vec::with_capacity(envelopes.len());
+    for (at, ssz) in envelopes.into_iter().enumerate() {
+        let at = u32::try_from(at).unwrap_or(u32::MAX);
+        let signed = SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes(&ssz).map_err(|why| {
+            BackfillError::EnvelopeDecode {
+                at,
+                why: DecodeError::Ssz(why),
+            }
+        })?;
+        let root = signed.message.beacon_block_root;
+        if !seen.insert(root) {
+            return Err(BackfillError::BadEnvelope {
+                at,
+                why: "two envelopes name the same block".into(),
+            });
+        }
+        let Some(block) = blocks.iter().find(|block| block.message_root() == root) else {
+            return Err(BackfillError::BadEnvelope {
+                at,
+                why: "the envelope names a block that is not in the batch".into(),
+            });
+        };
+        let SignedBeaconBlock::Gloas(block) = block else {
+            return Err(BackfillError::BadEnvelope {
+                at,
+                why: "an envelope names a Fulu block".into(),
+            });
+        };
+        bind_one(block, &signed).map_err(|why| BackfillError::BadEnvelope { at, why })?;
+        bound.push(BoundEnvelopeOf {
+            ssz,
+            slot: block.message.slot,
+            proposer_index: block.message.proposer_index,
+            signed,
+        });
+    }
+    Ok(bound)
+}
+
+/// One envelope that matches a Gloas block of the batch.
+struct BoundEnvelopeOf<E: Preset> {
+    ssz: Vec<u8>,
+    slot: Slot,
+    proposer_index: u64,
+    signed: SignedExecutionPayloadEnvelope<E>,
+}
+
+/// The binding of `verify_execution_payload_envelope` that needs no post-state.
+fn bind_one<E: Preset>(
+    block: &consensus_types::gloas::SignedBeaconBlock<E>,
+    envelope: &SignedExecutionPayloadEnvelope<E>,
+) -> Result<(), String> {
+    let bid = &block.message.body.signed_execution_payload_bid.message;
+    let message = &envelope.message;
+    let payload = &message.payload;
+    let holds = |ok: bool, why: &str| {
+        if ok {
+            Ok(())
+        } else {
+            Err(why.to_owned())
+        }
+    };
+    holds(
+        message.beacon_block_root == block.message.tree_hash_root(),
+        "the envelope names another block root",
+    )?;
+    holds(
+        message.parent_beacon_block_root == block.message.parent_root,
+        "the envelope names another parent root",
+    )?;
+    holds(
+        payload.slot_number == block.message.slot,
+        "the envelope slot is not the slot of its block",
+    )?;
+    holds(
+        message.builder_index == bid.builder_index,
+        "the envelope builder index is not the builder index of the bid",
+    )?;
+    holds(
+        payload.prev_randao == bid.prev_randao,
+        "the envelope prev_randao is not the prev_randao of the bid",
+    )?;
+    holds(
+        payload.gas_limit == bid.gas_limit,
+        "the envelope gas_limit is not the gas_limit of the bid",
+    )?;
+    holds(
+        payload.block_hash == bid.block_hash,
+        "the envelope block_hash is not the block_hash of the bid",
+    )?;
+    holds(
+        payload.parent_hash == bid.parent_block_hash,
+        "the envelope parent_hash is not the parent_block_hash of the bid",
+    )?;
+    holds(
+        message.execution_requests.tree_hash_root() == bid.execution_requests_root,
+        "the envelope execution requests are not the requests of the bid",
+    )?;
+    Ok(())
+}
+
+/// The signature set of a self-build envelope. A builder envelope has no set here.
+fn envelope_set<E: Preset>(
+    params: &NetworkParams,
+    envelope: &BoundEnvelopeOf<E>,
+) -> Result<Option<BlsSet>, BackfillError> {
+    if envelope.signed.message.builder_index != BUILDER_INDEX_SELF_BUILD {
+        return Ok(None);
+    }
+    let epoch = E::epoch_at_slot(envelope.slot);
+    let genesis = Root::from(params.genesis.genesis_validators_root);
+    let schedule = params.config.fork_schedule();
+    let fork = schedule
+        .fork_at(epoch)
+        .ok_or_else(|| BackfillError::NoVerdict(format!("no fork at epoch {epoch}")))?;
+    let domain = compute_domain(DOMAIN_BEACON_BUILDER, schedule.fork_version(fork), genesis);
+    Ok(Some(BlsSet {
+        signers: vec![Signer {
+            validator_index: envelope.proposer_index,
+            inline_pubkey: Vec::new(),
+            namespace: KeyNamespace::Validator as i32,
+            builder: None,
+        }],
+        signing_root: compute_signing_root(&envelope.signed.message, domain).to_vec(),
+        signature: envelope.signed.signature.to_vec(),
+    }))
 }
 
 /// The signature set of the proposer of `block`, by index.
@@ -397,7 +614,7 @@ mod tests {
             let place = Arc::new(());
             let held = Arc::downgrade(&place);
             {
-                let import = backfill.import_holding(Vec::new(), place);
+                let import = backfill.import_holding(Vec::new(), Vec::new(), place);
                 tokio::select! {
                     biased;
                     done = import => panic!("the check did not run: {done:?}"),

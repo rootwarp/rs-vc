@@ -2954,7 +2954,7 @@ impl<E: Preset> ChainCore<E> {
             }
             let imports = self.imports.as_mut().ok_or("the core has no store")?;
             imports
-                .write_backfill(&item.blocks, item.window_start)
+                .write_backfill(&item.blocks, &item.envelopes, item.window_start)
                 .map_err(|e| e.to_string())
         })();
         let _ = item.reply.send(wrote);
@@ -6178,6 +6178,7 @@ mod tests {
             let (sender, mut queue) = queue::<Minimal>(1);
             let mut store = pin!(sender.store_backfill(|reply| BackfillItem {
                 blocks: Vec::new(),
+                envelopes: Vec::new(),
                 window_start: 1,
                 reply,
             }));

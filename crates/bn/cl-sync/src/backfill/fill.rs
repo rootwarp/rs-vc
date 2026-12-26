@@ -1,8 +1,10 @@
 //! The backfill of the service: the blocks below the anchor, from the peers to cl-chain.
 //!
 //! [`Backfill`] gets the blocks, and each answer that links goes to cl-chain in `ImportBatch` requests
-//! with `backfill` set, the newest blocks first and one request at a time. When the block window is
-//! complete and `[sync] node_id` is set, the same round fills the custody columns of that window.
+//! with `backfill` set, the newest blocks first and one request at a time. A Gloas block of that
+//! batch also gets its payload envelope from `PayloadEnvelopesByRange`. A Fulu block has no
+//! envelope. When the block window is complete and `[sync] node_id` is set, the same round fills
+//! the custody columns of that window.
 //!
 //! # Where it starts
 //!
@@ -62,6 +64,7 @@ use ethswarm_proto::common::{Envelope, ErrorCode};
 use ethswarm_proto::sync::SyncState;
 use ipc::ContractError;
 use pb::import_failed_item::Item;
+use ssz::Decode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::future::Future;
@@ -246,10 +249,14 @@ where
         self.give::<E>(from, load, out, backoff).await?;
         self.room(load).await;
         // The last slots can be empty: cl-chain looks at its window again.
-        self.send(&[]).await.map_err(|refused| match refused {
-            Refused::Never(why) => End::Stop(why),
-            Refused::Again(why) | Refused::Fault(why) | Refused::Restart(why) => End::Later(why),
-        })?;
+        self.send::<E>(&PeerId::new(""), &[])
+            .await
+            .map_err(|refused| match refused {
+                Refused::Never(why) => End::Stop(why),
+                Refused::Again(why) | Refused::Fault(why) | Refused::Restart(why) => {
+                    End::Later(why)
+                }
+            })?;
         let (lowest, is_complete) = self.lowest().await?;
         tracing::info!(
             slot = lowest.slot,
@@ -325,7 +332,7 @@ where
         let import = async {
             while let Some(linked) = answers.recv().await {
                 let slot = linked.lowest.slot;
-                self.import(linked, load, backoff).await?;
+                self.import::<E>(linked, load, backoff).await?;
                 lowest.store(slot, Relaxed);
             }
             Ok::<(), End>(())
@@ -355,7 +362,7 @@ where
     }
 
     /// Returns when cl-chain has each block of `linked`.
-    async fn import(
+    async fn import<E: EthSpec>(
         &self,
         linked: Linked,
         load: &watch::Receiver<Load>,
@@ -366,7 +373,7 @@ where
         while !left.is_empty() {
             let (rest, part) = split(left);
             self.room(load).await;
-            match self.send(part).await {
+            match self.send::<E>(&peer, part).await {
                 Ok(()) => {
                     left = rest;
                     backoff.reset();
@@ -387,10 +394,12 @@ where
         Ok(())
     }
 
-    /// One `ImportBatch` request with `blocks`, on a stream of its own.
-    async fn send(&self, blocks: &[Envelope]) -> Result<(), Refused> {
+    /// One `ImportBatch` request with `blocks` and the envelopes of its Gloas slots.
+    async fn send<E: EthSpec>(&self, peer: &PeerId, blocks: &[Envelope]) -> Result<(), Refused> {
+        let payload_envelopes = self.envelopes_of::<E>(peer, blocks).await?;
         let batch = pb::ImportBatchRequestBody {
             blocks: blocks.to_vec(),
+            payload_envelopes,
             backfill: true,
             ..Default::default()
         };
@@ -409,6 +418,39 @@ where
                 Err(Refused::Again(why))
             }
         }
+    }
+
+    /// The envelopes of the Gloas blocks of `blocks`, from `peer`. A failed request leaves the
+    /// envelopes out: a missing envelope is legal. An envelope that does not match its block is a
+    /// fault of the peer.
+    async fn envelopes_of<E: EthSpec>(
+        &self,
+        peer: &PeerId,
+        blocks: &[Envelope],
+    ) -> Result<Vec<Envelope>, Refused> {
+        let Some(first) = blocks.first() else {
+            return Ok(Vec::new());
+        };
+        let last = blocks.last().map_or(first.slot, |block| block.slot);
+        let mut kept = Vec::new();
+        let mut start = first.slot;
+        while start <= last {
+            let count = (last - start + 1).min(p2p_wire::rpc::protocols::MAX_REQUEST_PAYLOADS);
+            let Ok(raw) = self.p2p.envelopes_by_range(peer, start, count).await else {
+                return Ok(Vec::new());
+            };
+            for envelope in raw {
+                if envelope_matches::<E>(&envelope, blocks) {
+                    kept.push(envelope);
+                } else {
+                    return Err(Refused::Fault(
+                        "an envelope of the backfill batch does not match its block".into(),
+                    ));
+                }
+            }
+            start = start.saturating_add(count);
+        }
+        Ok(kept)
     }
 
     /// Waits until nothing goes before the backfill. Each report of the loop is a new look at the clock.
@@ -708,6 +750,45 @@ struct ColumnHold {
     rotate: usize,
     /// A leading gap that still needs a second peer, or a parent at or below the checkpoint.
     leading: Option<LeadingGap>,
+}
+
+/// Whether `envelope` matches a Gloas block of `blocks` and its bid.
+fn envelope_matches<E: EthSpec>(envelope: &Envelope, blocks: &[Envelope]) -> bool {
+    let Ok(signed) =
+        consensus_types::gloas::SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes(&envelope.ssz)
+    else {
+        return false;
+    };
+    let Some(block) = blocks.iter().find(|block| {
+        SignedBeaconBlock::<E>::from_ssz_bytes_for_fork(&block.ssz, ForkName::Gloas)
+            .ok()
+            .and_then(|signed_block| match signed_block {
+                SignedBeaconBlock::Gloas(block) => {
+                    Some(block.message.tree_hash_root() == signed.message.beacon_block_root)
+                }
+                SignedBeaconBlock::Fulu(_) => None,
+            })
+            .unwrap_or(false)
+    }) else {
+        return false;
+    };
+    let Ok(SignedBeaconBlock::Gloas(block)) =
+        SignedBeaconBlock::<E>::from_ssz_bytes_for_fork(&block.ssz, ForkName::Gloas)
+    else {
+        return false;
+    };
+    let bid = &block.message.body.signed_execution_payload_bid.message;
+    let message = &signed.message;
+    let payload = &message.payload;
+    envelope.slot == block.message.slot
+        && payload.slot_number == block.message.slot
+        && message.parent_beacon_block_root == block.message.parent_root
+        && message.builder_index == bid.builder_index
+        && payload.prev_randao == bid.prev_randao
+        && payload.gas_limit == bid.gas_limit
+        && payload.block_hash == bid.block_hash
+        && payload.parent_hash == bid.parent_block_hash
+        && message.execution_requests.tree_hash_root() == bid.execution_requests_root
 }
 
 /// The root and the blob commitments of one Fulu or Gloas block.
@@ -1345,6 +1426,80 @@ mod tests {
         assert!(
             known_of::<consensus_types::Minimal>(&block_envelope(12, vec![0; 8])).is_none(),
             "bytes that are not a block are refused"
+        );
+    }
+
+    fn matching_envelope(
+        block: &consensus_types::gloas::SignedBeaconBlock<consensus_types::Minimal>,
+    ) -> Envelope {
+        let bid = &block.message.body.signed_execution_payload_bid.message;
+        let mut signed = p2p_wire::testkit::gloas_envelope::<consensus_types::Minimal>(
+            block.message.slot,
+            vec![],
+        );
+        signed.message.beacon_block_root = block.message.tree_hash_root();
+        signed.message.parent_beacon_block_root = block.message.parent_root;
+        signed.message.builder_index = bid.builder_index;
+        signed.message.payload.slot_number = block.message.slot;
+        signed.message.payload.prev_randao = bid.prev_randao;
+        signed.message.payload.gas_limit = bid.gas_limit;
+        signed.message.payload.block_hash = bid.block_hash;
+        signed.message.payload.parent_hash = bid.parent_block_hash;
+        signed.message.execution_requests = block.message.body.parent_execution_requests.clone();
+        Envelope {
+            slot: block.message.slot,
+            ssz: signed.as_ssz_bytes(),
+            ..Default::default()
+        }
+    }
+
+    /// A matching Gloas envelope is kept. A wrong root, slot, or bid field is refused.
+    #[test]
+    fn envelope_matches_the_gloas_block_and_bid() {
+        let mut block = p2p_wire::testkit::gloas_block::<consensus_types::Minimal>(32);
+        block
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .execution_requests_root = block
+            .message
+            .body
+            .parent_execution_requests
+            .tree_hash_root();
+        let blocks = [block_envelope(32, block.as_ssz_bytes())];
+        let good = matching_envelope(&block);
+        assert!(
+            envelope_matches::<consensus_types::Minimal>(&good, &blocks),
+            "an envelope that matches the block and bid is kept"
+        );
+        let mut bad_root = matching_envelope(&block);
+        let mut signed = consensus_types::gloas::SignedExecutionPayloadEnvelope::<
+            consensus_types::Minimal,
+        >::from_ssz_bytes(&bad_root.ssz)
+        .unwrap();
+        signed.message.beacon_block_root = consensus_types::primitives::Root::repeat_byte(0xee);
+        bad_root.ssz = signed.as_ssz_bytes();
+        assert!(
+            !envelope_matches::<consensus_types::Minimal>(&bad_root, &blocks),
+            "an envelope with another block root is refused"
+        );
+        let mut bad_hash = matching_envelope(&block);
+        let mut signed = consensus_types::gloas::SignedExecutionPayloadEnvelope::<
+            consensus_types::Minimal,
+        >::from_ssz_bytes(&bad_hash.ssz)
+        .unwrap();
+        signed.message.payload.block_hash = consensus_types::primitives::Root::repeat_byte(0xee);
+        bad_hash.ssz = signed.as_ssz_bytes();
+        assert!(
+            !envelope_matches::<consensus_types::Minimal>(&bad_hash, &blocks),
+            "an envelope whose block hash is not the bid is refused"
+        );
+        let fulu = p2p_wire::testkit::fulu_block::<consensus_types::Minimal>(12);
+        let fulu_blocks = [block_envelope(12, fulu.as_ssz_bytes())];
+        assert!(
+            !envelope_matches::<consensus_types::Minimal>(&good, &fulu_blocks),
+            "an envelope attached to a Fulu block is refused"
         );
     }
 }
