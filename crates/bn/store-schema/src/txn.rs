@@ -72,8 +72,6 @@
 //! }
 //! ```
 
-use std::collections::BTreeSet;
-
 use libmdbx::{
     Cursor, Decodable, NoWriteMap, Table, Transaction, TransactionKind, WriteFlags, RO, RW,
 };
@@ -320,83 +318,103 @@ pub fn commit(txn: RwTxn<'_>, update: Update) -> Result<Option<Stamp>> {
 /// ([`CONTIGUOUS_FROM_KEY`]).
 const OPEN_META_KEYS: [&[u8]; 2] = [SCHEMA_VERSION_KEY, CONTIGUOUS_FROM_KEY];
 
-/// What the writer's open transaction held before its `upgrade` hook ran ([`open_rows`]), for
-/// [`commit_open`] to tell which rows the open added.
-#[derive(Debug)]
-pub(crate) struct OpenRows {
-    /// The row count of each table of [`TABLES`], in that order.
-    entries: [usize; TABLES.len()],
-    /// The keys of `meta`'s rows.
-    meta: BTreeSet<Vec<u8>>,
-}
-
-/// The rows of every table of [`TABLES`] as `txn` sees them: each one's row count, and the keys
-/// of `meta` (a few small rows). Every table must exist.
-pub(crate) fn open_rows(txn: &RwTxn<'_>) -> Result<OpenRows> {
-    let mut entries = [0; TABLES.len()];
-    for (count, table) in entries.iter_mut().zip(TABLES) {
-        *count = txn.0.table_stat(&txn.open_table(Some(table))?)?.entries();
-    }
-    Ok(OpenRows { entries, meta: meta_keys(txn)? })
-}
-
-/// The keys of `meta`'s rows as `txn` sees them.
-fn meta_keys(txn: &RwTxn<'_>) -> Result<BTreeSet<Vec<u8>>> {
-    let meta = txn.open_table(Some(META))?;
-    let mut keys = BTreeSet::new();
-    for row in txn.cursor(&meta)?.iter::<Vec<u8>, ()>() {
-        keys.insert(row?.0);
-    }
-    Ok(keys)
-}
-
-/// The commit of the writer's open ([`crate::env::open_writer_with`], its only caller), `before`
-/// what its transaction held before the `upgrade` hook ran ([`open_rows`]). With a stamp
-/// stored, before the hook and at this commit, it is [`commit`] with [`Update::Carry`].
-/// Otherwise, before the first stamp, it commits no stamp row, and is refused
-/// ([`Error::StampMissing`]) if `blocks` or `block_index` holds a row (a store written raw, or
-/// a v1 store with blocks and no stamp), or if the open added a row to any table: more rows in
-/// a table than `before` counted, or a `meta` key it does not have, but for the schema version's
-/// and the column migration's ([`OPEN_META_KEYS`]). The rule is that the open adds no row, not
-/// that the store holds none: an unstamped store with rows and no block (a probe store's
-/// columns and custody) opens, and a migration may rewrite or delete its rows. The rows are
-/// counted, so a hook that deletes a row and adds another to the same table, other than `meta`,
-/// is not told apart from one that rewrites a row. Apart from [`Update::Carry`], which refuses
-/// every commit before the first stamp, so the open of a fresh store still commits.
-pub(crate) fn commit_open(txn: RwTxn<'_>, before: &OpenRows) -> Result<Option<Stamp>> {
+/// The commit of the writer's open ([`crate::env::open_writer_with`], its only caller), `created`
+/// the tables its transaction created. With a stamp stored, before the open and at this commit,
+/// it is [`commit`] with [`Update::Carry`]. Otherwise, before the first stamp, it commits no
+/// stamp row, and is refused ([`Error::StampMissing`]) if `blocks` or `block_index` holds a row
+/// (a store written raw, or a v1 store with blocks and no stamp), or if the open added a row to
+/// any table: a key that the table did not hold when the open began, but for the `meta` rows of
+/// the schema version and of the column migration ([`OPEN_META_KEYS`]). Apart from
+/// [`Update::Carry`], which refuses every commit before the first stamp, so the open of a fresh
+/// store still commits.
+///
+/// The rule is that the open adds no row, not that the store holds none. An unstamped store with
+/// rows and no block (the columns and custody of a store from before the stamp) opens, and a
+/// migration may delete its rows or rewrite their values: only the keys are compared.
+///
+/// cl-chain-columns' migration of such a store depends on that. It runs in the open, so it
+/// commits here, before cl-chain gives the store its first stamp. It rewrites the values of
+/// `column_links` rows that are there (legacy pending links), and it writes one `meta` row,
+/// [`CONTIGUOUS_FROM_KEY`], which it may add. A migration that adds any other row must wait for
+/// the first stamp.
+pub(crate) fn commit_open(txn: RwTxn<'_>, created: &[&'static str]) -> Result<Option<Stamp>> {
     let stamp = stamp::read(&txn)?;
-    if stamp.is_none() || !before.meta.contains(STAMP_KEY) {
-        unstamped(&txn, before)?;
+    {
+        // The env as the open found it: a read transaction does not see `txn`'s writes.
+        let found = Found { txn: txn.0.db().begin_ro_txn()?, created };
+        if stamp.is_none() || !found.has(META, STAMP_KEY)? {
+            unstamped(&txn, &found)?;
+        }
     }
     write(txn, stamp)
 }
 
+/// The env as the writer's open found it, for [`commit_open`] to tell which rows the open added.
+/// Read from the env and not kept in memory: a column store can hold millions of keys.
+struct Found<'env, 'a> {
+    /// Begun while the open's write transaction is not committed.
+    txn: Transaction<'env, RO, NoWriteMap>,
+    /// The tables that were not there. MDBX shares a table's handle between the transactions of
+    /// an env, so `txn` would open one of these and then fail to read it (`MDBX_BAD_DBI`).
+    created: &'a [&'static str],
+}
+
+impl Found<'_, '_> {
+    /// The table `name`, `None` if it was not there.
+    fn table(&self, name: &str) -> Result<Option<Table<'_>>> {
+        if self.created.contains(&name) {
+            return Ok(None);
+        }
+        Ok(Some(self.txn.open_table(Some(name))?))
+    }
+
+    /// Whether `table` held a row at `key`.
+    fn has(&self, table: &str, key: &[u8]) -> Result<bool> {
+        match self.table(table)? {
+            Some(table) => Ok(self.txn.get::<()>(&table, key)?.is_some()),
+            None => Ok(false),
+        }
+    }
+}
+
 /// The open's rules before the first stamp: `blocks` and `block_index` are empty as `txn` sees
-/// them, else [`Error::StampMissing`] naming the first that is not; then no table has a row
-/// `before` does not have ([`commit_open`]), else [`Error::StampMissing`] naming the first, in
-/// [`TABLES`] order, that has.
-fn unstamped(txn: &RwTxn<'_>, before: &OpenRows) -> Result<()> {
+/// them, else [`Error::StampMissing`] naming the first that is not; then no table has a row that
+/// it did not have in `found` ([`commit_open`]), else [`Error::StampMissing`] naming the first,
+/// in [`TABLES`] order, that has.
+fn unstamped(txn: &RwTxn<'_>, found: &Found<'_, '_>) -> Result<()> {
     for table in [BLOCKS, BLOCK_INDEX] {
         let handle = txn.open_table(Some(table))?;
         if txn.cursor(&handle)?.first::<(), ()>()?.is_some() {
             return Err(Error::StampMissing { table });
         }
     }
-    let after = open_rows(txn)?;
-    for ((table, was), now) in TABLES.into_iter().zip(before.entries).zip(after.entries) {
-        let added = if table == META {
-            after
-                .meta
-                .iter()
-                .any(|key| !before.meta.contains(key) && !OPEN_META_KEYS.contains(&&key[..]))
-        } else {
-            now > was
-        };
-        if added {
+    for table in TABLES {
+        if adds_row(txn, found, table)? {
             return Err(Error::StampMissing { table });
         }
     }
     Ok(())
+}
+
+/// Whether `table` has a key in `txn` that it did not have in `found`, but for
+/// [`OPEN_META_KEYS`].
+fn adds_row(txn: &RwTxn<'_>, found: &Found<'_, '_>, table: &str) -> Result<bool> {
+    let now = txn.open_table(Some(table))?;
+    let was = found.table(table)?;
+    for row in txn.cursor(&now)?.iter::<Vec<u8>, ()>() {
+        let (key, ()) = row?;
+        if table == META && OPEN_META_KEYS.contains(&&key[..]) {
+            continue;
+        }
+        let held = match &was {
+            Some(was) => found.txn.get::<()>(was, &key)?.is_some(),
+            None => false,
+        };
+        if !held {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// [`Update::New`]'s rules for `new` over the `stored` stamp.
