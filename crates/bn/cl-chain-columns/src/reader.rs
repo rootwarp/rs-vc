@@ -380,7 +380,7 @@ impl Snapshot<'_> {
     /// The stored custody record, `None` before the first
     /// [`ColumnWriter::set_custody`](crate::ColumnWriter::set_custody) or
     /// [`ColumnWriter::set_cgc`](crate::ColumnWriter::set_cgc). After `set_cgc` alone the other
-    /// values read 0.
+    /// values read 0. A configured-supernode flag above 1 is [`Error::Corrupt`].
     pub fn custody(&self) -> Result<Option<CustodyRecord>> {
         let txn = &self.txn;
         let Some(cgc) = meta_u64(txn, CGC_KEY)? else {
@@ -393,7 +393,11 @@ impl Snapshot<'_> {
             metadata_seq: value(METADATA_SEQ_KEY)?,
             advertised_cgc: value(ADVERTISED_CGC_KEY)?,
             attnets: value(ATTNETS_KEY)?,
-            configured_supernode: value(CONFIGURED_SUPERNODE_KEY)? != 0,
+            configured_supernode: match value(CONFIGURED_SUPERNODE_KEY)? {
+                0 => false,
+                1 => true,
+                _ => return Err(Error::Corrupt { table: META_TABLE }),
+            },
         }))
     }
 

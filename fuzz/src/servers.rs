@@ -100,7 +100,7 @@ pub(crate) fn block_root(n: u8) -> [u8; 32] {
 }
 
 /// What `open` opens in a temporary directory, which goes at once: an open env does not need its path,
-/// and libFuzzer ends the process without a destructor.
+/// and a crash ends the process without a destructor.
 fn detached<T>(open: impl FnOnce(&Path) -> T) -> T {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let opened = open(dir.path());
