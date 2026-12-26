@@ -1111,6 +1111,49 @@ fn an_unstamped_store_opens_when_its_upgrade_only_rewrites_rows() {
     drop(env::open_writer(dir.path(), opts()).expect("opens again"));
 }
 
+/// A row is told by its key, not by the row count of its table: on an unstamped store, an
+/// `upgrade` hook that deletes one row of a table and puts another key in it is refused,
+/// [`Error::StampMissing`] naming that table, and every row stays as it was. The new key sorts
+/// before the deleted one or after it.
+#[test]
+fn an_unstamped_open_refuses_a_row_swapped_for_another() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let root = [0xaa; 32];
+    let (column, link) = (column_key(5, &root, 1), [0xbb; 32]);
+    let slot = 5u64.to_be_bytes();
+    let seeded: [(&str, &[u8], &[u8]); 4] = [
+        (COLUMNS, &column, b"column"),
+        (COLUMN_ROOTS, &root, &slot),
+        (COLUMN_LINKS, &link, b"link"),
+        (META, b"cgc", &slot),
+    ];
+    {
+        let writer = env::open_writer(dir.path(), opts()).unwrap();
+        txn::seed_unstamped_rows(&writer, &seeded).unwrap();
+    }
+    let before = env_rows(dir.path());
+    for (table, key, value) in seeded {
+        for last_byte in [0x00, 0xff] {
+            let mut other = key.to_vec();
+            *other.last_mut().unwrap() = last_byte;
+            let err = env::open_writer_with(dir.path(), opts(), |txn, _| {
+                let handle = txn.open_table(Some(table)).unwrap();
+                assert!(txn.del(&handle, key, None).unwrap());
+                put_rows(txn, &[(table, &other, value)]);
+                Ok::<_, Error>(())
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::StampMissing { table: t } if t == table),
+                "{table}: {err:?}"
+            );
+            assert_eq!(env_rows(dir.path()), before, "{table}: the refused open wrote");
+        }
+    }
+    drop(env::open_writer(dir.path(), opts()).expect("the store still opens"));
+}
+
 /// V1: a newer schema version refuses the writer and the reader, and the refused writer
 /// neither upgrades nor downgrades anything: no table is created, the version row stays.
 #[test]

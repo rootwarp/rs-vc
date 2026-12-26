@@ -263,6 +263,110 @@ mod tests {
 
     use super::testkit::closed_tempdir;
     use super::*;
+    use crate::network::testkit::devnet;
+    use cl_chain_columns::{keys, BlockLink, WriterOptions, MIN_MAX_SIZE};
+    use consensus_types::Minimal;
+    use ssz::Encode as _;
+    use store_schema::{env, stamp, txn};
+    use tree_hash::TreeHash as _;
+
+    const OPTIONS: WriterOptions = WriterOptions {
+        max_size: MIN_MAX_SIZE,
+    };
+
+    fn anchor(slot: u64) -> Anchor {
+        let block = p2p_wire::testkit::fulu_block::<Minimal>(slot);
+        Anchor {
+            root: block.message.tree_hash_root().0,
+            ssz: block.as_ssz_bytes(),
+        }
+    }
+
+    fn stamp_with(writer: &ColumnWriter, anchor: &Anchor) -> Result<Stamp, OpenError> {
+        stamp_from_anchor::<Minimal>(writer, devnet().config().fork_schedule(), anchor)
+    }
+
+    /// The stamp in the store, and whether it has the block of `anchor`.
+    fn stored(writer: &ColumnWriter, anchor: &Anchor) -> (Option<Stamp>, bool) {
+        let txn = writer.reader().read_txn().unwrap();
+        let block = blocks::stored(&txn, &anchor.root).unwrap();
+        (stamp::read(&txn).unwrap(), block.is_some())
+    }
+
+    /// An anchor whose block has another root is refused, and the block that was put before the
+    /// roots were compared is not in the store, and no stamp is. The right anchor then stamps it.
+    #[test]
+    fn an_anchor_with_another_root_stores_no_block_and_no_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ColumnWriter::open_with(dir.path(), OPTIONS).unwrap();
+        let right = anchor(8);
+        let wrong = Anchor {
+            root: [9; 32],
+            ..right.clone()
+        };
+        let err = stamp_with(&writer, &wrong).unwrap_err().to_string();
+        assert!(err.contains("not the finalized root 0x0909"), "{err}");
+        assert_eq!(stored(&writer, &right), (None, false));
+        let stamp = stamp_with(&writer, &right).unwrap();
+        assert_eq!(stored(&writer, &right), (Some(stamp), true));
+    }
+
+    /// A store that has a stamp keeps it when it is opened again, and does not read the anchor:
+    /// one that would be refused on a new store changes nothing.
+    #[test]
+    fn a_stamped_store_does_not_read_its_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = anchor(8);
+        let writer = ColumnWriter::open_with(dir.path(), OPTIONS).unwrap();
+        let stamp = stamp_with(&writer, &first).unwrap();
+        drop(writer);
+        let writer = ColumnWriter::open_with(dir.path(), OPTIONS).unwrap();
+        let unreadable = Anchor {
+            root: [9; 32],
+            ssz: vec![],
+        };
+        assert_eq!(stamp_with(&writer, &unreadable).unwrap(), stamp);
+        assert_eq!(stored(&writer, &first), (Some(stamp), true));
+    }
+
+    /// A store from before the stamp, with a column, its custody and a link of the old layout:
+    /// it opens with no stamp and its link migrated, then the anchor stamps it, and it keeps its
+    /// column and custody. It opens again with that stamp.
+    #[test]
+    fn an_unstamped_store_with_columns_is_stamped_and_keeps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, slot) = ([0xaa; 32], 7u64);
+        let old_link = [&[3][..], &[0xbb; 32]].concat();
+        let column = keys::column_key(slot, &root, 0);
+        let env = env::open_writer(dir.path(), OPTIONS).unwrap();
+        let rows: [(&str, &[u8], &[u8]); 4] = [
+            (keys::COLUMNS_TABLE, &column, b"column"),
+            (keys::ROOTS_TABLE, &root, &slot.to_be_bytes()),
+            (keys::LINKS_TABLE, &root, &old_link),
+            (keys::META_TABLE, keys::CGC_KEY, &8u64.to_be_bytes()),
+        ];
+        txn::seed_unstamped_rows(&env, &rows).unwrap();
+        drop(env);
+
+        let anchor = anchor(8);
+        let holds_its_rows = |writer: &ColumnWriter| {
+            let reader = writer.reader();
+            assert_eq!(reader.get(&root, 0).unwrap(), Some(b"column".to_vec()));
+            assert_eq!(reader.slot_of(&root).unwrap(), Some(slot));
+            assert_eq!(reader.link_of(&root).unwrap(), Some(BlockLink::Gap));
+            assert_eq!(reader.contiguous_from().unwrap(), Some(slot));
+            assert_eq!(reader.cgc().unwrap(), Some(8));
+        };
+        let writer = ColumnWriter::open_with(dir.path(), OPTIONS).unwrap();
+        holds_its_rows(&writer);
+        assert_eq!(stored(&writer, &anchor), (None, false));
+        let stamp = stamp_with(&writer, &anchor).unwrap();
+        holds_its_rows(&writer);
+        drop(writer);
+        let writer = ColumnWriter::open_with(dir.path(), OPTIONS).unwrap();
+        holds_its_rows(&writer);
+        assert_eq!(stored(&writer, &anchor), (Some(stamp), true));
+    }
 
     #[test]
     fn the_store_dir_is_created_once_and_opened_again() {

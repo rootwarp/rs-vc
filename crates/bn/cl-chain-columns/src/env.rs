@@ -26,6 +26,11 @@ pub(crate) fn open_rw(path: &Path, opts: WriterOptions) -> Result<WriterEnv> {
 }
 
 /// The column tables' migration. `created` names the tables this open created.
+///
+/// It commits with the open, so on a store with no stamp yet it commits before the first stamp.
+/// There it may only rewrite or delete rows that the store holds, and add
+/// [`CONTIGUOUS_FROM_KEY`]'s: the open is refused if it adds another
+/// ([`store_schema::Error::StampMissing`]).
 fn migrate(txn: &RwTxn<'_>, created: &[&'static str]) -> Result<()> {
     // An env written before the links table existed: its blocks have no links, so none of
     // them can be chained to; claim nothing up to and including its highest stored block.
