@@ -50,11 +50,13 @@
 //!
 //! # Backfill
 //!
-//! A batch with `backfill` has blocks below the anchor only. It takes another way
-//! ([`crate::import::backfill`]): it is checked as a whole, and `imported` is the number of its blocks
-//! if each one is stored, else 0. `failed_item` is a block that does not decode or does not link, and
-//! nothing for each other error. `ERROR_CODE_INVALID` says that a block is not the parent of the one after it in
-//! the batch, or that a signature is not valid. `ERROR_CODE_NOT_FOUND` says that the last block is not the
+//! A batch with `backfill` has blocks below the anchor, and the payload envelopes of its Gloas
+//! blocks. It takes another way ([`crate::import::backfill`]): it is checked as a whole, and
+//! `imported` is the number of its blocks if each one is stored, else 0. `failed_item` is a block
+//! that does not decode or does not link, or an envelope that does not match, and nothing for each
+//! other error. `ERROR_CODE_INVALID` says that a block is not the parent of the one after it in
+//! the batch, that a signature is not valid, or that an envelope does not match its block.
+//! `ERROR_CODE_NOT_FOUND` says that the last block is not the
 //! parent of the lowest stored block. `GetChainStatus` says which one is next.
 //!
 //! # Not served yet
@@ -525,9 +527,6 @@ impl<E: Preset> Importer<E> {
         let Some(backfill) = &self.backfill else {
             return Err(no_verdict("no backfill import here"));
         };
-        if !batch.payload_envelopes.is_empty() {
-            return Err(no_verdict("a backfill batch has blocks only"));
-        }
         let mut blocks = Vec::with_capacity(batch.blocks.len());
         for (at, wire) in (0u32..).zip(batch.blocks) {
             let dropped = dropped.remove(&(at as usize));
@@ -536,9 +535,17 @@ impl<E: Preset> Importer<E> {
                 .map_err(|failure| failure.of(Item::Block(at)))?;
             blocks.push(wire.ssz);
         }
+        let mut envelopes = Vec::with_capacity(batch.payload_envelopes.len());
+        let envelope_base = blocks.len();
+        for (at, wire) in (0u32..).zip(batch.payload_envelopes) {
+            let dropped = dropped.remove(&(envelope_base + at as usize));
+            usable(&wire, dropped, PayloadType::SignedExecutionPayloadEnvelope)
+                .map_err(|failure| failure.of(Item::PayloadEnvelope(at)))?;
+            envelopes.push(wire.ssz);
+        }
         let count = blocks.len() as u64;
         let place = self.place.clone();
-        backfill.import_holding(blocks, place).await?;
+        backfill.import_holding(blocks, envelopes, place).await?;
         *imported = count;
         Ok(())
     }
@@ -743,7 +750,18 @@ impl From<BackfillError> for Failure {
             BackfillError::NotLinked { at, root, .. } => (ErrorCode::Invalid, Some(at), Some(root)),
             BackfillError::NotNext { at, root, .. } => (ErrorCode::NotFound, Some(at), Some(root)),
             BackfillError::Genesis { at } => (ErrorCode::ResourceUnavailable, Some(at), None),
-            BackfillError::BadSignature => (ErrorCode::Invalid, None, None),
+            BackfillError::BadSignature | BackfillError::BadEnvelopeSignature => {
+                (ErrorCode::Invalid, None, None)
+            }
+            BackfillError::EnvelopeDecode { at, .. } | BackfillError::BadEnvelope { at, .. } => {
+                return Self {
+                    item: Some(Item::PayloadEnvelope(at)),
+                    needs: None,
+                    root: None,
+                    code: ErrorCode::Invalid,
+                    why,
+                };
+            }
             BackfillError::NoAnchor | BackfillError::NoVerdict(_) | BackfillError::Store(_) => {
                 (ErrorCode::ResourceUnavailable, None, None)
             }

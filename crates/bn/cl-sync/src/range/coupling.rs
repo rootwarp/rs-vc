@@ -4,9 +4,8 @@
 //! An envelope whose custody columns are missing is [`DaFlag::Pending`].
 
 use consensus_types::das::custody_columns;
-use consensus_types::gloas::{
-    DataColumnSidecar, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
-};
+use consensus_types::forked::SignedBeaconBlock;
+use consensus_types::gloas::{DataColumnSidecar, SignedExecutionPayloadEnvelope};
 use consensus_types::primitives::{Root, U256};
 use consensus_types::EthSpec;
 use ethswarm_proto::common::Envelope;
@@ -127,16 +126,7 @@ pub fn couple<E: EthSpec>(
     let mut by_root = HashMap::with_capacity(blocks.len());
     let mut needs = HashMap::with_capacity(blocks.len());
     for block in blocks {
-        let signed = SignedBeaconBlock::<E>::from_ssz_bytes(&block.ssz)
-            .map_err(|_| CouplingError::Decode)?;
-        let root = signed.message.tree_hash_root();
-        let blobs = !signed
-            .message
-            .body
-            .signed_execution_payload_bid
-            .message
-            .blob_kzg_commitments
-            .is_empty();
+        let (root, blobs) = block_key::<E>(&block.ssz)?;
         by_root.insert(root, block.slot);
         needs.insert(root, blobs);
     }
@@ -150,6 +140,9 @@ pub fn couple<E: EthSpec>(
         let Some(&block_slot) = by_root.get(&root) else {
             return Err(CouplingError::UnknownEnvelope { root });
         };
+        if fulu_root::<E>(blocks, root) {
+            return Err(CouplingError::UnknownEnvelope { root });
+        }
         if envelope.slot != block_slot || signed.message.payload.slot_number != block_slot {
             return Err(CouplingError::SlotMismatch { root });
         }
@@ -188,9 +181,7 @@ pub fn couple<E: EthSpec>(
 
     let mut items = Vec::with_capacity(blocks.len());
     for block in blocks {
-        let signed = SignedBeaconBlock::<E>::from_ssz_bytes(&block.ssz)
-            .map_err(|_| CouplingError::Decode)?;
-        let root = signed.message.tree_hash_root();
+        let (root, _) = block_key::<E>(&block.ssz)?;
         let da = if !needs.get(&root).copied().unwrap_or(false) {
             DaFlag::NotNeeded
         } else if custody_complete(have.get(&root), &custody) {
@@ -206,6 +197,36 @@ pub fn couple<E: EthSpec>(
         payload_envelopes,
         data_columns,
         items,
+    })
+}
+
+/// The root of a Fulu or Gloas block, and whether it has blob commitments.
+fn block_key<E: EthSpec>(ssz: &[u8]) -> Result<(Root, bool), CouplingError> {
+    if let Ok(signed) = consensus_types::gloas::SignedBeaconBlock::<E>::from_ssz_bytes(ssz) {
+        let blobs = !signed
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .blob_kzg_commitments
+            .is_empty();
+        return Ok((signed.message.tree_hash_root(), blobs));
+    }
+    let SignedBeaconBlock::Fulu(signed) =
+        SignedBeaconBlock::<E>::from_ssz_bytes_for_fork(ssz, consensus_types::ForkName::Fulu)
+            .map_err(|_| CouplingError::Decode)?
+    else {
+        return Err(CouplingError::Decode);
+    };
+    let blobs = !signed.message.body.blob_kzg_commitments.is_empty();
+    Ok((signed.message.tree_hash_root(), blobs))
+}
+
+/// Whether `root` is a Fulu block of `blocks`.
+fn fulu_root<E: EthSpec>(blocks: &[Envelope], root: Root) -> bool {
+    blocks.iter().any(|block| {
+        consensus_types::fulu::SignedBeaconBlock::<E>::from_ssz_bytes(&block.ssz)
+            .is_ok_and(|signed| signed.message.tree_hash_root() == root)
     })
 }
 

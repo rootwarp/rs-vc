@@ -12,7 +12,7 @@ use consensus_types::gloas::{
 use consensus_types::primitives::{Root, U256};
 use consensus_types::Mainnet;
 use ethswarm_proto::common::{Envelope, PayloadType};
-use p2p_wire::testkit::{gloas_block, gloas_envelope, gloas_sidecar};
+use p2p_wire::testkit::{fulu_block, gloas_block, gloas_envelope, gloas_sidecar};
 use ssz::{Decode, Encode};
 use tree_hash::TreeHash;
 
@@ -517,5 +517,35 @@ fn split_keeps_columns_with_their_block() {
     assert_eq!(
         leaked, 0,
         "split does not attach the first block columns to a later slot"
+    );
+}
+
+/// A Fulu block couples with no envelope. An envelope that names that Fulu block is refused.
+#[test]
+fn a_fulu_block_couples_with_no_envelope() {
+    let mut block = fulu_block::<E>(START);
+    block.message.parent_root = Root::repeat_byte(START as u8);
+    let root = block.message.tree_hash_root();
+    let wire = Envelope {
+        fork_digest: digest(),
+        slot: START,
+        root: root.to_vec(),
+        ssz: block.as_ssz_bytes(),
+        payload_type: PayloadType::SignedBeaconBlock as i32,
+        ..Default::default()
+    };
+    let coupled = couple::<E>(std::slice::from_ref(&wire), &[], &[], &custody())
+        .expect("a Fulu block couples with no envelope");
+    assert_eq!(coupled.blocks.len(), 1, "the Fulu block stays in the batch");
+    assert!(
+        coupled.payload_envelopes.is_empty(),
+        "a Fulu block has no payload envelope"
+    );
+    let envelope = envelope_of(START, root);
+    let error = couple::<E>(&[wire], &[envelope], &[], &custody())
+        .expect_err("an envelope on a Fulu block");
+    assert!(
+        matches!(error, CouplingError::UnknownEnvelope { root: named } if named == root),
+        "{error:?}"
     );
 }

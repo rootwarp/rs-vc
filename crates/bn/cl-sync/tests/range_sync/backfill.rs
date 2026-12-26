@@ -281,6 +281,55 @@ async fn slots_that_one_peer_calls_empty_are_asked_again() {
     assert_eq!(state.reports, [report]);
 }
 
+/// A backfill batch of Gloas blocks carries the payload envelope of each of those slots.
+#[tokio::test]
+async fn a_backfill_batch_carries_the_envelopes_of_its_gloas_slots() {
+    let sync = start(&[peer("a", 2)], 2, QUICK, &[]).await;
+    sync.batches(2).await;
+    let state = sync.state();
+    assert_eq!(
+        state.below.batches.first().map(Vec::as_slice),
+        Some(batch(32..64).as_slice()),
+        "the first backfill batch has the Gloas blocks below the anchor"
+    );
+    assert_eq!(
+        state.below.envelopes.first().map(Vec::as_slice),
+        Some(batch(32..64).as_slice()),
+        "the first backfill batch carries the envelope of each Gloas slot"
+    );
+}
+
+/// An envelope that does not match its Gloas block is a fault of the peer, and cl-chain gets no batch.
+#[tokio::test]
+async fn a_mismatched_envelope_is_a_fault_of_the_peer() {
+    let setup = |script: &Script| {
+        anchored(script, 2, 64);
+        script.state().bad_envelope = true;
+        script.state().reported_stay = true;
+    };
+    let sync = Sync::start_with(&[peer("a", 2), peer("b", 2)], &[], QUICK, setup).await;
+    let reported = async {
+        while sync.state().reports.is_empty() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), reported)
+        .await
+        .expect("the peer of a mismatched envelope is reported");
+    let state = sync.state();
+    assert!(
+        state.below.batches.is_empty(),
+        "a mismatched envelope is not sent to cl-chain: {:?}",
+        state.below.batches
+    );
+    let report = ("a".to_owned(), i32::MIN, "invalid_block".to_owned());
+    assert_eq!(
+        state.reports,
+        [report],
+        "the peer of the envelope is at fault"
+    );
+}
+
 /// The last slots of the window are empty. The window moves up, and a batch with no blocks completes it.
 #[tokio::test]
 async fn an_empty_batch_completes_the_window() {

@@ -32,7 +32,9 @@ use ipc::ContractError;
 use network_config::{ChainConfig, Genesis};
 use p2p::network_service_server::{NetworkService, NetworkServiceServer};
 use p2p::response_chunk::Result as Item;
+use p2p_wire::testkit::gloas_envelope;
 use pb::import_service_server::{ImportService, ImportServiceServer};
+use ssz::{Decode, Encode};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -48,6 +50,7 @@ use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::tokio_stream::{iter, pending, StreamExt};
 use tonic::service::Routes;
 use tonic::{Request, Response, Status, Streaming};
+use tree_hash::TreeHash;
 
 /// The finalized epoch of cl-chain. Its checkpoint is the block [`ANCHOR`] at slot [`START`].
 const EPOCH: u64 = 353_024;
@@ -137,6 +140,8 @@ struct Below {
     complete: bool,
     /// The slots of each `backfill` batch.
     batches: Vec<Vec<u64>>,
+    /// The slots of the payload envelopes of each `backfill` batch.
+    envelopes: Vec<Vec<u64>>,
     /// It takes this many batches before `refusals`.
     takes: usize,
     /// The next answers to one: the code, and the block that cl-chain names.
@@ -166,6 +171,8 @@ struct State {
     taken: Vec<u64>,
     /// The first slot of each `ImportBatch` request.
     imports: Vec<u64>,
+    /// When set, a peer returns an envelope whose block root does not match.
+    bad_envelope: bool,
     /// The peer, the first slot and the number of slots of each `RequestBlocksByRange`.
     asked: Vec<(String, u64, u64)>,
     /// How many requests there were at each `GetChainStatus`.
@@ -283,6 +290,13 @@ impl Script {
             Some(below.refusals.remove(0))
         };
         below.batches.push(slots.clone());
+        below.envelopes.push(
+            batch
+                .payload_envelopes
+                .iter()
+                .map(|item| item.slot)
+                .collect(),
+        );
         let mut answer = pb::ImportBatchResponseBody {
             batch_id: batch.batch_id.clone(),
             request_id: batch.request_id,
@@ -338,6 +352,43 @@ impl Script {
 /// `parent_root` in the SSZ bytes of a signed Gloas block (`chain_blocks` asserts the place).
 fn parent_of(block: &Envelope) -> Root {
     Root::from_slice(&block.ssz[116..148])
+}
+
+/// The envelope that matches `block` and its bid. `bad` names another block root.
+fn envelope_of(block: &Envelope, bad: bool) -> Option<Envelope> {
+    let signed =
+        consensus_types::gloas::SignedBeaconBlock::<Mainnet>::from_ssz_bytes(&block.ssz).ok()?;
+    let bid = &signed.message.body.signed_execution_payload_bid.message;
+    let mut envelope = gloas_envelope::<Mainnet>(signed.message.slot, vec![]);
+    envelope.message.beacon_block_root = if bad {
+        Root::repeat_byte(0xee)
+    } else {
+        signed.message.tree_hash_root()
+    };
+    envelope.message.parent_beacon_block_root = signed.message.parent_root;
+    envelope.message.builder_index = bid.builder_index;
+    envelope.message.payload.slot_number = signed.message.slot;
+    envelope.message.payload.prev_randao = bid.prev_randao;
+    envelope.message.payload.gas_limit = bid.gas_limit;
+    envelope.message.payload.block_hash = bid.block_hash;
+    envelope.message.payload.parent_hash = bid.parent_block_hash;
+    envelope.message.execution_requests = consensus_types::gloas::ExecutionRequests {
+        deposits: Default::default(),
+        withdrawals: Default::default(),
+        consolidations: Default::default(),
+        builder_deposits: Default::default(),
+        builder_exits: Default::default(),
+    };
+    Some(Envelope {
+        fork_digest: v1_link()
+            .fork_digest_at_slot(signed.message.slot)
+            .expect("scheduled")
+            .to_vec(),
+        slot: signed.message.slot,
+        payload_type: PayloadType::SignedExecutionPayloadEnvelope as i32,
+        ssz: envelope.as_ssz_bytes(),
+        ..Default::default()
+    })
 }
 
 /// `check_batch` of `cl_chain::import::service`, which is private, and its checks of each block.
@@ -527,6 +578,48 @@ impl NetworkService for Script {
         }
     }
 
+    async fn request_payload_envelopes_by_range(
+        &self,
+        request: Request<p2p::RequestPayloadEnvelopesByRangeRequest>,
+    ) -> Result<Response<Self::RequestPayloadEnvelopesByRangeStream>, Status> {
+        let request = request.into_inner();
+        let peer = request.target.unwrap().peer.unwrap();
+        let (start, count) = (request.start_slot, request.count);
+        let asked = {
+            let state = self.state();
+            let asked = state.peers.iter().find(|p| p.id == peer.id);
+            asked.expect("a peer of the list").clone()
+        };
+        let until = asked.last.min(start + count - 1);
+        let start = start.max(asked.first);
+        let count = (until + 1).saturating_sub(start);
+        let bad = self.state().bad_envelope;
+        let items: Vec<Item> = (start..start + count)
+            .filter_map(|slot| self.block(0, slot))
+            .enumerate()
+            .filter_map(|(i, block)| envelope_of(&block, bad).map(|item| (i, item)))
+            .map(|(i, envelope)| {
+                Item::Chunk(Envelope {
+                    seq: i as u64 + 1,
+                    ..envelope
+                })
+            })
+            .collect();
+        let (_, hello) = stream_hello(&v1_link().local()).unwrap();
+        let mut frames = vec![Ok(p2p::RequestPayloadEnvelopesByRangeResponse::hello(
+            hello,
+        ))];
+        for item in items {
+            let item = p2p::ResponseChunk {
+                peer: Some(peer.clone()),
+                result: Some(item),
+            };
+            let body = p2p::RequestPayloadEnvelopesByRangeResponseBody { item: Some(item) };
+            frames.push(Ok(p2p::RequestPayloadEnvelopesByRangeResponse::body(body)));
+        }
+        Ok(Response::new(Box::pin(iter(frames))))
+    }
+
     /// As cl-p2p does, a peer with a fault that ends the connection is gone.
     async fn report_peer(
         &self,
@@ -548,8 +641,6 @@ impl NetworkService for Script {
             -> Self::RequestDataColumnsByRangeStream;
         request_data_columns_by_root(RequestDataColumnsByRootRequest)
             -> Self::RequestDataColumnsByRootStream;
-        request_payload_envelopes_by_range(RequestPayloadEnvelopesByRangeRequest)
-            -> Self::RequestPayloadEnvelopesByRangeStream;
         request_payload_envelopes_by_root(RequestPayloadEnvelopesByRootRequest)
             -> Self::RequestPayloadEnvelopesByRootStream;
         confirm_data_columns(ConfirmDataColumnsRequest) -> p2p::ConfirmDataColumnsResponse;

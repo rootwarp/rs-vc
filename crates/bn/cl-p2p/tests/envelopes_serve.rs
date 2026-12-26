@@ -406,6 +406,23 @@ async fn envelopes_never_empty() {
     assert_eq!(ask(&mut peer, id, 38, 8).await, (vec![38], None));
 }
 
+/// `PayloadEnvelopesByRange` serves a held Gloas envelope below the finalized slot, and refuses a
+/// range that starts below the stored chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn payload_envelopes_by_range_serves_a_slot_below_the_finalized_anchor() {
+    let (mut peer, id, _dirs) = node(None, PayloadStatus::Full, true).await;
+    assert_eq!(
+        ask(&mut peer, id, 32, 1).await,
+        (vec![32], None),
+        "a held Gloas envelope below the finalized slot is served"
+    );
+    assert_eq!(
+        ask(&mut peer, id, 20, 4).await,
+        UNAVAILABLE,
+        "a range below the stored chain is refused"
+    );
+}
+
 /// An answer ends before a FULL block whose envelope is not stored, in cl-store's part and in
 /// cl-chain's, and is `3` when that is the first one. A cl-chain that refuses the call is `2`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

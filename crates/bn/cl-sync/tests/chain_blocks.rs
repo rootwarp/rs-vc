@@ -169,7 +169,23 @@ fn with_deposits(slot: u64, parent: Root, n: usize) -> gloas::SignedBeaconBlock<
     block.message.parent_root = parent;
     block.message.body.parent_execution_requests.deposits =
         ProgressiveVariableList::new(vec![deposit(); n]).expect("deposits are unbounded");
+    // A matching envelope can name empty requests, whose root the bid then holds.
     block
+        .message
+        .body
+        .signed_execution_payload_bid
+        .message
+        .execution_requests_root = empty_requests().tree_hash_root();
+    block
+}
+fn empty_requests() -> gloas::ExecutionRequests<Mainnet> {
+    gloas::ExecutionRequests {
+        deposits: Default::default(),
+        withdrawals: Default::default(),
+        consolidations: Default::default(),
+        builder_deposits: Default::default(),
+        builder_exits: Default::default(),
+    }
 }
 fn deposit() -> DepositRequest {
     DepositRequest {

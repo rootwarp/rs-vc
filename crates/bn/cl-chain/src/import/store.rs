@@ -551,13 +551,27 @@ impl ImportStore {
     pub(crate) fn write_backfill(
         &mut self,
         blocks: &[HashedBlock],
+        envelopes: &[Vec<u8>],
         window_start: Slot,
     ) -> Result<(), StoreError> {
         let Some(disk) = &self.disk else {
             return Ok(());
         };
         let txn = txn::begin(&disk.env)?;
-        if !backfill::extend(&txn, blocks, window_start)? {
+        let wrote_blocks = backfill::extend(&txn, blocks, window_start)?;
+        let mut wrote_envelopes = false;
+        for ssz in envelopes {
+            let Some((_, root)) = store_schema::envelopes::slot_and_root(ssz) else {
+                return Err(StoreError::Blocks(store_schema::Error::Envelope(
+                    "not the SSZ of an envelope",
+                )));
+            };
+            if store_schema::blocks::stored(&txn, &root)?.is_some() {
+                store_schema::envelopes::put(&txn, ssz)?;
+                wrote_envelopes = true;
+            }
+        }
+        if !wrote_blocks && !wrote_envelopes {
             return Ok(());
         }
         #[cfg(feature = "test-hooks")]
