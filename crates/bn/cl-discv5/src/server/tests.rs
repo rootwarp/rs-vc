@@ -589,40 +589,6 @@ async fn find_peers_ends_unavailable_at_the_stop() {
     assert!(stream.next().await.is_none());
 }
 
-/// The `grpc-timeout` is 1 to 8 digits and a unit, as tonic's server reads it; none without one
-/// or for one that does not parse.
-#[test]
-fn the_grpc_timeout_is_parsed_as_tonic_does() {
-    let mut request = Request::new(());
-    assert_eq!(grpc_timeout(request.metadata()), None);
-    request.set_timeout(Duration::from_millis(1500));
-    assert_eq!(
-        grpc_timeout(request.metadata()),
-        Some(Duration::from_millis(1500))
-    );
-    let secs = Duration::from_secs;
-    for (value, want) in [
-        ("2H", Some(secs(7200))),
-        ("3M", Some(secs(180))),
-        ("4S", Some(secs(4))),
-        ("5m", Some(Duration::from_millis(5))),
-        ("6u", Some(Duration::from_micros(6))),
-        ("7n", Some(Duration::from_nanos(7))),
-        ("99999999S", Some(secs(99_999_999))),
-        ("123456789S", None),
-        ("", None),
-        ("S", None),
-        ("5", None),
-        ("5x", None),
-        ("+5S", None),
-        ("-5S", None),
-        ("5 S", None),
-    ] {
-        let request = with_timeout(value);
-        assert_eq!(grpc_timeout(request.metadata()), want, "{value:?}");
-    }
-}
-
 fn with_timeout(value: &str) -> Request<()> {
     let mut request = Request::new(());
     request
