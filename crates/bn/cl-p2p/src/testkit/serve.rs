@@ -9,7 +9,7 @@
 use super::control_config;
 use crate::rpc::blocks::{
     BlockSource, Blocks, ByRangeResponder, Failed, Half, Lookup, RootItem, RootItems, ServedBlock,
-    WindowStart,
+    StoreHead, WindowStart,
 };
 use crate::rpc::codec::{Deadlines, InboundCodec, RpcCodec, RpcRequest};
 use crate::rpc::columns::{ColumnLookup, ColumnReply, ColumnSource, ServedColumn};
@@ -146,8 +146,8 @@ fn control(backend: Backend) -> Control<E> {
     let blocks: Arc<dyn BlockSource> = source.clone();
     let range = ByRangeResponder::new(
         Arc::clone(&blocks),
-        Arc::clone(&status),
         limits.max_block_lookups,
+        limits.max_block_lookups_per_ip,
         None,
     )
     .with_window(Arc::clone(&window));
@@ -283,6 +283,13 @@ fn holds(half: Half, slot: u64) -> bool {
 impl BlockSource for Store {
     fn finalized_slot(&self) -> Lookup<u64> {
         self.answer(|| FINALIZED_SLOT)
+    }
+
+    fn store_head(&self) -> Lookup<StoreHead> {
+        self.answer(|| StoreHead {
+            finalized: FINALIZED_SLOT,
+            block_floor: FIRST_SLOT,
+        })
     }
 
     fn blocks(&self, half: Half, start: u64, count: u64) -> Lookup<Blocks> {

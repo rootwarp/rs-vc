@@ -4,13 +4,12 @@
 
 use super::{cost, Held};
 use crate::rpc::blocks::testing::{self as fixture, block, failed, Act, Fake, Step};
-use crate::rpc::blocks::{ByRangeResponder, Half, ServedBlock};
+use crate::rpc::blocks::{ByRangeResponder, Half, ServedBlock, MAX_CHAIN_ANSWERS};
 use crate::rpc::blocks_head::{
     MAX_BYHEAD_STORE_STREAMS, MAX_BYHEAD_STORE_STREAMS_PER_IP, STORE_STREAM_WAIT,
 };
 use crate::rpc::codec::{Answer, Deadlines, InboundCodec, ReceivedChunk, RpcCodec, RpcRequest};
-use crate::rpc::inbound::SharedStatus;
-use crate::rpc::limits::DEFAULT_MAX_QUEUED_BYTES_PER_PEER;
+use crate::rpc::limits::{DEFAULT_MAX_BLOCK_LOOKUPS_PER_IP, DEFAULT_MAX_QUEUED_BYTES_PER_PEER};
 use crate::rpc::metrics::RpcMetrics;
 use crate::rpc::responder::{testing, Responder, StreamedAnswer};
 use consensus_types::caps::NetworkCaps;
@@ -18,7 +17,7 @@ use consensus_types::{forked, ForkName, Minimal};
 use libp2p::request_response::Codec as _;
 use p2p_wire::rpc::codec::max_response_chunk_len;
 use p2p_wire::rpc::messages::{
-    BlocksByHeadV1Request, BlocksByRangeV2Request, BlocksByRootV2Request, StatusV2,
+    BlocksByHeadV1Request, BlocksByRangeV2Request, BlocksByRootV2Request,
 };
 use p2p_wire::rpc::protocols::{Protocol, Request, Response, ResponseChunk, ResultCode};
 use p2p_wire::testkit::{self as wire, FULU_BPO_DIGEST, FULU_DIGEST, GLOAS_DIGEST};
@@ -47,14 +46,10 @@ fn metrics() -> RpcMetrics {
 
 /// The production range responder over `fake` and the ByRoot responder it builds.
 fn responders(fake: &Fake, metrics: &RpcMetrics) -> (Arc<dyn Responder<E>>, ByRangeResponder) {
-    let status = StatusV2 {
-        earliest_available_slot: 0,
-        ..wire::status()
-    };
     let range = ByRangeResponder::new(
         Arc::new(fake.clone()),
-        Arc::new(SharedStatus::new(Some(status))),
         LOOKUPS,
+        DEFAULT_MAX_BLOCK_LOOKUPS_PER_IP,
         Some(metrics.clone()),
     );
     (Arc::new(range.root_responder()), range)
@@ -410,6 +405,73 @@ async fn byroot_waits_for_a_stream_without_a_lookup_slot() {
     let took = Instant::now() - start;
     assert!(took < STORE_STREAM_WAIT / 2, "no wait: {took:?}");
     drop((waiting, stalled));
+}
+
+/// #1643 (review): an answer that waits for a chain-answer place holds no store stream. Stalled
+/// readers of unfinalized ranges hold every place, and as many by-root requests as there are store
+/// streams wait for one: every stream stays free, so a ByHead walk is served at once. The
+/// requests are `2` after [`STORE_STREAM_WAIT`], counted as `{chain, streams}`.
+#[tokio::test(start_paused = true)]
+async fn byroot_waits_for_a_place_without_a_store_stream() {
+    let metrics = metrics();
+    let fake = Fake::new();
+    let (responder, range) = responders(&fake, &metrics);
+    let ranges: Arc<dyn Responder<E>> = Arc::new(range.clone());
+    let unfinalized = Request::BlocksByRange(BlocksByRangeV2Request {
+        start_slot: 21,
+        count: 20,
+        step: 1,
+    });
+    let stalled: Vec<_> = (0..MAX_CHAIN_ANSWERS)
+        .map(|_| testing::start(&ranges, unfinalized.clone(), ROOMY))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(range.held_chain_answers(), MAX_CHAIN_ANSWERS);
+
+    let start = Instant::now();
+    let waiting: Vec<_> = (0..MAX_BYHEAD_STORE_STREAMS)
+        .map(|_| testing::start(&responder, by_root(&[at(10)]), ROOMY))
+        .collect();
+    tokio::time::sleep(STORE_STREAM_WAIT / 2).await;
+    assert_eq!(range.held_store_streams(), 0, "no store stream held");
+
+    let head: Arc<dyn Responder<E>> = Arc::new(range.head_responder());
+    let walk = Request::BlocksByHead(BlocksByHeadV1Request {
+        beacon_root: at(40).into(),
+        count: 4,
+    });
+    let asked = Instant::now();
+    let (stream, _, _) = testing::start(&head, walk, ROOMY);
+    assert_eq!(write(stream).await.first(), Some(&0), "a block by head");
+    assert_eq!(Instant::now(), asked, "no wait");
+
+    for (stream, _, _) in waiting {
+        assert_eq!(write(stream).await.first(), Some(&2), "a server error");
+    }
+    assert_eq!(Instant::now() - start, STORE_STREAM_WAIT);
+    let refused = metrics.block_lookup_failures("chain", "streams");
+    assert_eq!(refused, MAX_BYHEAD_STORE_STREAMS as u64);
+    assert_eq!(fake.root_calls(), [], "neither half asked");
+    drop(stalled);
+    closed(&fake).await;
+}
+
+/// #1643: an answer has no lookup slot while its blocks wait on the peer, but it keeps its
+/// chain-answer place, because it holds those blocks until they went out.
+#[tokio::test(start_paused = true)]
+async fn byroot_stalled_reader_frees_its_lookup_slot() {
+    let fake = Fake::new();
+    let (responder, range) = responders(&fake, &metrics());
+    let roots: Vec<[u8; 32]> = (21..=32).map(at).collect();
+    let (stream, _, _) = testing::start(&responder, by_root(&roots), ROOMY);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(fake.root_reads(), roots, "every block read");
+    assert_eq!(range.free_lookups(), LOOKUPS);
+    assert_eq!(range.held_chain_answers(), 1);
+    drop(stream);
+    closed(&fake).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(range.held_chain_answers(), 0);
 }
 
 /// #1858 (review): a by-root answer counts against the share of its peer's IP. With the share held

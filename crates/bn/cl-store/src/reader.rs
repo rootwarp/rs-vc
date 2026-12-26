@@ -269,6 +269,20 @@ impl Reader {
         self.read(deadline, |_, _| Ok(())).map(|read| read.stamp)
     }
 
+    /// The lowest slot whose finalized block this reader serves, with the stamp of the same
+    /// transaction: the floor of the finalized slot index, or the slot after the finalized one while
+    /// the index covers nothing. A range that starts below it is [`ReadError::BelowFloor`].
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError`].
+    pub fn block_floor(&self, deadline: &Deadline) -> Result<Stamped<u64>, ReadError> {
+        self.read(deadline, |snap, stamp| {
+            let none = stamp.finalized_slot.saturating_add(1);
+            Ok(snap.indexed_from()?.unwrap_or(none))
+        })
+    }
+
     /// One read transaction: `f` runs in it, and the deadline is checked when it opens and
     /// again, with the transaction still open, before `f`'s value is returned.
     pub(crate) fn view<T>(
@@ -425,7 +439,12 @@ impl Snapshot<'_> {
     /// Whether the finalized slot index covers `slot`, at or below the stamp's finalized slot:
     /// from its floor up.
     pub(crate) fn indexed(&self, slot: u64) -> Result<bool, ReadError> {
-        Ok(finalized::indexed_from(&self.txn)?.is_some_and(|from| slot >= from))
+        Ok(self.indexed_from()?.is_some_and(|from| slot >= from))
+    }
+
+    /// The floor of the finalized slot index ([`finalized::indexed_from`]).
+    fn indexed_from(&self) -> Result<Option<u64>, ReadError> {
+        Ok(finalized::indexed_from(&self.txn)?)
     }
 
     /// The envelope of the block at `root` ([`envelopes::stored`]).

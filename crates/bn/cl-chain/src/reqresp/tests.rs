@@ -1814,6 +1814,7 @@ pub(super) mod by_range {
         (dir, env, chain, fork)
     }
 
+    /// A server of `blocks` that runs at most `max_reads` reads of them at once.
     pub(crate) fn server(
         blocks: Option<Arc<Env>>,
         max_reads: usize,
@@ -1825,7 +1826,8 @@ pub(super) mod by_range {
             Arc::new(Fixed),
             ServeBudget::default(),
         ));
-        let server = ReqRespServer::with_max_reads(link(), columns, max_reads);
+        let mut server = ReqRespServer::new(link(), columns);
+        server.block_reads = Arc::new(Semaphore::new(max_reads));
         let server = match blocks {
             Some(env) => server.serving_blocks(env as Arc<dyn BlockStore>),
             None => server,
@@ -2136,7 +2138,7 @@ pub(super) mod by_range {
         assert_eq!(status.code(), tonic::Code::Unimplemented);
     }
 
-    /// #146: block reads share the column reads' places (`DEFAULT_MAX_READS`): past them a
+    /// #146: past the block read places (`MAX_BLOCK_READS`) a
     /// request is `ERROR_CODE_OVERLOADED` at once, and a place is given back when its read
     /// ends; a read stops at its deadline (`READ_DEADLINE`) and the stream fails, which cl-p2p
     /// answers `2: ServerError`.
@@ -2152,12 +2154,60 @@ pub(super) mod by_range {
         let (_dir, one) = server(Some(Arc::clone(&fixture_env)), 1);
         let (envelopes, code) = answer(&one, request(1, 8)).await.unwrap();
         assert_eq!((envelopes.len(), code), (canonical(1, 9).len(), None));
-        assert_eq!(one.reads.available_permits(), 1, "given back");
+        assert_eq!(one.block_reads.available_permits(), 1, "given back");
         let past = Instant::now() - Duration::from_millis(1);
         assert!(matches!(
             canonical_blocks(fixture_env.as_ref(), 1, 128, past),
             Err(Refusal::Store(_))
         ));
+    }
+
+    /// #1643: blocks and columns have read places of their own: with every place of one kind taken,
+    /// the other is still read.
+    #[tokio::test]
+    async fn block_reads_and_column_reads_do_not_share_places() {
+        let overloaded = Some(ErrorCode::Overloaded as i32);
+        let (_env_dir, fixture_env, ..) = seeded();
+        let (_dir, served) = server(Some(fixture_env), MAX_BLOCK_READS);
+        let columns = async || {
+            let request = pb::DataColumnsByRangeRequest {
+                start_slot: 0,
+                count: 1,
+                columns: vec![1],
+                hello: Some(link().local()),
+            };
+            let answer = served.data_columns_by_range(Request::new(request)).await;
+            let mut stream = answer.unwrap().into_inner();
+            let mut code = None;
+            while let Some(frame) = stream.next().await {
+                let frame = frame.unwrap().frame;
+                let Some(pb::data_columns_by_range_response::Frame::Body(body)) = frame else {
+                    continue;
+                };
+                if let Some(pb::response_chunk::Result::Error(e)) = body.item.and_then(|i| i.result)
+                {
+                    code = Some(e.code);
+                }
+            }
+            code
+        };
+        let take = |reads: &Arc<Semaphore>, n: usize| {
+            Arc::clone(reads)
+                .try_acquire_many_owned(u32::try_from(n).unwrap())
+                .unwrap()
+        };
+
+        let walks = take(&served.block_reads, MAX_BLOCK_READS);
+        let (_, code) = answer(&served, request(1, 8)).await.unwrap();
+        assert_eq!(code, overloaded, "every block read place is taken");
+        // Read, and refused for what it is: nothing is stored.
+        assert_eq!(columns().await, Some(ErrorCode::ResourceUnavailable as i32));
+        drop(walks);
+
+        let _columns = take(&served.reads, DEFAULT_MAX_READS);
+        assert_eq!(columns().await, overloaded);
+        let (blocks, code) = answer(&served, request(1, 8)).await.unwrap();
+        assert_eq!((blocks.len(), code), (canonical(1, 9).len(), None));
     }
 
     fn roots_request(roots: &[Root]) -> pb::BlocksByRootRequest {
