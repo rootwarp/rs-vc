@@ -1,5 +1,5 @@
 //! The production [`BlockSource`] (#146): [`IpcBlocks`], cl-store's `GetChainHead` (the split
-//! point, `finalized_slot`) and `GetBlocksByRange` (the finalized half), and cl-chain's
+//! point, `finalized_slot`, and the block floor, `earliest_available_slot`) and `GetBlocksByRange` (the finalized half), and cl-chain's
 //! `ReqRespService/BlocksByRange` (the rest); for BeaconBlocksByHead, cl-store's parent walk
 //! `GetBlocksByHead`, read as the store half (#230); for BeaconBlocksByRoot, cl-chain's
 //! `BlocksByRoot` and cl-store's `GetBlocksByRoot`, whose bodies name a root it holds
@@ -27,7 +27,7 @@
 //!   ([`super::blocks_root`]). Messages are capped at `MAX_PAYLOAD_SIZE` plus 64 KiB.
 
 use super::blocks::{
-    BlockSource, Blocks, Failed, Half, Lookup, RootItem, RootItems, ServedBlock,
+    BlockSource, Blocks, Failed, Half, Lookup, RootItem, RootItems, ServedBlock, StoreHead,
     BLOCK_LOOKUP_TIMEOUT,
 };
 use super::envelopes_range::{EnvelopePart, ServedEnvelope, MAX_PART_BYTES};
@@ -76,6 +76,11 @@ impl IpcBlocks {
 
 impl BlockSource for IpcBlocks {
     fn finalized_slot(&self) -> Lookup<u64> {
+        let head = self.store_head();
+        Box::pin(async move { Ok(head.await?.finalized) })
+    }
+
+    fn store_head(&self) -> Lookup<StoreHead> {
         let mut store = self.store.clone();
         Box::pin(async move {
             let head = within(
@@ -84,7 +89,7 @@ impl BlockSource for IpcBlocks {
             )
             .await?
             .map_err(|status| call_failed(Half::Store, &status))?;
-            finalized_slot(head.get_ref())
+            store_head(head.get_ref())
         })
     }
 
@@ -473,10 +478,14 @@ fn chain_envelope(item: Option<chain::ResponseChunk>) -> Result<Envelope, Failed
     }
 }
 
-/// The store's finalized slot from its `GetChainHead` answer, which must carry its stamp.
-pub(crate) fn finalized_slot(head: &store::GetChainHeadResponse) -> Result<u64, Failed> {
+/// The store's finalized slot and block floor from its `GetChainHead` answer, which must carry its
+/// stamp.
+pub(crate) fn store_head(head: &store::GetChainHeadResponse) -> Result<StoreHead, Failed> {
     check_read_meta(head.meta.as_ref())?;
-    Ok(head.finalized_slot)
+    Ok(StoreHead {
+        finalized: head.finalized_slot,
+        block_floor: head.earliest_available_slot,
+    })
 }
 
 /// What a call of `half` that failed with `status` ends the answer with: cl-store's own
@@ -721,7 +730,14 @@ mod tests {
     /// breaks the contract: `2: ServerError`, never a block or a split point.
     #[tokio::test]
     async fn store_body_without_stamp_refused() {
+        let finalized_slot = |r: &store::GetChainHeadResponse| store_head(r).map(|h| h.finalized);
         assert_eq!(finalized_slot(&head(meta(), 20)), Ok(20));
+        let floored = store::GetChainHeadResponse {
+            earliest_available_slot: 12,
+            ..head(meta(), 20)
+        };
+        let floored = store_head(&floored).map(|h| (h.finalized, h.block_floor));
+        assert_eq!(floored, Ok((20, 12)));
         assert_eq!(
             finalized_slot(&head(meta(), 0)),
             Ok(0),

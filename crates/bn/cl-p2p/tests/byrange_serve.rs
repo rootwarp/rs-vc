@@ -261,12 +261,7 @@ async fn range_sync_across_finality_and_the_gloas_fork() {
     let ours = Arc::new(SharedStatus::new(Some(status())));
     let mut registry = Registry::default();
     let source = IpcBlocks::new(store, chain_channel, link());
-    let responder = ByRangeResponder::new(
-        Arc::new(source),
-        Arc::clone(&ours) as Arc<dyn StatusSource>,
-        16,
-        None,
-    );
+    let responder = ByRangeResponder::new(Arc::new(source), 16, 4, None);
     let node = control(&mut registry, &ours).with_blocks_responder(Arc::new(responder));
     let mut node = swarm(node, true, &mut registry);
     let addr = loop {
@@ -396,8 +391,8 @@ async fn unfinalized_history_below_the_window_is_served() {
     let metrics = RpcMetrics::register(&mut Registry::default());
     let responder = ByRangeResponder::new(
         Arc::new(IpcBlocks::new(store, chain_channel, link())),
-        Arc::clone(&ours) as Arc<dyn StatusSource>,
         16,
+        4,
         Some(metrics.clone()),
     )
     .with_window(Arc::new(|| Some(WINDOW)));
@@ -554,7 +549,8 @@ async fn only_a_range_below_the_store_is_resource_unavailable() {
     let store = cl_store::StoreServer::new(link(), Arc::new(cl_store::Reader::over(env)));
     let store = serve(sockets.path(), "cl-store.sock", store.routes()).await;
     let source = IpcBlocks::new(store.clone(), store, link());
-    assert_eq!(source.finalized_slot().await, Ok(FINALIZED));
+    let head = source.store_head().await.unwrap();
+    assert_eq!((head.finalized, head.block_floor), (FINALIZED, FLOOR));
     let below = source.blocks(Half::Store, FLOOR - 1, 4).await.err();
     assert_eq!(below.unwrap().code, ResultCode::ResourceUnavailable);
     let served = source.blocks(Half::Store, FLOOR, 4).await.ok().unwrap();

@@ -15,8 +15,8 @@
 //! store's lag). It also visits at most [`MAX_WALK_VISITS`] blocks: `count` limits the blocks of the
 //! answer, not the blocks above them. A range that needs more is `ERROR_CODE_OVERLOADED`, which
 //! cl-p2p answers `2: ServerError`. It is never `3: ResourceUnavailable`: we hold these blocks, and a
-//! peer can ban a node for that code. The walk shares the column reads' places
-//! ([`super::DEFAULT_MAX_READS`]) and stops at [`super::READ_DEADLINE`].
+//! peer can ban a node for that code. The walk has a read place of its own kind
+//! ([`super::MAX_BLOCK_READS`]), not one of the column reads, and stops at [`super::READ_DEADLINE`].
 //!
 //! `ReqRespService/BlocksByRoot` ([`unfinalized_blocks`]): the requested blocks cl-p2p serves a
 //! peer's BeaconBlocksByRoot v2 request from before it asks cl-store for the rest. Every block
@@ -26,7 +26,9 @@
 //! nothing: cl-store serves the finalized chain.
 //!
 //! Each answer holds at most [`DEFAULT_MAX_RESPONSE_BYTES`], but at least one block. It ends before
-//! the block that passes that ("Clients MAY limit the number of blocks in the response").
+//! the block that passes that ("Clients MAY limit the number of blocks in the response"). It is read in
+//! full before it is streamed: that budget, for each of [`super::MAX_BLOCK_ANSWERS`], is what bounds
+//! the blocks in memory here. The send budget of cl-p2p does not count them.
 
 use super::{Refusal, DEFAULT_MAX_RESPONSE_BYTES, MAX_REQUEST_BLOCKS_DENEB};
 use cl_chain_columns::{ColumnReader, ColumnWriter};

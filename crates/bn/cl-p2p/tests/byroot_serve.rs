@@ -365,8 +365,8 @@ async fn byroot_served_across_finality_and_branches() {
     let ours = Arc::new(SharedStatus::new(Some(status())));
     let range = ByRangeResponder::new(
         Arc::new(IpcBlocks::new(store, chain, link())),
-        Arc::clone(&ours) as Arc<dyn StatusSource>,
         16,
+        4,
         Some(metrics.clone()),
     );
     let mut cfg = cl_p2p::testkit::control_config(None);

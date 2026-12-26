@@ -64,7 +64,7 @@ pub struct Sources {
     /// `3: ResourceUnavailable`.
     pub columns: Option<Arc<dyn ColumnSource>>,
     /// The blocks' source (cl-store and cl-chain, [`crate::rpc::blocks_ipc::IpcBlocks`]),
-    /// served by a [`ByRangeResponder`] whose floor is [`Self::status`]'s and by its
+    /// served by a [`ByRangeResponder`], whose floor is the block floor of cl-store, and by its
     /// [`ByRangeResponder::head_responder`] and [`ByRangeResponder::root_responder`]; with
     /// `None` the swarm does not listen for BlocksByRange and answers every BlocksByHead and
     /// BlocksByRoot request an empty success.
@@ -140,7 +140,7 @@ fn envelope_window_start<E: EthSpec>(config: &ChainConfig, genesis: &Genesis) ->
 /// The probe swarm of the network of `config` and `genesis` under the preset `E`, with the
 /// node key `key`, answering from `sources` (BeaconBlocksByRange through a [`ByRangeResponder`]
 /// over `sources.blocks`, BeaconBlocksByHead through its head responder, at most
-/// `plan.limits.max_block_lookups` answers of either holding IPC calls), with the
+/// `plan.limits.max_block_lookups` IPC steps of theirs at once), with the
 /// gossipsub on `gossip`'s topics if given (`plan.gossip` is not read). Every column answer is read and served under the
 /// network's caps ([`crate::rpc::network_context_table`]). Its metrics (`p2p_peers` excepted,
 /// which the owner of the swarm keeps: [`crate::transport::PeerMetrics`]) go to `registry`:
@@ -195,6 +195,7 @@ pub fn serving_swarm_in<E: EthSpec>(
     cfg.muxer_observer = plan.muxer_observer;
     let metrics = RpcMetrics::register(registry);
     let max_lookups = plan.limits.max_block_lookups;
+    let max_lookups_per_ip = plan.limits.max_block_lookups_per_ip;
     let mut control = Control::<E>::new(
         ControlConfig {
             status: Arc::clone(&sources.status),
@@ -220,8 +221,9 @@ pub fn serving_swarm_in<E: EthSpec>(
             .with_envelope_responder(Arc::new(envelopes));
     }
     if let Some(source) = sources.blocks {
-        let responder = ByRangeResponder::new(source, sources.status, max_lookups, Some(metrics))
-            .with_window(window_start::<E>(config, genesis));
+        let responder =
+            ByRangeResponder::new(source, max_lookups, max_lookups_per_ip, Some(metrics))
+                .with_window(window_start::<E>(config, genesis));
         control = control
             .with_head_responder(Arc::new(responder.head_responder()))
             .with_root_responder(Arc::new(responder.root_responder()))

@@ -286,13 +286,20 @@ pub const DEFAULT_MAX_INBOUND_STREAMS: usize = 256;
 /// ([`super::blocks_root`] bounds its blocks by this budget).
 pub const DEFAULT_MAX_QUEUED_BYTES_PER_PEER: usize = 4 << 20;
 
-/// BlocksByRange and BlocksByHead answers that hold IPC calls (cl-store, cl-chain) at once, one
-/// pool for both \[est\]: 16. One past it waits for a slot for up to one IPC step
+/// IPC steps (cl-store, cl-chain) that BlocksByRange, BlocksByHead and BlocksByRoot answers run at
+/// once, one pool for the three \[est\]: 16. An answer holds a slot while it reads, never while its
+/// peer does. cl-chain has a place and a read place for each of them
+/// (`cl_chain::reqresp::MAX_BLOCK_ANSWERS`, `MAX_BLOCK_READS`), so change them together. One past it
+/// waits for a slot for up to one IPC step
 /// ([`super::blocks::BLOCK_LOOKUP_TIMEOUT`]), then is answered `2: ServerError`. 16 is an
 /// estimate, not a measurement: tune it once the cost of a lookup under load is measured (a
 /// range is one seek in cl-store's finalized slot index and a row per block, at any depth; a
 /// parent walk reads a block per step and decides its finality flag in one lookup).
 pub const DEFAULT_MAX_BLOCK_LOOKUPS: usize = 16;
+
+/// Of those, the ones for the peers of one IP ([`super::blocks_head::BYHEAD_IP_PREFIXES`]) \[est\]:
+/// 4, so one host with its 8 inbound connections cannot take every slot.
+pub const DEFAULT_MAX_BLOCK_LOOKUPS_PER_IP: usize = 4;
 
 /// How long a streamed answer runs before its stream's writer ends it cleanly: the requester's
 /// 10 s less [`super::inbound::STATUS_ANSWER_SLACK`].
@@ -342,9 +349,11 @@ pub struct RpcLimits {
     /// Encoded bytes one peer's streamed answers hold queued
     /// ([`DEFAULT_MAX_QUEUED_BYTES_PER_PEER`]).
     pub max_queued_bytes_per_peer: usize,
-    /// BlocksByRange and BlocksByHead answers holding IPC calls at once
-    /// ([`DEFAULT_MAX_BLOCK_LOOKUPS`]), one pool for both.
+    /// IPC steps of BlocksByRange, BlocksByHead and BlocksByRoot answers at once
+    /// ([`DEFAULT_MAX_BLOCK_LOOKUPS`]), one pool for the three.
     pub max_block_lookups: usize,
+    /// Of those, the ones for the peers of one IP ([`DEFAULT_MAX_BLOCK_LOOKUPS_PER_IP`]).
+    pub max_block_lookups_per_ip: usize,
 }
 
 impl Default for RpcLimits {
@@ -363,6 +372,7 @@ impl Default for RpcLimits {
             max_inbound_streams: DEFAULT_MAX_INBOUND_STREAMS,
             max_queued_bytes_per_peer: DEFAULT_MAX_QUEUED_BYTES_PER_PEER,
             max_block_lookups: DEFAULT_MAX_BLOCK_LOOKUPS,
+            max_block_lookups_per_ip: DEFAULT_MAX_BLOCK_LOOKUPS_PER_IP,
         }
     }
 }

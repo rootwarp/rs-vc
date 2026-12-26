@@ -146,8 +146,10 @@
 //! `1: InvalidRequest` (`ERROR_CODE_INVALID` on chain.v1) for an index at or past
 //! `NUMBER_OF_COLUMNS`, more than `MAX_REQUEST_DATA_COLUMN_SIDECARS` (16,384) sidecars, more than
 //! `MAX_REQUEST_BLOCKS_DENEB` (128) identifiers or a root that is not 32 bytes. At most
-//! [`DEFAULT_MAX_READS`] (8, cl-p2p's answer places) reads run at once: past them a request gets
-//! `ERROR_CODE_OVERLOADED`,
+//! [`DEFAULT_MAX_READS`] (8, cl-p2p's answer places) column reads run at once, and
+//! [`MAX_BLOCK_READS`] (20) reads of blocks and payload envelopes, in read places of their own:
+//! a long parent walk, while finality stalls, refuses no column request, and a column read refuses
+//! no block. Past either a request gets `ERROR_CODE_OVERLOADED`,
 //! which cl-p2p answers `2: ServerError` (overload is IGNORE, never ACCEPT, `proto/README.md`
 //! rule 4). Each read stops at [`READ_DEADLINE`], so a read whose caller gave up does not run
 //! on. Error details stay in the log: the stream carries a fixed message per code.
@@ -203,11 +205,16 @@ pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 << 20;
 /// (`cl_p2p::rpc::limits::RpcLimits::column_answer_sidecars`).
 pub const DEFAULT_MAX_RESPONSE_SIDECARS: usize = 756;
 
-/// Reads that run at once by default \[est\]: each holds at most one answer's budget, so at
+/// Column reads that run at once by default \[est\]: each holds at most one answer's budget, so at
 /// most 8 × 8 MiB of SSZ is read at once. cl-p2p holds at most as many answers
 /// (`cl_p2p::rpc::limits::DEFAULT_MAX_COLUMN_ANSWERS`), so its lookups are never refused as
 /// overloaded here.
 pub const DEFAULT_MAX_READS: usize = 8;
+
+/// Reads of blocks and payload envelopes that run at once: one for each answer that can be open, so
+/// the block lookups of cl-p2p (`cl_p2p::rpc::limits::DEFAULT_MAX_BLOCK_LOOKUPS`, 16) are never
+/// refused for a read place. Change the two together.
+pub const MAX_BLOCK_READS: usize = MAX_BLOCK_ANSWERS + MAX_ENVELOPE_ANSWERS;
 
 /// Payload envelope answers at once: 4, as in cl-store. Each holds its place until its last frame is
 /// on its way. An answer has at most 10 MiB, the size of the largest envelope, and at most
@@ -221,11 +228,11 @@ pub const MAX_ENVELOPE_ANSWERS: usize = 4;
 /// does not cover the [`MAX_ENVELOPE_ANSWERS`] open places: one caller can have all of them.
 pub const MAX_CALLER_ENVELOPE_ANSWERS: usize = MAX_UNSENT_ANSWERS / 2;
 
-/// Block answers at once: 16, the block lookups of cl-p2p
-/// (`cl_p2p::rpc::limits::DEFAULT_MAX_BLOCK_LOOKUPS`). They have the limits of the envelope answers, in
+/// Block answers at once: 16, the answers of cl-p2p that can have a stream open here
+/// (`cl_p2p::rpc::blocks::MAX_CHAIN_ANSWERS`). They have the limits of the envelope answers, in
 /// places of their own. But a block answer has no small last body, so its place is back when its last
-/// block is on its way: that block stays in memory until the client has it. cl-p2p keeps a lookup until
-/// it has read or dropped the answer, so it leaves 16 blocks at most, 160 MiB in all. It is the only
+/// block is on its way: that block stays in memory until the client has it. cl-p2p keeps its place
+/// until it has read or dropped the answer, so it leaves 16 blocks at most, 160 MiB in all. It is the only
 /// caller in the method ACL and can have all the places: a second caller needs a share of its own.
 pub const MAX_BLOCK_ANSWERS: usize = 16;
 
@@ -1145,7 +1152,10 @@ fn refusal_chunk(refusal: &Refusal) -> Result<pb::ResponseChunk, Status> {
 pub struct ReqRespServer {
     link: Link,
     columns: Arc<ColumnServer>,
+    /// The column reads ([`DEFAULT_MAX_READS`]).
     reads: Arc<Semaphore>,
+    /// The block and envelope reads ([`MAX_BLOCK_READS`]).
+    block_reads: Arc<Semaphore>,
     status: Option<Arc<dyn ChainStatus>>,
     blocks: Option<Arc<dyn BlockStore>>,
     envelopes: Option<(Arc<dyn BlockStore>, ChainViews)>,
@@ -1170,20 +1180,21 @@ impl std::fmt::Debug for ReqRespServer {
 }
 
 impl ReqRespServer {
-    /// Serves `columns`, holding every stream to `link`, at most [`DEFAULT_MAX_READS`] reads at
-    /// once.
+    /// Serves `columns`, holding every stream to `link`, at most [`DEFAULT_MAX_READS`] column reads
+    /// at once.
     #[must_use]
     pub fn new(link: Link, columns: Arc<ColumnServer>) -> Self {
         Self::with_max_reads(link, columns, DEFAULT_MAX_READS)
     }
 
-    /// [`Self::new`] with at most `max_reads` reads at once.
+    /// [`Self::new`] with at most `max_reads` column reads at once.
     #[must_use]
     pub fn with_max_reads(link: Link, columns: Arc<ColumnServer>, max_reads: usize) -> Self {
         Self {
             link,
             columns,
             reads: Arc::new(Semaphore::new(max_reads)),
+            block_reads: Arc::new(Semaphore::new(MAX_BLOCK_READS)),
             status: None,
             blocks: None,
             envelopes: None,
@@ -1210,8 +1221,8 @@ impl ReqRespServer {
     }
 
     /// The same server, answering `BlocksByRange` from `store`'s canonical blocks and
-    /// `BlocksByRoot` from its unfinalized ones (see `blocks`), under the same read places and
-    /// deadline as the column reads.
+    /// `BlocksByRoot` from its unfinalized ones (see `blocks`), under [`MAX_BLOCK_READS`] and the
+    /// deadline of the column reads.
     #[must_use]
     pub fn serving_blocks(mut self, store: Arc<dyn BlockStore>) -> Self {
         self.blocks = Some(store);
@@ -1232,12 +1243,13 @@ impl ReqRespServer {
         ReqRespServiceServer::new(self)
     }
 
-    /// Checks the in-line hello, reads the answer off the async runtime under a read place and
-    /// [`READ_DEADLINE`], and streams our hello, then one chunk per envelope (sidecar, block or payload
+    /// Checks the in-line hello, reads the answer off the async runtime under a place of `reads`
+    /// and [`READ_DEADLINE`], and streams our hello, then one chunk per envelope (sidecar, block or payload
     /// envelope), then the last body if `read` gives one, or the refusal. It holds `place` until the
     /// stream ends, and has the time limits of [`bounded`]. Without a place the call is refused, unread.
     async fn bounded_stream<R, B>(
         &self,
+        reads: &Arc<Semaphore>,
         place: Option<AnswerPlace>,
         hello: Option<&common::Hello>,
         read: impl FnOnce(Instant) -> Result<(Vec<Envelope>, Option<B>), Refusal> + Send + 'static,
@@ -1253,7 +1265,7 @@ impl ReqRespServer {
             let _held = held.ok_or(Refusal::Overloaded("too many answers are out"))?;
             read(by)
         };
-        let frames = self.frames(hello, read, body).await?;
+        let frames = self.frames(reads, hello, read, body).await?;
         Ok(Response::new(self.until_stop(bounded(frames, place))))
     }
 
@@ -1272,6 +1284,7 @@ impl ReqRespServer {
     /// gives, or the refusal.
     async fn frames<R, B>(
         &self,
+        reads: &Arc<Semaphore>,
         hello: Option<&common::Hello>,
         read: impl FnOnce(Instant) -> Result<(Vec<Envelope>, Option<B>), Refusal> + Send + 'static,
         body: fn(pb::ResponseChunk) -> B,
@@ -1284,7 +1297,7 @@ impl ReqRespServer {
             .accept_hello_field(hello)
             .map_err(|e| e.to_status())?;
         let (_, ours) = stream_hello(&self.link.local()).map_err(|e| e.to_status())?;
-        let answer = match Arc::clone(&self.reads).try_acquire_owned() {
+        let answer = match Arc::clone(reads).try_acquire_owned() {
             Ok(permit) => {
                 let deadline = Instant::now() + READ_DEADLINE;
                 tokio::task::spawn_blocking(move || {
@@ -1397,6 +1410,7 @@ impl ReqRespService for ReqRespServer {
         let request = request.into_inner();
         let (start, count, link) = (request.start_slot, request.count, self.link.clone());
         self.bounded_stream(
+            &self.block_reads,
             place,
             request.hello.as_ref(),
             move |deadline| {
@@ -1423,6 +1437,7 @@ impl ReqRespService for ReqRespServer {
         let roots = block_roots(&request.roots);
         let link = self.link.clone();
         self.bounded_stream(
+            &self.block_reads,
             place,
             request.hello.as_ref(),
             move |deadline| {
@@ -1449,6 +1464,7 @@ impl ReqRespService for ReqRespServer {
         let request = request.into_inner();
         let (range, link) = ((request.start_slot, request.count), self.link.clone());
         self.bounded_stream(
+            &self.block_reads,
             place,
             request.hello.as_ref(),
             move |deadline| {
@@ -1493,6 +1509,7 @@ impl ReqRespService for ReqRespServer {
         let request = request.into_inner();
         let (roots, link) = (block_roots(&request.roots), self.link.clone());
         self.bounded_stream(
+            &self.block_reads,
             place,
             request.hello.as_ref(),
             move |deadline| {
@@ -1524,6 +1541,7 @@ impl ReqRespService for ReqRespServer {
         let (start, count, wanted) = (request.start_slot, request.count, request.columns);
         let columns = Arc::clone(&self.columns);
         self.bounded_stream(
+            &self.reads,
             place,
             request.hello.as_ref(),
             move |deadline| {
@@ -1546,6 +1564,7 @@ impl ReqRespService for ReqRespServer {
         let ids = identifiers(&request);
         let columns = Arc::clone(&self.columns);
         self.bounded_stream(
+            &self.reads,
             place,
             request.hello.as_ref(),
             move |deadline| {

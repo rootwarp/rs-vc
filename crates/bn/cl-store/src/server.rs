@@ -39,9 +39,10 @@
 //!   ends with `UNAVAILABLE` if the client has room for it, without waiting.
 //! - `GetChainHead` carries the stamp's head and its finalized block's slot (`finalized_slot`,
 //!   where cl-p2p splits a BeaconBlocksByRange answer between cl-store and cl-chain); the stamp
-//!   holds no checkpoint epoch, justified checkpoint, head state root or earliest slot, so those
-//!   fields stay empty. `earliest_available_slot` here is blocks, not columns: cl-p2p reads the
-//!   column floor from cl-chain's `GetStatus`.
+//!   holds no checkpoint epoch, justified checkpoint or head state root, so those
+//!   fields stay empty. `earliest_available_slot` here is blocks, not columns: the floor of the
+//!   finalized slot index ([`Reader::block_floor`]), below which `GetBlocksByRange` is
+//!   `OUT_OF_RANGE`. cl-p2p refuses a range by it. The column floor is in cl-chain's `GetStatus`.
 //! - `GetDataColumnsByRange` is served when [`StoreServer::with_columns`] attached the column
 //!   env (`UNAVAILABLE` while that env is down, as for the store env): sidecars at or below that
 //!   env's finalized watermark, each body stamped with the chain env's head. One answer holds at
@@ -1280,12 +1281,13 @@ impl StoreService for Rpc {
         &self,
         _: Request<pb::GetChainHeadRequest>,
     ) -> Result<Response<pb::GetChainHeadResponse>, Status> {
-        let stamp = self.blocking(|r, d| r.head(d)).await?;
+        let Stamped { stamp, value } = self.blocking(|r, d| r.block_floor(d)).await?;
         Ok(Response::new(pb::GetChainHeadResponse {
             head_slot: stamp.head_slot,
             head_root: stamp.head_root.to_vec(),
             meta: Some(read_meta(&stamp, stamp.head_slot <= stamp.finalized_slot)),
             finalized_slot: stamp.finalized_slot,
+            earliest_available_slot: value,
             ..Default::default()
         }))
     }
@@ -1491,6 +1493,7 @@ mod tests {
         sync::atomic::{AtomicU64, AtomicUsize, Ordering},
         time::Instant,
     };
+    use store_schema::{keys::FINALIZED_INDEX_FROM_KEY, tables::META, txn::seed_unstamped};
     use tokio::net::unix::UCred;
     use tonic::{transport::server::UdsConnectInfo, Code};
 
@@ -2116,6 +2119,40 @@ mod tests {
             assert_eq!(head.head_slot, blocks[7].slot, "{}", mode.name());
             assert_eq!(head.finalized_slot, blocks[4].slot, "{}", mode.name());
         }
+    }
+
+    /// #1643: `GetChainHead.earliest_available_slot` is the slot from which `GetBlocksByRange`
+    /// serves: the lowest stored block, then the floor of the finalized slot index when that is
+    /// higher.
+    #[tokio::test]
+    async fn chain_head_carries_the_block_floor() {
+        let store = Store::new();
+        let blocks = chain(8);
+        let all: Vec<&[u8]> = blocks.iter().map(|b| b.ssz.as_slice()).collect();
+        store.import(&all, stamp_of(1, &blocks[7], &blocks[4]));
+        let mut reader = client_of(&store).await;
+        let head = reader.get_chain_head().await.unwrap();
+        assert_eq!(head.earliest_available_slot, blocks[0].slot);
+
+        let from = blocks[2].slot.to_be_bytes();
+        let row = (FINALIZED_INDEX_FROM_KEY, &from[..]);
+        seed_unstamped(store.writer(), META, &[row]).unwrap();
+        let floor = reader.get_chain_head().await.unwrap();
+        let floor = floor.earliest_available_slot;
+        assert_eq!(floor, blocks[2].slot);
+        let raw = server(&store);
+        let range = |start_slot| {
+            Request::new(pb::GetBlocksByRangeRequest {
+                start_slot,
+                count: 1,
+                include_envelopes: false,
+                hello: Some(fixture::v1_link().local()),
+            })
+        };
+        let rpc = Rpc(raw);
+        assert!(rpc.get_blocks_by_range(range(floor)).await.is_ok());
+        let below = rpc.get_blocks_by_range(range(floor - 1)).await.err();
+        assert_eq!(below.unwrap().code(), Code::OutOfRange);
     }
 
     /// A commit that lands while a `GetBlocksByHead` stream is being read (a new head, a new

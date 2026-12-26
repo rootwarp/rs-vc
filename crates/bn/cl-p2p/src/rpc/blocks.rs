@@ -12,75 +12,115 @@
 //! is `1: InvalidRequest`, never clamped, and `count` 0 is never served. Then, on the answer's
 //! own task:
 //!
-//! 1. **The floor**: a `start_slot` below our Status's `earliest_available_slot` (a Status
-//!    that is not older than the last head) is
-//!    `3: ResourceUnavailable` before any IPC call (L1538–1541);
-//!    with no Status of ours it is `2: ServerError`. When the floor is above the start of the
-//!    block serve window (`network_config::window`, L1527–1530: the node is not compliant
-//!    until it backfilled), that is logged once and shown in `rpc_block_window_gap_slots`.
-//!    A floor past the head is the short time after a new head, not that gap.
-//!    A start below the window's start and at or below the highest `F0` read so far (finality
-//!    only advances, so that is still finalized) is `3` too, at once (counted as
-//!    `{store, window}`): expired finalized history.
-//! 2. **A lookup slot**: at most [`super::limits::RpcLimits::max_block_lookups`] answers hold
-//!    IPC calls at once; one past them waits for a slot up to [`BLOCK_LOOKUP_TIMEOUT`], then
-//!    is `2`.
-//! 3. **The split**: the store's finalized slot `F0`, read first ([`BlockSource::finalized_slot`],
-//!    cl-store's `GetChainHead.finalized_slot`). A start below the window's start and at or
-//!    below `F0` is `3` (`{store, window}`), the whole request, whatever of it reaches into the
-//!    window: cl-store finds any range inside the window in its finalized slot index in one
-//!    seek, so the window is the only floor below `F0`, and finalized history deeper than it is
-//!    never asked for. The window does not account for finality (L1532–1536): a start above
-//!    `F0` is served even below the window's start. The blocks of `[start, min(end, F0 + 1))`
-//!    come from cl-store, then those of `[max(start, F0 + 1), end)` from cl-chain, each half
-//!    asked for only if it is not empty. Finality only advances and cl-store is never ahead of
-//!    cl-chain, so a later store read still holds every finalized block up to `F0`, and
-//!    cl-chain's head descends from `F0`'s block: no gap and no duplicate, whatever finality
-//!    does meanwhile. A start inside the window that the index of cl-store does not cover is
-//!    its `OUT_OF_RANGE`: `3`.
-//! 4. **One chain**: blocks go out in ascending slot order inside the range, each block's
+//! 1. **A lookup slot** for each IPC step (the head read, opening a half's stream, each block of
+//!    it): at most [`super::limits::RpcLimits::max_block_lookups`] are held at once,
+//!    [`super::limits::RpcLimits::max_block_lookups_per_ip`] of them for the peers of one IP. One
+//!    past either waits up to [`BLOCK_LOOKUP_TIMEOUT`], then is `2` before the first chunk and a
+//!    clean end after it. None is held while the sink waits on the peer, so slow readers cannot
+//!    take the slots of the others.
+//! 2. **The head read** ([`BlockSource::store_head`], cl-store's `GetChainHead`): the store's
+//!    finalized slot `F0` and its block floor, of one read transaction.
+//! 3. **The floor**: a start at or below `F0` and below the block floor is
+//!    `3: ResourceUnavailable` (L1538–1541, counted as `{store, floor}`). The block floor is the
+//!    lowest slot that cl-store's finalized slot index covers: the checkpoint anchor, or how far
+//!    the backfill came. It is not our Status's `earliest_available_slot`, which cl-chain derives
+//!    from the column store: that can be above blocks that we hold, and we MUST answer with those.
+//! 4. **The window**: a start at or below `F0` and below the start of the block serve window
+//!    (`network_config::window`) is `3` (`{store, window}`), the whole request, whatever of it
+//!    reaches into the window: expired finalized history is never asked for. It is `3` before any
+//!    IPC call if an `F0` read before proves the start finalized (finality only advances). The
+//!    window does not account for finality (L1532–1536): a start above `F0` is served even below
+//!    the window's start.
+//! 5. **The split**: the blocks of `[start, min(end, F0 + 1))` come from cl-store, then those of
+//!    `[max(start, F0 + 1), end)` from cl-chain, each half asked for only if it is not empty.
+//!    Finality only advances and cl-store is never ahead of cl-chain, so a later store read still
+//!    holds every finalized block up to `F0`, and cl-chain's head descends from `F0`'s block: no
+//!    gap and no duplicate, whatever finality does meanwhile.
+//! 6. **A chain-answer place** for cl-chain's half: at most [`MAX_CHAIN_ANSWERS`] answers have one,
+//!    [`MAX_CHAIN_ANSWERS_PER_IP`] of them for the peers of one IP, because cl-chain keeps a place
+//!    (`cl_chain::reqresp::MAX_BLOCK_ANSWERS`) and the blocks of an answer until its stream is
+//!    read. One past either waits up to [`STORE_STREAM_WAIT`] with no lookup slot, then is `2`
+//!    before the first chunk and a clean end after it. cl-store's half needs none: a stream that
+//!    waits holds one block there.
+//! 7. **One chain**: blocks go out in ascending slot order inside the range, each block's
 //!    `parent_root` the root of the block before it (L1558–1572). A block that breaks that ends
 //!    the answer at the last whole chunk (L1574–1575: the view changed), counted, never an
 //!    error chunk mid-stream; before the first chunk such a block breaks the contract: `2`.
-//! 5. **Bytes as stored**: each block is decoded by the fork of its slot (the envelope's, checked
+//! 8. **Bytes as stored**: each block is decoded by the fork of its slot (the envelope's, checked
 //!    by the source) and handed to the sink, which re-encodes it and picks its context bytes,
 //!    the digest of its own epoch ([`super::responder`]): codec only, no state transition.
 //!
-//! `step` above 1 is answered with at most the block at `start_slot` (L1514–1515), and costs
-//! one token. A failed lookup ([`Failed`]: cl-store's `OUT_OF_RANGE` and cl-chain's
+//! `step` above 1 is deprecated, and one block is enough of an answer (L1514–1515): the first block
+//! that exists at `start_slot`, `start_slot + step`, … up to `count` slots, looked up one slot at a
+//! time. It costs `count` tokens, as each request does, because it can take as many lookups.
+//!
+//! # Where `3` comes from
+//!
+//! From a range that we cannot serve, and from nothing else: the block floor, expired finalized
+//! history, cl-store's `OUT_OF_RANGE` and cl-chain's `RESOURCE_UNAVAILABLE`. A floor above the start
+//! of the serve window (L1527–1530: the node is not compliant until it backfilled) is no reason of
+//! its own to refuse: it is logged once and shown in `rpc_block_window_gap_slots`, and a start
+//! between the two is `3` because of the floor. The window is a minimum: blocks above `F0` are
+//! served below it.
+//!
+//! The store can change between the head read and the range read. If its floor is then above the
+//! start, cl-store refuses the range itself (`OUT_OF_RANGE`): the peer gets the same `3`, but it is
+//! counted as `{store, status}`, not `{store, floor}`. Finality that only advances refuses nothing.
+//!
+//! # Failures and memory
+//!
+//! A failed lookup ([`Failed`]: cl-store's `OUT_OF_RANGE` and cl-chain's
 //! `RESOURCE_UNAVAILABLE`, a range that they do not have, are `3`; any other failure, a store that
 //! cannot be read, a contract break or a step past its timeout `2`) ends the answer with its code
 //! before the first chunk, and cleanly at the last whole chunk after it; each is counted in
 //! `rpc_block_lookup_failures_total{half, kind}`.
+//!
+//! cl-p2p never collects an answer: it reads a block when the sink took the one before. That is
+//! about cl-p2p only. cl-store reads a range the same way, a block when its client has room for it.
+//! cl-chain reads its half in full before it streams, up to a budget for each answer
+//! (`cl_chain::reqresp::DEFAULT_MAX_RESPONSE_BYTES`, 8 MiB, or one block), and those bytes are in no
+//! budget of cl-p2p's. Past it the half ends early ("Clients MAY limit the number of blocks").
 
 use super::blocks_head::{
-    ByHeadResponder, StoreStreams, MAX_BYHEAD_STORE_STREAMS, MAX_BYHEAD_STORE_STREAMS_PER_IP,
+    ByHeadResponder, StoreStreams, StreamPermit, MAX_BYHEAD_STORE_STREAMS,
+    MAX_BYHEAD_STORE_STREAMS_PER_IP, STORE_STREAM_WAIT,
 };
 use super::blocks_root::ByRootResponder;
 use super::columns::fixed_message;
 use super::envelopes_range::EnvelopePart;
 use super::envelopes_root::EnvelopeRootPart;
-use super::inbound::{status_now, StatusSource};
 use super::metrics::RpcMetrics;
 use super::responder::{ChunkSink, Responder, Serving};
 use consensus_types::{forked, EthSpec};
 use futures::{Stream, StreamExt as _};
 use libp2p::PeerId;
 use network_config::ForkName;
-use p2p_wire::rpc::messages::{BlocksByRangeV2Request, StatusV2};
+use p2p_wire::rpc::messages::BlocksByRangeV2Request;
 use p2p_wire::rpc::protocols::{Request, Response, ResultCode};
 use std::future::Future;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// How long one IPC step of a block answer may take \[est\]: 2 s, as a column lookup
 /// ([`super::inbound::COLUMN_LOOKUP_TIMEOUT`]) and cl-chain's read deadline. Each step (the
 /// head read, opening a half's stream, each block of it) has its own; the stream's writer cuts
 /// the whole answer at the first-byte and total deadlines.
 pub const BLOCK_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// BlocksByRange answers that read cl-chain and BlocksByRoot answers at once \[est\]: 16, the block
+/// answers that cl-chain has places for (`cl_chain::reqresp::MAX_BLOCK_ANSWERS`), so it refuses none
+/// of them. A range answer has its place while its cl-chain stream is open, which waits for the peer.
+/// A by-root answer has it to its end, because it holds its blocks until they went out.
+pub const MAX_CHAIN_ANSWERS: usize = 16;
+
+/// Of those, the answers to the peers of one IP ([`super::blocks_head::BYHEAD_IP_PREFIXES`])
+/// \[est\]: 4, so one peer can have both its streams of both protocols, and one host cannot take
+/// every place.
+pub const MAX_CHAIN_ANSWERS_PER_IP: usize = 4;
 
 /// Which half of an answer a block comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -108,8 +148,9 @@ pub struct Failed {
     /// The result code the answer ends with if nothing went out yet.
     pub code: ResultCode,
     /// The metric's `kind` label: `status` (the call failed), `refused` (an error chunk),
-    /// `contract`, `timeout`, `order`, `link`, `decode` or `window` (a start in finalized
-    /// history below the serve window).
+    /// `contract`, `timeout`, `order`, `link`, `decode`, `window` (a start in finalized
+    /// history below the serve window), `floor` (one below the block floor), `streams` or
+    /// `ip_streams` (no place for the stream, in all or for the peer's IP).
     pub kind: &'static str,
     /// What happened, for the log.
     pub why: String,
@@ -143,14 +184,37 @@ pub struct ServedBlock {
 /// One IPC step in flight.
 pub type Lookup<T> = Pin<Box<dyn Future<Output = Result<T, Failed>> + Send>>;
 
-/// The blocks of one half, read one at a time as the answer goes out (never collected), so a
-/// slow reader holds the IPC stream back through the sink. Dropping it cancels the call.
+/// The blocks of one half, read one at a time as the answer goes out, so a slow reader holds the
+/// IPC stream back through the sink. cl-p2p never collects them; what the service at the other end
+/// holds is its own (see the module docs). Dropping it cancels the call.
 pub type Blocks = Pin<Box<dyn Stream<Item = Result<ServedBlock, Failed>> + Send>>;
+
+/// What cl-store has of the finalized chain, of one read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreHead {
+    /// The store's finalized slot `F0`.
+    pub finalized: u64,
+    /// The lowest slot whose finalized block the store can serve; 0 if it does not say. It is about
+    /// blocks, unlike the `earliest_available_slot` of our Status, which is about columns too.
+    pub block_floor: u64,
+}
 
 /// Where the blocks of an answer come from (see the module docs).
 pub trait BlockSource: Send + Sync + 'static {
     /// The store's finalized slot `F0`.
     fn finalized_slot(&self) -> Lookup<u64>;
+
+    /// `F0` and the block floor. A source that does not say its floor refuses a range below it
+    /// itself.
+    fn store_head(&self) -> Lookup<StoreHead> {
+        let finalized = self.finalized_slot();
+        Box::pin(async move {
+            Ok(StoreHead {
+                finalized: finalized.await?,
+                block_floor: 0,
+            })
+        })
+    }
 
     /// The canonical blocks of `[start, start + count)` from `half`, ascending.
     fn blocks(&self, half: Half, start: u64, count: u64) -> Lookup<Blocks>;
@@ -223,12 +287,89 @@ pub(super) fn decode<E: EthSpec>(
     Ok((decoded, parent))
 }
 
+/// The lookup slots of the block responders: so many at once, and so many for the peers of one IP.
+/// Every clone is the same pool.
+#[derive(Clone)]
+pub(super) struct Lookups {
+    slots: Arc<Semaphore>,
+    /// The share of each IP, taken first: an IP past its share does not queue for the slots.
+    shares: StoreStreams,
+}
+
+impl Lookups {
+    fn new(max: usize, max_per_ip: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(max.min(Semaphore::MAX_PERMITS))),
+            shares: StoreStreams::new(usize::MAX, max_per_ip),
+        }
+    }
+
+    /// A slot for an answer to a peer at `ip` (`None`: not counted per IP), waited for up to
+    /// [`BLOCK_LOOKUP_TIMEOUT`]; `2: ServerError` past it.
+    pub(super) async fn take(&self, ip: Option<IpAddr>) -> Result<LookupSlot, Failed> {
+        let taken = async {
+            let share = self
+                .shares
+                .take_within(ip, BLOCK_LOOKUP_TIMEOUT)
+                .await
+                .ok()?;
+            let slot = Arc::clone(&self.slots).acquire_owned().await.ok()?;
+            Some(LookupSlot {
+                _slot: slot,
+                _share: share,
+            })
+        };
+        match tokio::time::timeout(BLOCK_LOOKUP_TIMEOUT, taken).await {
+            Ok(Some(slot)) => Ok(slot),
+            _ => Err(Failed::server_error("busy", "no lookup slot in time")),
+        }
+    }
+}
+
+/// One lookup slot ([`Lookups::take`]), given back on drop.
+pub(super) struct LookupSlot {
+    _slot: OwnedSemaphorePermit,
+    _share: StreamPermit,
+}
+
+/// The lookup slot of one answer: held while it reads, and not while its sink waits on the peer.
+pub(super) struct Reads<'a> {
+    lookups: &'a Lookups,
+    ip: Option<IpAddr>,
+    slot: Option<LookupSlot>,
+}
+
+impl<'a> Reads<'a> {
+    /// No slot yet, for an answer to a peer at `ip`.
+    pub(super) fn new(lookups: &'a Lookups, ip: Option<IpAddr>) -> Self {
+        Self {
+            lookups,
+            ip,
+            slot: None,
+        }
+    }
+
+    /// Holds a slot from here on, a new one if there is none.
+    pub(super) async fn hold(&mut self) -> Result<(), Failed> {
+        if self.slot.is_none() {
+            self.slot = Some(self.lookups.take(self.ip).await?);
+        }
+        Ok(())
+    }
+
+    /// Gives the slot back.
+    pub(super) fn release(&mut self) {
+        self.slot = None;
+    }
+}
+
 /// Serves BeaconBlocksByRange v2 from a [`BlockSource`] (see the module docs).
 #[derive(Clone)]
 pub struct ByRangeResponder {
     source: Arc<dyn BlockSource>,
-    status: Arc<dyn StatusSource>,
-    lookups: Arc<Semaphore>,
+    lookups: Lookups,
+    /// The places of the answers with blocks of cl-chain ([`MAX_CHAIN_ANSWERS`]).
+    chain_answers: StoreStreams,
     metrics: Option<RpcMetrics>,
     window: Option<WindowStart>,
     /// The highest `F0` read so far: never above the store's finalized slot now, finality only
@@ -241,19 +382,19 @@ pub struct ByRangeResponder {
 }
 
 impl ByRangeResponder {
-    /// Answers from `source`, its floor our Status's from `status`, at most `max_lookups`
-    /// answers holding IPC calls at once, its failures counted in `metrics`.
+    /// Answers from `source`, at most `max_lookups` IPC steps at once and `max_lookups_per_ip` of
+    /// them for the peers of one IP, its failures counted in `metrics`.
     #[must_use]
     pub fn new(
         source: Arc<dyn BlockSource>,
-        status: Arc<dyn StatusSource>,
         max_lookups: usize,
+        max_lookups_per_ip: usize,
         metrics: Option<RpcMetrics>,
     ) -> Self {
         Self {
             source,
-            status,
-            lookups: Arc::new(Semaphore::new(max_lookups.min(Semaphore::MAX_PERMITS))),
+            lookups: Lookups::new(max_lookups, max_lookups_per_ip),
+            chain_answers: StoreStreams::new(MAX_CHAIN_ANSWERS, MAX_CHAIN_ANSWERS_PER_IP),
             metrics,
             window: None,
             finalized: Arc::default(),
@@ -266,7 +407,7 @@ impl ByRangeResponder {
     }
 
     /// The same responder, refusing starts in finalized history below `window`'s start and
-    /// comparing its floor with it (see the module docs).
+    /// comparing the block floor with it (see the module docs).
     #[must_use]
     pub fn with_window(mut self, window: WindowStart) -> Self {
         self.window = Some(window);
@@ -275,25 +416,28 @@ impl ByRangeResponder {
 
     /// The BeaconBlocksByHead responder over the same source, taking its lookup slots from
     /// this responder's pool, counting its failures in the same metrics and reading the same
-    /// window (#230, D5, D7). Every one it builds shares one pool of store streams.
+    /// window and finalized slot (#230, D5, D7). Every one it builds shares one pool of store
+    /// streams.
     #[must_use]
     pub fn head_responder(&self) -> ByHeadResponder {
         ByHeadResponder::new(
             Arc::clone(&self.source),
-            Arc::clone(&self.lookups),
+            self.lookups.clone(),
             self.head_streams.clone(),
             self.metrics.clone(),
             self.window.clone(),
+            Arc::clone(&self.finalized),
         )
     }
 
-    /// The BeaconBlocksByRoot responder over the same source, lookup slots, metrics and pool of
-    /// store streams as [`Self::head_responder`]'s.
+    /// The BeaconBlocksByRoot responder over the same source, lookup slots, chain-answer places,
+    /// metrics and pool of store streams as [`Self::head_responder`]'s.
     #[must_use]
     pub fn root_responder(&self) -> ByRootResponder {
         ByRootResponder::new(
             Arc::clone(&self.source),
-            Arc::clone(&self.lookups),
+            self.lookups.clone(),
+            self.chain_answers.clone(),
             self.head_streams.clone(),
             self.metrics.clone(),
         )
@@ -302,7 +446,13 @@ impl ByRangeResponder {
     /// Lookup slots free now.
     #[must_use]
     pub fn free_lookups(&self) -> usize {
-        self.lookups.available_permits()
+        self.lookups.slots.available_permits()
+    }
+
+    /// The chain-answer places held now.
+    #[cfg(test)]
+    pub(crate) fn held_chain_answers(&self) -> usize {
+        self.chain_answers.held()
     }
 
     /// The store streams its ByHead answers hold now.
@@ -321,30 +471,34 @@ impl ByRangeResponder {
         failed
     }
 
-    /// Compares the floor of `status` with the serve window's start, if known.
-    ///
-    /// A Status whose `earliest_available_slot` is past `head_slot` claims no slot up to the
-    /// head. That is the short time after a new head, or a head the column store cannot serve.
-    /// It is not a backfill gap, so it does not start the warning.
-    fn check_window(&self, status: &StatusV2, start: Option<u64>) {
-        let eas = status.earliest_available_slot;
+    /// Compares the block floor with the serve window's start, if known: a gap is told, and
+    /// refuses nothing by itself.
+    fn check_window(&self, block_floor: u64, start: Option<u64>) {
         let Some(start) = start else {
             return;
         };
-        if eas > status.head_slot {
-            return;
-        }
         if let Some(metrics) = &self.metrics {
-            metrics.set_block_window_gap(eas.saturating_sub(start));
+            metrics.set_block_window_gap(block_floor.saturating_sub(start));
         }
-        if eas > start && !self.warned.swap(true, Ordering::Relaxed) {
+        if block_floor > start && !self.warned.swap(true, Ordering::Relaxed) {
             tracing::warn!(
-                earliest_available_slot = eas,
+                block_floor,
                 window_start = start,
                 "blocks are served from above the start of the block serve window: ranges \
-                 below earliest_available_slot get 3: ResourceUnavailable until backfill"
+                 below block_floor get 3: ResourceUnavailable until backfill"
             );
         }
+    }
+
+    /// `3` for `start`, at or below the finalized slot and below the block floor `floor`, counted as
+    /// `{store, floor}`.
+    fn below_floor(&self, start: u64, floor: u64) -> Failed {
+        let below = Failed {
+            code: ResultCode::ResourceUnavailable,
+            kind: "floor",
+            why: format!("start_slot {start} below the block floor {floor}"),
+        };
+        self.failed(Half::Store, below)
     }
 
     /// `3` for `start`, below the serve window's start `window` and at or below the finalized
@@ -362,61 +516,77 @@ impl ByRangeResponder {
         self.failed(Half::Store, expired)
     }
 
-    /// The answer to `range` into `out` (see the module docs).
+    /// The answer to `range` for a peer at `ip` into `out` (see the module docs).
     async fn answer<E: EthSpec>(
         &self,
         range: BlocksByRangeV2Request,
+        ip: Option<IpAddr>,
         out: &mut Out<E>,
     ) -> Result<(), Failed> {
-        let status = status_now(self.status.as_ref())
-            .await
-            .ok_or_else(|| Failed::server_error("status", "no Status of ours"))?;
-        let eas = status.earliest_available_slot;
-        if range.start_slot < eas {
-            return Err(Failed {
-                code: ResultCode::ResourceUnavailable,
-                kind: "floor",
-                why: format!(
-                    "start_slot {} below earliest_available_slot {eas}",
-                    range.start_slot
-                ),
-            });
-        }
+        let start = range.start_slot;
         let window = self.window.as_ref().and_then(|window| window());
-        self.check_window(&status, window);
         // Below the window only finalized history is refused: at once when an `F0` read before
         // proves the start finalized, else once `F0` is read.
-        let below = window.filter(|start| range.start_slot < *start);
+        let below = window.filter(|window| start < *window);
         let known = self.finalized.load(Ordering::Relaxed);
-        if let Some(window) = below.filter(|_| range.start_slot <= known) {
-            return Err(self.expired(range.start_slot, window, known));
+        if let Some(window) = below.filter(|_| start <= known) {
+            return Err(self.expired(start, window, known));
         }
-        let count = if range.step > 1 {
-            range.count.min(1)
-        } else {
-            range.count
-        };
-        let (start, end) = (range.start_slot, range.start_slot.saturating_add(count));
-        let slot = Arc::clone(&self.lookups).acquire_owned();
-        let Ok(Ok(_slot)) = tokio::time::timeout(BLOCK_LOOKUP_TIMEOUT, slot).await else {
-            return Err(Failed::server_error("busy", "no lookup slot in time"));
-        };
-        let finalized = self.source.finalized_slot().await;
+        let mut reads = Reads::new(&self.lookups, ip);
+        reads.hold().await?;
         // Says nothing about the range, so it is never `3`.
-        let finalized = finalized.map_err(|f| {
+        let head = self.source.store_head().await.map_err(|f| {
             let code = ResultCode::ServerError;
             self.failed(Half::Store, Failed { code, ..f })
         })?;
+        let finalized = head.finalized;
         self.finalized.fetch_max(finalized, Ordering::Relaxed);
-        if let Some(window) = below.filter(|_| start <= finalized) {
-            return Err(self.expired(start, window, finalized));
+        self.check_window(head.block_floor, window);
+        if start <= finalized {
+            if let Some(window) = below {
+                return Err(self.expired(start, window, finalized));
+            }
+            if start < head.block_floor {
+                return Err(self.below_floor(start, head.block_floor));
+            }
         }
+        if range.step > 1 {
+            return self.stepped(&range, finalized, &mut reads, out).await;
+        }
+        let end = start.saturating_add(range.count);
         let split = finalized.saturating_add(1);
         if start < split {
-            self.half(out, Half::Store, start, end.min(split)).await?;
+            let end = end.min(split);
+            self.half(out, Half::Store, start, end, &mut reads).await?;
         }
         if end > split {
-            self.half(out, Half::Chain, start.max(split), end).await?;
+            let start = start.max(split);
+            self.half(out, Half::Chain, start, end, &mut reads).await?;
+        }
+        Ok(())
+    }
+
+    /// The first block at a slot that `range` names, whose `step` is above 1: one lookup for each
+    /// slot, until one has a block.
+    async fn stepped<E: EthSpec>(
+        &self,
+        range: &BlocksByRangeV2Request,
+        finalized: u64,
+        reads: &mut Reads<'_>,
+        out: &mut Out<E>,
+    ) -> Result<(), Failed> {
+        let slot = |n: u64| n.checked_mul(range.step)?.checked_add(range.start_slot);
+        for slot in (0..range.count).map_while(slot) {
+            let half = if slot <= finalized {
+                Half::Store
+            } else {
+                Half::Chain
+            };
+            let end = slot.saturating_add(1);
+            self.half(out, half, slot, end, reads).await?;
+            if out.sent > 0 {
+                break;
+            }
         }
         Ok(())
     }
@@ -428,10 +598,26 @@ impl ByRangeResponder {
         half: Half,
         start: u64,
         end: u64,
+        reads: &mut Reads<'_>,
     ) -> Result<(), Failed> {
+        // Declared before the stream, so that it is given back after it.
+        let _place = match half {
+            Half::Store => None,
+            Half::Chain => {
+                reads.release();
+                let place = self.chain_answers.take_within(reads.ip, STORE_STREAM_WAIT);
+                Some(place.await.map_err(|f| self.failed(half, f))?)
+            }
+        };
+        reads.hold().await?;
         let opened = self.source.blocks(half, start, end - start).await;
         let mut blocks = opened.map_err(|f| self.failed(half, f))?;
-        while let Some(next) = blocks.next().await {
+        loop {
+            reads.hold().await?;
+            let Some(next) = blocks.next().await else {
+                return Ok(());
+            };
+            reads.release();
             let block = next.and_then(|b| out.check(b, start, end));
             let response = block.map_err(|f| self.failed(half, f))?;
             if out.sink.send(response).await.is_err() {
@@ -439,7 +625,6 @@ impl ByRangeResponder {
             }
             out.sent += 1;
         }
-        Ok(())
     }
 }
 
@@ -494,22 +679,25 @@ impl<E: EthSpec> Out<E> {
 }
 
 impl<E: EthSpec> Responder<E> for ByRangeResponder {
-    /// `count`, or one token for `step` above 1 (one block at most).
-    fn cost(&self, request: &Request) -> u64 {
-        match request {
-            Request::BlocksByRange(range) if range.step > 1 => range.count.min(1),
-            other => other.max_response_chunks(),
-        }
+    /// The answer to a peer whose IP is not known: not counted per IP.
+    fn serve(&self, peer: PeerId, request: Request, sink: ChunkSink<E>) -> Serving {
+        self.serve_from(peer, None, request, sink)
     }
 
-    fn serve(&self, _: PeerId, request: Request, sink: ChunkSink<E>) -> Serving {
+    fn serve_from(
+        &self,
+        _: PeerId,
+        ip: Option<IpAddr>,
+        request: Request,
+        sink: ChunkSink<E>,
+    ) -> Serving {
         let this = self.clone();
         Box::pin(async move {
             let Request::BlocksByRange(range) = request else {
                 return;
             };
             let mut out = Out::new(sink);
-            if let Err(failed) = this.answer(range, &mut out).await {
+            if let Err(failed) = this.answer(range, ip, &mut out).await {
                 out.end(failed).await;
             }
         })
@@ -626,6 +814,8 @@ pub(crate) mod testing {
     #[derive(Default)]
     struct State {
         finalized: AtomicU64,
+        /// The store's block floor.
+        floor: AtomicU64,
         /// After a head read, the finalized slot moves here.
         advance_to: Mutex<Option<u64>>,
         calls: Mutex<Vec<Call>>,
@@ -676,6 +866,11 @@ pub(crate) mod testing {
         /// The store's finalized slot is `slot` from now on.
         pub(crate) fn finalize_at(&self, slot: u64) {
             self.0.finalized.store(slot, Ordering::SeqCst);
+        }
+
+        /// The store serves no finalized block below `slot`, and says so in its head read.
+        pub(crate) fn floor_at(&self, slot: u64) {
+            self.0.floor.store(slot, Ordering::SeqCst);
         }
 
         /// From the next head read on, the finalized slot moves to `slot` once it was read.
@@ -795,6 +990,16 @@ pub(crate) mod testing {
                     fake.0.finalized.store(to, Ordering::SeqCst);
                 }
                 Ok(read)
+            })
+        }
+
+        fn store_head(&self) -> Lookup<StoreHead> {
+            let (finalized, fake) = (self.finalized_slot(), self.clone());
+            Box::pin(async move {
+                Ok(StoreHead {
+                    finalized: finalized.await?,
+                    block_floor: fake.0.floor.load(Ordering::SeqCst),
+                })
             })
         }
 

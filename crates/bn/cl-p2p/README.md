@@ -255,20 +255,30 @@ unless `serve_envelopes = false` (see
   tokens back. The column protocols keep their own path until #148 moves them onto it.
 - **BeaconBlocksByRange v2 from the stores** (`rpc::blocks`, `rpc::blocks_ipc`, #146): with
   `store_socket` and `store_uid` in `[p2p]`, the service gives `Control` the production
-  responder, `ByRangeResponder` over `IpcBlocks`. A start below our Status's
-  `earliest_available_slot` is `3` before any IPC call. Otherwise the answer is split at
-  cl-store's finalized slot (`GetChainHead.finalized_slot`, read first): the finalized blocks
+  responder, `ByRangeResponder` over `IpcBlocks`. The first read is cl-store's `GetChainHead`: its
+  finalized slot, and its block floor (`earliest_available_slot`, the lowest slot of its finalized
+  slot index). A start at or below the finalized slot and below the block floor is `3`. The floor of
+  our Status is not used: cl-chain derives that one from the column store, and it can be above
+  blocks that we have. Otherwise the answer is split at the finalized slot: the finalized blocks
   from cl-store's `GetBlocksByRange`, then the rest from cl-chain's `ReqRespService/
   BlocksByRange` (its stamp's head chain), contiguous and ascending, each block's
   `parent_root` checked against the block before (a break ends the answer cleanly, counted in
   `rpc_block_lookup_failures_total{half, kind}`). Blocks go out as stored, decoded by their
   slot's fork, with their own epoch's digest (Fulu, BPO, Gloas). Each IPC step runs under
-  2 s, at most 16 answers hold IPC calls (`RpcLimits::max_block_lookups` \[est\], one past them
-  waits 2 s, then `2`). `3` is for a range that we cannot serve: a start below what cl-store has
+  2 s and has a lookup slot, which no answer keeps while its peer reads: 16 slots, 4 for the peers of
+  one IP (`RpcLimits::max_block_lookups`, `max_block_lookups_per_ip` \[est\]; one past either waits
+  2 s, then `2`). An answer that reads cl-chain also has one of 16 places, 4 for each IP
+  (`MAX_CHAIN_ANSWERS`, `MAX_CHAIN_ANSWERS_PER_IP` \[est\]), shared with BlocksByRoot, because
+  cl-chain holds the blocks of an answer until they are read (up to 8 MiB for each, outside the
+  budgets of cl-p2p; cl-p2p itself never collects an answer). One past either waits 1 s, then `2`.
+  `3` is for a range that we cannot serve: a start below what cl-store has
   (its `OUT_OF_RANGE`), or cl-chain's `RESOURCE_UNAVAILABLE`. Any other failure is `2`, a cl-store
   with nothing stamped or one that cannot read its env included (before the first chunk; after it
   the answer ends cleanly).
-  `step` above 1 is at most the block at `start_slot`. Without the store socket cl-p2p does not
+  A floor above the start of the serve window is only logged and shown in
+  `rpc_block_window_gap_slots`: the window by itself refuses finalized history alone.
+  `step` above 1 is one block: the first that exists at `start_slot`, `start_slot + step`, … up to
+  `count` slots. It books `count` tokens. Without the store socket cl-p2p does not
   listen for the protocol, because a peer can ban a node that answers `3` to each request.
 - **BeaconBlocksByHead v1 from the store** (`rpc::blocks_head`, #230; `fulu/p2p-interface.md`
   L796–863): with the store socket, `ByHeadResponder` (`ByRangeResponder::head_responder`) over
@@ -279,16 +289,17 @@ unless `serve_envelopes = false` (see
   its own epoch's digest. A `count` over 128 is served as 128 and books 128 tokens, never `1`;
   `count` 0 is an empty success that reads and books nothing; a root the store does not hold is
   a success of zero chunks. The serve window is the range responder's (the Gloas formula from
-  `GLOAS_FORK_EPOCH` on): a `beacon_root` below its start is `3` with fixed text, and a walk
-  that reaches an ancestor below it ends with success before it. The walk stops at
+  `GLOAS_FORK_EPOCH` on), and as there it is for finalized blocks only: a finalized `beacon_root`
+  below its start is `3` with fixed text, and a walk that reaches a finalized ancestor below it ends
+  with success before it. The finalized slot is read at the first block below the start. The walk stops at
   `min(count, 128)` blocks whatever the store sends, streams block by block, and takes a
-  lookup slot from the range responder's pool (16 for both) for each store read, none while the
+  lookup slot from the range responder's pool (16 for the three block protocols) for each store read, none while the
   peer reads, so slow readers cannot starve range lookups. At most 24 answers hold a cl-store
   stream, 4 for the peers of one IP (`MAX_BYHEAD_STORE_STREAMS`,
   `MAX_BYHEAD_STORE_STREAMS_PER_IP` \[est\]). One past either waits 1 s (`STORE_STREAM_WAIT`
   \[est\]) and is then `2`. cl-store holds at most 32 such walks open, each until 10 s at the
   latest. It refuses one past them `RESOURCE_EXHAUSTED`, which is `2` too, as is each other
-  failure of cl-store: only a `beacon_root` below the window is `3`. Its quota is its own bucket with
+  failure of cl-store: only a finalized `beacon_root` below the window is `3`. Its quota is its own bucket with
   BlocksByRange's values, so a held root's first block goes out whole at its token, never
   later than 5.1 s in (`RpcLimits::validate`). Without the store socket every request is an
   empty success at the peer's token: we hold nothing we can reach.
@@ -299,7 +310,7 @@ unless `serve_envelopes = false` (see
   `BlocksByRoot` call for all of them (every block it stores above its finalized slot, on any
   branch, orphans included), then one cl-store `GetBlocksByRoot` call for the rest (the
   finalized chain), under a permit of the BlocksByHead store-stream pool. The answer takes that
-  permit first and its lookup slot second, as a BlocksByHead answer does, so one that waits for a
+  permit and its place first and its lookup slot second, as a BlocksByHead answer does, so one that waits for a
   permit holds no slot. With no permit free after 1 s the cl-store half fails: the answer is
   cl-chain's blocks, or `2` if there are none. A root cl-store holds
   above its own finalized slot that cl-chain did not serve means finality moved between the
@@ -310,8 +321,8 @@ unless `serve_envelopes = false` (see
   never `3`. The answer holds the blocks it found, as stored, until the last one is read,
   and never more than the peer's send budget of them (`max_queued_bytes_per_peer`, a block
   over it alone): it is the request-order prefix of the blocks found that fits, and neither
-  half's stream is read past it. The answer holds a lookup slot to its end, as a range answer
-  does, and books one token per root named in its own bucket. Without the store socket every
+  half's stream is read past it. The answer has a lookup slot while it reads, and to its end one of
+  the 16 places of the answers that read cl-chain, because it holds its blocks. It books one token per root named in its own bucket. Without the store socket every
   request is an empty success.
 - **ExecutionPayloadEnvelopesByRange v1** (`rpc::envelopes_range`; `gloas/p2p-interface.md`
   L1396): on with the store socket. `serve_envelopes = false` in `[p2p]` turns it off.
@@ -348,8 +359,8 @@ unless `serve_envelopes = false` (see
   `BeaconBlocksByRange` request with `step` 0 or a `count` above `MAX_REQUEST_BLOCKS_DENEB` (128;
   semantically invalid, `phase0` L1286, L1514, `deneb` L876; the connection stays). `3:
   ResourceUnavailable` goes out only where the protocol specifies it: `BeaconBlocksByRange`
-  (a start below the serve window or `earliest_available_slot`, or a range that cl-store or
-  cl-chain does not have), `BeaconBlocksByHead` (a `beacon_root` below the serve window),
+  (a finalized start below the serve window or the block floor of cl-store, or a range that cl-store
+  or cl-chain does not have), `BeaconBlocksByHead` (a finalized `beacon_root` below the serve window),
   `ExecutionPayloadEnvelopesByRange` (a missing envelope, or a start below the window), and the
   two column protocols. `BeaconBlocksByRoot` and `ExecutionPayloadEnvelopesByRoot` never get it
   from us. An overload of cl-p2p or cl-store, and a cl-store that cannot read, is

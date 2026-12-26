@@ -14,13 +14,18 @@
 //! On the answer's own task:
 //!
 //! 1. **The roots**: each once, in request order.
-//! 2. **A store-stream permit** for the cl-store call, before the lookup slot, as a ByHead answer
-//!    takes them: an answer that waits for a permit holds no slot, so one IP with its share full
-//!    cannot take the slots of the other peers. Past the pool or the IP's share it waits up to
-//!    [`STORE_STREAM_WAIT`] and goes on without one. It goes back before the first block goes out.
-//! 3. **A lookup slot** from the range responder's pool, held to the answer's end as a range
-//!    answer's is (its blocks are held until they went out); one past them waits up to
-//!    [`BLOCK_LOOKUP_TIMEOUT`], then is `2` (`busy`).
+//! 2. **A chain-answer place** ([`super::blocks::MAX_CHAIN_ANSWERS`], 16, and
+//!    [`super::blocks::MAX_CHAIN_ANSWERS_PER_IP`], 4), held to the answer's end: it bounds the
+//!    answers that hold blocks, whose budgets are below. One past either waits up to
+//!    [`STORE_STREAM_WAIT`], holding no store stream, then is `2` (`streams` or `ip_streams`).
+//!    Once it has its place, **a store-stream permit** for the cl-store call, before the lookup
+//!    slot, as a ByHead answer takes them: an answer that waits for a permit holds no slot, so one
+//!    IP with its share full cannot take the slots of the other peers. Past the pool or the IP's
+//!    share it waits up to [`STORE_STREAM_WAIT`] and goes on without one. It goes back before the
+//!    first block goes out.
+//! 3. **A lookup slot** from the range responder's pool, held while the two halves are read and
+//!    not while the blocks go out, so a slow reader holds none; one past the pool or the share of
+//!    its IP waits up to [`super::blocks::BLOCK_LOOKUP_TIMEOUT`], then is `2` (`busy`).
 //! 4. **cl-chain first**: one call for every root ([`BlockSource::by_root`], chain.v1
 //!    `BlocksByRoot`), the blocks it stores above its finalized slot on any branch, orphans it
 //!    still holds included.
@@ -37,7 +42,7 @@
 //! `rpc_block_lookup_failures_total{half, kind}`: the answer is what the other half found, or
 //! `2: ServerError` if neither found anything, never `3`: a failure says nothing about the block, and
 //! a peer can ban a node for `3`. Each IPC step runs under
-//! [`BLOCK_LOOKUP_TIMEOUT`], and the stream's writer cuts the answer at its deadlines.
+//! [`super::blocks::BLOCK_LOOKUP_TIMEOUT`], and the stream's writer cuts the answer at its deadlines.
 //!
 //! # The send budget
 //!
@@ -60,9 +65,7 @@
 //! block found always goes out ("MUST respond with at least one block, if they have it"). A
 //! half that fails takes back the blocks it added, not the cut they made.
 
-use super::blocks::{
-    decode, BlockSource, Failed, Half, Out, RootItem, ServedBlock, BLOCK_LOOKUP_TIMEOUT,
-};
+use super::blocks::{decode, BlockSource, Failed, Half, Lookups, Out, RootItem, ServedBlock};
 use super::blocks_head::{StoreStreams, StreamPermit, STORE_STREAM_WAIT};
 use super::metrics::RpcMetrics;
 use super::responder::{ChunkSink, Responder, Serving};
@@ -74,7 +77,6 @@ use p2p_wire::rpc::protocols::{Request, Response, ResultCode};
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
 
 /// The blocks an answer holds until they go out (see "The send budget"): as stored, by the
 /// place of their root in the request, those of the request-order prefix that fits `budget`.
@@ -173,23 +175,27 @@ impl Held {
 #[derive(Clone)]
 pub struct ByRootResponder {
     source: Arc<dyn BlockSource>,
-    lookups: Arc<Semaphore>,
+    lookups: Lookups,
+    /// The places of the answers that hold blocks.
+    places: StoreStreams,
     streams: StoreStreams,
     metrics: Option<RpcMetrics>,
 }
 
 impl ByRootResponder {
-    /// Answers from `source`, holding one of `lookups` and, for its cl-store call, one of
-    /// `streams`, its failures counted in `metrics`.
+    /// Answers from `source`, holding one of `places`, one of `lookups` while it reads and, for its
+    /// cl-store call, one of `streams`, its failures counted in `metrics`.
     pub(super) fn new(
         source: Arc<dyn BlockSource>,
-        lookups: Arc<Semaphore>,
+        lookups: Lookups,
+        places: StoreStreams,
         streams: StoreStreams,
         metrics: Option<RpcMetrics>,
     ) -> Self {
         Self {
             source,
             lookups,
+            places,
             streams,
             metrics,
         }
@@ -288,11 +294,11 @@ impl ByRootResponder {
                 wanted.push(root);
             }
         }
+        // The place first: an answer that waits for it, or is refused it, holds no store stream.
+        let place = self.places.take_within(ip, STORE_STREAM_WAIT).await;
+        let _place = place.map_err(|f| self.failed(Half::Chain, f))?;
         let permit = self.streams.take_within(ip, STORE_STREAM_WAIT).await;
-        let slot = Arc::clone(&self.lookups).acquire_owned();
-        let Ok(Ok(_slot)) = tokio::time::timeout(BLOCK_LOOKUP_TIMEOUT, slot).await else {
-            return Err(Failed::server_error("busy", "no lookup slot in time"));
-        };
+        let slot = self.lookups.take(ip).await?;
         let mut held = Held::new(wanted, out.sink.budget());
         let chain = self
             .ask::<E>(Half::Chain, held.wanted.clone(), &mut held)
@@ -305,6 +311,8 @@ impl ByRootResponder {
             let store = self.ask_store::<E>(permit, misses, chain.is_ok(), &mut held);
             failure = failure.or(store.await.err());
         }
+        // Every block is read: the rest waits on the peer.
+        drop(slot);
         if let Some(failed) = failure.filter(|_| held.is_empty()) {
             return Err(failed);
         }

@@ -32,11 +32,12 @@
 //!   [`crate::rpc::blocks_head`]: every parent walk is `store`, [`crate::rpc::blocks_root`],
 //!   [`crate::rpc::envelopes_range`], [`crate::rpc::envelopes_root`]). A failure ends the answer, but
 //!   an answer by root goes on with what the other half has. By half (`store`, `chain`) and kind
-//!   (`status`, `refused`, `contract`, `timeout`, the chain breaks `order`, `link`, `decode`, and `window`: a start
-//!   at or below the store's finalized slot, or a walk's block, below the start of the block
-//!   serve window).
-//! - `rpc_block_window_gap_slots`: slots from the start of the block serve window to our
-//!   `earliest_available_slot`, set at each BeaconBlocksByRange answer; above 0 the node does
+//!   (`status`, `refused`, `contract`, `timeout`, the chain breaks `order`, `link`, `decode`, `window`: a start
+//!   or a walk's block at or below the store's finalized slot and below the start of the block
+//!   serve window, `floor`: a start below the block floor, and `streams` and `ip_streams`: no place
+//!   for the stream, in all or for the IP).
+//! - `rpc_block_window_gap_slots`: slots from the start of the block serve window to the block
+//!   floor of cl-store, set at each BeaconBlocksByRange answer that reads it; above 0 the node does
 //!   not serve the whole window yet (`phase0/p2p-interface.md` L1527–1541, backfill).
 //! - `queue_dropped_total{queue}`: items a bounded queue IGNOREd ([`QueueMetrics`]), shared with
 //!   the other queues of the service through [`RpcMetrics::queues`].
@@ -354,7 +355,7 @@ impl RpcMetrics {
         );
         registry.register(
             "rpc_block_window_gap_slots",
-            "Slots from the start of the block serve window to our earliest_available_slot",
+            "Slots from the start of the block serve window to the first slot cl-store has blocks from",
             metrics.block_window_gap.clone(),
         );
         registry.register(

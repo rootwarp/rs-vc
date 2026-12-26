@@ -55,7 +55,8 @@
 //!   `1: InvalidRequest` (`phase0` L1286–1288, L1514; `deneb` L876); the connection stays.
 //!   The service's responder is [`super::blocks::ByRangeResponder`] (#146): cl-store's
 //!   finalized blocks, then cl-chain's above them, one chain, each block with its own epoch's
-//!   digest (see [`super::blocks`]).
+//!   digest. Its `3` comes from the block floor of cl-store, not from our Status (see
+//!   [`super::blocks`]).
 //! - **BeaconBlocksByHead** (`fulu/p2p-interface.md` L796–863, #230): never invalid: a `count`
 //!   above `MAX_REQUEST_BLOCKS_DENEB` is served as 128 and books 128 tokens of its own bucket
 //!   (L820–821; Ezra's ruling of 2026-11-01). The service's responder is
@@ -7283,6 +7284,7 @@ mod tests {
 
     use super::super::blocks::testing::{self as fixture, failed, Act, Call, Fake, Step};
     use super::super::blocks::{ByRangeResponder, Half, BLOCK_LOOKUP_TIMEOUT};
+    use super::super::limits::DEFAULT_MAX_BLOCK_LOOKUPS_PER_IP;
     use consensus_types::{forked, ForkName};
     use p2p_wire::testkit::{FULU_BPO_DIGEST, FULU_DIGEST, GLOAS_DIGEST};
     use ssz::Encode as _;
@@ -7295,22 +7297,16 @@ mod tests {
         })
     }
 
-    /// The production responder over `fake`, our Status's `earliest_available_slot` `eas` (no
-    /// Status if `None`), at most `lookups` answers holding IPC calls at once.
+    /// The production responder over `fake`, at most `lookups` IPC steps of its answers at once.
     fn by_range(
         fake: &Fake,
-        eas: Option<u64>,
         lookups: usize,
         metrics: &RpcMetrics,
     ) -> (Arc<dyn Responder<Spec>>, ByRangeResponder) {
-        let status = eas.map(|eas| StatusV2 {
-            earliest_available_slot: eas,
-            ..testkit::status()
-        });
         let responder = ByRangeResponder::new(
             Arc::new(fake.clone()),
-            Arc::new(SharedStatus::new(status)),
             lookups,
+            DEFAULT_MAX_BLOCK_LOOKUPS_PER_IP,
             Some(metrics.clone()),
         );
         (Arc::new(responder.clone()), responder)
@@ -7411,7 +7407,7 @@ mod tests {
         let (mut control, metrics, peers) = serving(1, |_| {});
         let peer = peers[0];
         let fake = Fake::new();
-        let (responder, _) = by_range(&fake, Some(0), 16, &metrics);
+        let (responder, _) = by_range(&fake, 16, &metrics);
         let (chunks, _) = serve_blocks(&mut control, peer, range(10, 20), &responder).await;
         assert_eq!(block_slots(&chunks), fixture::canonical(10, 30));
         assert_linked(&chunks);
@@ -7425,7 +7421,7 @@ mod tests {
         );
         let moving = Fake::new();
         moving.advance_after_head(28);
-        let (responder_moving, _) = by_range(&moving, Some(0), 16, &metrics);
+        let (responder_moving, _) = by_range(&moving, 16, &metrics);
         let (chunks, _) = serve_blocks(&mut control, peer, range(10, 20), &responder_moving).await;
         assert_eq!(
             block_slots(&chunks),
@@ -7461,7 +7457,7 @@ mod tests {
     async fn byrange_fork_context() {
         let (mut control, metrics, peers) = serving(1, |_| {});
         let fake = Fake::new();
-        let (responder, _) = by_range(&fake, Some(0), 16, &metrics);
+        let (responder, _) = by_range(&fake, 16, &metrics);
         let (chunks, _) = serve_blocks(&mut control, peers[0], range(10, 30), &responder).await;
         assert_eq!(block_slots(&chunks), fixture::canonical(10, 40));
         assert_eq!(
@@ -7491,74 +7487,50 @@ mod tests {
         assert_linked(&chunks);
     }
 
-    /// #146 AC: a range starting below our Status's `earliest_available_slot` is one
-    /// `3: ResourceUnavailable` chunk before any IPC call (`phase0` L1538–1541); one starting
-    /// there is served. With no Status of ours there is no floor to serve from: `2`.
+    /// #146 AC, #1643: a range starting at or below `F0` and below the store's block floor is one
+    /// `3: ResourceUnavailable` chunk (`phase0` L1538–1541) after the head read, with no range asked
+    /// for, counted as `{store, floor}`; one starting there is served. The floor is not in force
+    /// above `F0`: a store that covers nothing yet has it at `F0 + 1`.
     #[tokio::test(start_paused = true)]
     async fn byrange_below_earliest_available_slot() {
         let (mut control, metrics, peers) = serving(1, |_| {});
         let peer = peers[0];
         let fake = Fake::new();
-        let (responder, held) = by_range(&fake, Some(12), 16, &metrics);
+        fake.floor_at(12);
+        let (responder, held) = by_range(&fake, 16, &metrics);
         let (chunks, _) = serve_blocks(&mut control, peer, range(11, 4), &responder).await;
         assert_eq!(only_error(&chunks), Some(ResultCode::ResourceUnavailable));
-        assert_eq!(fake.calls(), [], "no IPC call, nothing read");
+        assert_eq!(fake.calls(), [Call::Head], "no range asked for");
+        assert_eq!(metrics.block_lookup_failures("store", "floor"), 1);
         assert_eq!(held.free_lookups(), 16);
         let (chunks, _) = serve_blocks(&mut control, peer, range(12, 4), &responder).await;
         assert_eq!(block_slots(&chunks), fixture::canonical(12, 16));
-        fake.calls();
-        let (no_status, _) = by_range(&fake, None, 16, &metrics);
-        let (chunks, _) = serve_blocks(&mut control, peer, range(12, 4), &no_status).await;
-        assert_eq!(only_error(&chunks), Some(ResultCode::ServerError));
-        assert_eq!(fake.calls(), [], "no IPC call");
+        fake.floor_at(21);
+        let (chunks, _) = serve_blocks(&mut control, peer, range(20, 4), &responder).await;
+        assert_eq!(only_error(&chunks), Some(ResultCode::ResourceUnavailable));
+        fake.floor_at(30);
+        let (chunks, _) = serve_blocks(&mut control, peer, range(21, 4), &responder).await;
+        assert_eq!(block_slots(&chunks), fixture::canonical(21, 25));
+        assert_eq!(metrics.block_lookup_failures("store", "floor"), 2);
     }
 
-    /// A Status source whose last stored Status is older than a later read.
-    struct StoredThenRead {
-        stored: StatusV2,
-        read: StatusV2,
-    }
-
-    impl StatusSource for StoredThenRead {
-        fn status(&self) -> Option<StatusV2> {
-            Some(self.stored.clone())
-        }
-
-        fn fresh(&self) -> Option<StatusLookup> {
-            let read = self.read.clone();
-            Some(Box::pin(async move { Some(read) }))
-        }
-    }
-
-    /// #1956: the stored Status can keep `earliest_available_slot = head_slot + 1` after the
-    /// column follower has the head. A range that starts at a slot that the node has must
-    /// use a Status that is not older than that head.
+    /// #1643: the store changes between the head read and the range read, so that its floor is above
+    /// a start that the head read allowed. The peer gets the `3` of cl-store, counted as
+    /// `{store, status}` and not as `{store, floor}`. (Finality that only advances there refuses
+    /// nothing: `byrange_across_finality`.)
     #[tokio::test(start_paused = true)]
-    async fn byrange_uses_a_status_that_is_not_older_than_the_head() {
+    async fn byrange_store_refuses_after_the_head_read() {
         let (mut control, metrics, peers) = serving(1, |_| {});
         let fake = Fake::new();
-        let stored = StatusV2 {
-            head_slot: fixture::HEAD,
-            earliest_available_slot: fixture::HEAD + 1,
-            ..testkit::status()
-        };
-        let read = StatusV2 {
-            head_slot: fixture::HEAD,
-            earliest_available_slot: 0,
-            ..testkit::status()
-        };
-        let responder: Arc<dyn Responder<Spec>> = Arc::new(ByRangeResponder::new(
-            Arc::new(fake.clone()),
-            Arc::new(StoredThenRead { stored, read }),
-            16,
-            Some(metrics),
-        ));
+        fake.advance_after_head(28);
+        let out_of_range = failed(ResultCode::ResourceUnavailable, "status");
+        fake.script(Step::Open(Half::Store), Act::Fail(out_of_range));
+        let (responder, _) = by_range(&fake, 16, &metrics);
         let (chunks, _) = serve_blocks(&mut control, peers[0], range(10, 4), &responder).await;
-        assert_eq!(
-            block_slots(&chunks),
-            fixture::canonical(10, 14),
-            "the node has these slots"
-        );
+        assert_eq!(only_error(&chunks), Some(ResultCode::ResourceUnavailable));
+        assert_eq!(fake.calls(), [Call::Head, Call::Range(Half::Store, 10, 4)]);
+        assert_eq!(metrics.block_lookup_failures("store", "status"), 1);
+        assert_eq!(metrics.block_lookup_failures("store", "floor"), 0);
     }
 
     /// Bytes of one tracing subscriber, for a test that reads a warning.
@@ -7587,55 +7559,34 @@ mod tests {
         }
     }
 
-    /// #1956: after a new head, cl-chain can say `earliest_available_slot = head_slot + 1`
-    /// until the column follower has the head. That Status is not a backfill gap. The
-    /// backfill warning must not start.
+    /// #1956, #1643: the backfill warning compares the window's start with the block floor, not with
+    /// the column floor of our Status, which is `head_slot + 1` until the column follower has a new
+    /// head. A block floor at the window's start is no gap; one above it is, and is logged once,
+    /// while a range above both is served.
     #[tokio::test(start_paused = true)]
-    async fn a_head_the_column_follower_has_not_seen_does_not_start_the_backfill_warning() {
+    async fn only_a_block_floor_above_the_window_starts_the_backfill_warning() {
         let (mut control, metrics, peers) = serving(1, |_| {});
         let fake = Fake::new();
-        let status = StatusV2 {
-            head_slot: fixture::HEAD,
-            earliest_available_slot: fixture::HEAD + 1,
-            ..testkit::status()
-        };
-        let held = ByRangeResponder::new(
-            Arc::new(fake.clone()),
-            Arc::new(SharedStatus::new(Some(status))),
-            16,
-            Some(metrics),
-        )
-        .with_window(Arc::new(|| Some(1)));
-        let responder: Arc<dyn Responder<Spec>> = Arc::new(held);
+        let (_, held) = by_range(&fake, 16, &metrics);
+        let responder: Arc<dyn Responder<Spec>> = Arc::new(held.with_window(Arc::new(|| Some(8))));
         let log = Log::default();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(log.clone())
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
-        let (chunks, _) = serve_blocks(
-            &mut control,
-            peers[0],
-            range(fixture::HEAD + 1, 1),
-            &responder,
-        )
-        .await;
-        assert_eq!(
-            block_slots(&chunks),
-            Vec::<u64>::new(),
-            "no block is past the head"
-        );
-        let text = String::from_utf8(
-            log.0
+        for (floor, warnings) in [(8, 0), (10, 1), (10, 1)] {
+            fake.floor_at(floor);
+            let (chunks, _) = serve_blocks(&mut control, peers[0], range(10, 4), &responder).await;
+            assert_eq!(block_slots(&chunks), fixture::canonical(10, 14));
+            let text = log
+                .0
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
-        )
-        .expect("the log is UTF-8");
-        assert!(
-            !text.contains("until backfill"),
-            "the short time after a new head is not a backfill gap: {text}"
-        );
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let text = String::from_utf8(text.clone()).expect("the log is UTF-8");
+            let logged = text.matches("until backfill").count();
+            assert_eq!(logged, warnings, "floor {floor}: {text}");
+        }
     }
 
     /// #146 AC: `count` over `MAX_REQUEST_BLOCKS_DENEB` (129, `u64::MAX`) and `step` 0 are
@@ -7646,7 +7597,7 @@ mod tests {
         let (mut control, metrics, peers) = serving(1, |_| {});
         let peer = peers[0];
         let fake = Fake::new();
-        let (responder, held) = by_range(&fake, Some(0), 16, &metrics);
+        let (responder, held) = by_range(&fake, 16, &metrics);
         let step_0 = Request::BlocksByRange(BlocksByRangeV2Request {
             start_slot: 1,
             count: 2,
@@ -7686,7 +7637,7 @@ mod tests {
         let peer = peers[0];
         let stalled = Fake::new();
         stalled.script(Step::Head, Act::Stall);
-        let (responder, held) = by_range(&stalled, Some(0), 16, &metrics);
+        let (responder, held) = by_range(&stalled, 16, &metrics);
         let (chunks, took) = serve_blocks(&mut control, peer, range(1, 8), &responder).await;
         assert_eq!(only_error(&chunks), Some(ResultCode::ServerError));
         assert_eq!(took, Duration::from_millis(4_500));
@@ -7695,7 +7646,7 @@ mod tests {
 
         let mid = Fake::new();
         mid.script(Step::Item(Half::Chain, 2), Act::Stall);
-        let (responder, held) = by_range(&mid, Some(0), 16, &metrics);
+        let (responder, held) = by_range(&mid, 16, &metrics);
         let (chunks, took) = serve_blocks(&mut control, peer, range(18, 10), &responder).await;
         assert_eq!(block_slots(&chunks), [18, 19, 20, 21, 22], "a clean end");
         assert_eq!(took, Duration::from_millis(9_500));
@@ -7705,7 +7656,7 @@ mod tests {
         let timing_out = Fake::new();
         let timeout = failed(ResultCode::ServerError, "timeout");
         timing_out.script(Step::Item(Half::Chain, 1), Act::Fail(timeout));
-        let (responder, held) = by_range(&timing_out, Some(0), 16, &metrics);
+        let (responder, held) = by_range(&timing_out, 16, &metrics);
         let (chunks, _) = serve_blocks(&mut control, peer, range(18, 10), &responder).await;
         assert_eq!(block_slots(&chunks), [18, 19, 20, 21], "a clean end");
         assert_eq!(metrics.block_lookup_failures("chain", "timeout"), 1);
@@ -7716,14 +7667,14 @@ mod tests {
             l.rate.blocks_by_range = Quota::new(1, Duration::from_secs(1));
         });
         let fake = Fake::new();
-        let (responder, _) = by_range(&fake, Some(0), 16, &slow_metrics);
+        let (responder, _) = by_range(&fake, 16, &slow_metrics);
         let (chunks, took) = serve_blocks(&mut slow, slow_peers[0], range(10, 4), &responder).await;
         assert_eq!(block_slots(&chunks), [10, 11, 12, 13], "whole, no error");
         assert_eq!(took, Duration::from_secs(3), "one token a second");
 
         let holding = Fake::new();
         holding.script(Step::Head, Act::Stall);
-        let (responder, held) = by_range(&holding, Some(0), 1, &metrics);
+        let (responder, held) = by_range(&holding, 1, &metrics);
         let first = control.answer_streamed(peers[1], BLOCKS, range(1, 4), &responder);
         let first = write_on_task(&control, first.unwrap());
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -7743,7 +7694,7 @@ mod tests {
         assert_eq!(held.free_lookups(), 1);
 
         let fake = Fake::new();
-        let (responder, held) = by_range(&fake, Some(0), 16, &metrics);
+        let (responder, held) = by_range(&fake, 16, &metrics);
         let answer = control.answer_streamed(peer, BLOCKS, range(10, 30), &responder);
         let mut reader = Reader::new(Duration::from_millis(10)).stopping_after(12, true);
         let err = writer(&control)
@@ -7767,7 +7718,7 @@ mod tests {
         let (mut control, metrics, peers) = serving(1, |_| {});
         let fake = Fake::new();
         fake.finalize_at(1_000_000);
-        let (_, held) = by_range(&fake, Some(0), 1, &metrics);
+        let (_, held) = by_range(&fake, 1, &metrics);
         let held = held.with_window(Arc::new(|| Some(2)));
         let responder: Arc<dyn Responder<Spec>> = Arc::new(held.clone());
         let (chunks, _) = serve_blocks(&mut control, peers[0], range(2, 1), &responder).await;
@@ -7796,7 +7747,7 @@ mod tests {
         let (mut control, metrics, peers) = serving(1, |_| {});
         let peer = peers[0];
         let fake = Fake::new();
-        let (_, held) = by_range(&fake, Some(0), 16, &metrics);
+        let (_, held) = by_range(&fake, 16, &metrics);
         let held = held.with_window(Arc::new(|| Some(30)));
         let responder: Arc<dyn Responder<Spec>> = Arc::new(held.clone());
         let (chunks, _) = serve_blocks(&mut control, peer, range(10, 4), &responder).await;
@@ -7821,8 +7772,9 @@ mod tests {
         assert_eq!(held.free_lookups(), 16);
     }
 
-    /// #146: `step` above 1 is answered with at most the first block of the range (`phase0`
-    /// L1514–1515), and books one token, not `count`.
+    /// #146, #1643: `step` above 1 is answered with one block (`phase0` L1514–1515), the first that
+    /// exists at a slot the request names: the slots are looked up one at a time, across `F0`, up to
+    /// `count` of them, and never one between two of them. It books `count` tokens.
     #[tokio::test(start_paused = true)]
     async fn byrange_step_over_one_single_block() {
         let (mut control, metrics, peers) = serving(1, |l| {
@@ -7830,35 +7782,63 @@ mod tests {
         });
         let peer = peers[0];
         let fake = Fake::new();
-        let (responder, _) = by_range(&fake, Some(0), 16, &metrics);
-        let stepped = |start_slot| {
+        let (responder, held) = by_range(&fake, 16, &metrics);
+        let stepped = |start_slot, count, step| {
             Request::BlocksByRange(BlocksByRangeV2Request {
                 start_slot,
-                count: 10,
-                step: 3,
+                count,
+                step,
             })
         };
         let start = Instant::now();
-        let answer = control.answer_streamed(peer, BLOCKS, stepped(10), &responder);
+        let answer = control.answer_streamed(peer, BLOCKS, stepped(10, 10, 3), &responder);
         assert_eq!(
             next_due(&control, peer) - start,
-            Duration::from_secs(1),
-            "one token booked"
+            Duration::from_secs(10),
+            "a token for each slot it can look up"
         );
         let mut reader = Reader::new(Duration::ZERO);
         writer(&control)
             .write_response(&BLOCKS, &mut reader, answer.unwrap())
             .await
             .unwrap();
-        let chunks = received(&reader.bytes, &stepped(10)).await;
+        let chunks = received(&reader.bytes, &stepped(10, 10, 3)).await;
         assert_eq!(block_slots(&chunks), [10]);
         assert_eq!(fake.ranges(), [(Half::Store, 10, 1)]);
-        let (chunks, _) = serve_blocks(&mut control, peer, stepped(17), &responder).await;
-        assert_eq!(
-            block_slots(&chunks),
-            Vec::<u64>::new(),
-            "a skipped first slot"
-        );
+        // At the default quota: the walks, not their tokens.
+        let (mut control, _, peers) = serving(1, |_| {});
+        let peer = peers[0];
+        let (store, chain) = (Half::Store, Half::Chain);
+        for (request, want, ranges) in [
+            // 17 is skipped; 18 and 19 are not named.
+            (
+                stepped(17, 10, 3),
+                vec![20],
+                vec![(store, 17, 1), (store, 20, 1)],
+            ),
+            (
+                stepped(17, 10, 8),
+                vec![25],
+                vec![(store, 17, 1), (chain, 25, 1)],
+            ),
+            // 17 and 33 are skipped, and `count` ends the walk before 49.
+            (
+                stepped(17, 2, 16),
+                vec![],
+                vec![(store, 17, 1), (chain, 33, 1)],
+            ),
+            // The next slot does not fit a `u64`.
+            (
+                stepped(u64::MAX - 1, 10, 3),
+                vec![],
+                vec![(chain, u64::MAX - 1, 1)],
+            ),
+        ] {
+            let (chunks, _) = serve_blocks(&mut control, peer, request.clone(), &responder).await;
+            assert_eq!(block_slots(&chunks), want, "{request:?}");
+            assert_eq!(fake.ranges(), ranges, "{request:?}");
+        }
+        assert_eq!(held.free_lookups(), 16);
     }
 
     /// #146: a failed store or chain call before the first chunk ends the answer with its code
@@ -7896,7 +7876,7 @@ mod tests {
         ] {
             let fake = Fake::new();
             fake.script(step, Act::Fail(failed(code, "status")));
-            let (responder, held) = by_range(&fake, Some(0), 16, &metrics);
+            let (responder, held) = by_range(&fake, 16, &metrics);
             let (chunks, _) = serve_blocks(&mut control, peer, request, &responder).await;
             let want = match step {
                 Step::Head => ResultCode::ServerError,
@@ -7920,7 +7900,7 @@ mod tests {
             let fake = Fake::new();
             let unavailable = failed(ResultCode::ResourceUnavailable, "status");
             fake.script(step, Act::Fail(unavailable));
-            let (responder, _) = by_range(&fake, Some(0), 16, &metrics);
+            let (responder, _) = by_range(&fake, 16, &metrics);
             let (chunks, _) = serve_blocks(&mut control, peer, request, &responder).await;
             assert_eq!(block_slots(&chunks), want, "{step:?}: a clean end");
         }
@@ -7936,7 +7916,7 @@ mod tests {
         let peer = peers[0];
         let seam = Fake::new();
         seam.replace(21, fixture::block(21, [0xee; 32], 7));
-        let (responder, _) = by_range(&seam, Some(0), 16, &metrics);
+        let (responder, _) = by_range(&seam, 16, &metrics);
         let (chunks, _) = serve_blocks(&mut control, peer, range(18, 6), &responder).await;
         assert_eq!(block_slots(&chunks), [18, 19, 20], "ends at the seam");
         assert_eq!(metrics.block_lookup_failures("chain", "link"), 1);
@@ -7944,7 +7924,7 @@ mod tests {
         let at = |slot: u64| chain.iter().find(|b| b.slot == slot).unwrap().clone();
         let back = Fake::new();
         back.replace(23, fixture::block(21, at(22).root, 7));
-        let (responder, _) = by_range(&back, Some(0), 16, &metrics);
+        let (responder, _) = by_range(&back, 16, &metrics);
         let (chunks, _) = serve_blocks(&mut control, peer, range(21, 4), &responder).await;
         assert_eq!(
             block_slots(&chunks),
@@ -7953,7 +7933,7 @@ mod tests {
         );
         let outside = Fake::new();
         outside.replace(25, at(30));
-        let (responder, _) = by_range(&outside, Some(0), 16, &metrics);
+        let (responder, _) = by_range(&outside, 16, &metrics);
         let (chunks, _) = serve_blocks(&mut control, peer, range(25, 2), &responder).await;
         assert_eq!(only_error(&chunks), Some(ResultCode::ServerError));
     }
@@ -7965,7 +7945,7 @@ mod tests {
         let (mut control, metrics, peers) = serving(1, |_| {});
         let peer = peers[0];
         let fake = Fake::new();
-        let (responder, _) = by_range(&fake, Some(0), 16, &metrics);
+        let (responder, _) = by_range(&fake, 16, &metrics);
         for request in [range(41, 10), range(u64::MAX - 1, 128), range(17, 1)] {
             let (chunks, _) = serve_blocks(&mut control, peer, request.clone(), &responder).await;
             assert!(chunks.is_empty(), "{request:?}: {chunks:?}");
@@ -7987,7 +7967,7 @@ mod tests {
         cfg.contexts = testing::serving_table(NetworkCaps::PRESET_BOUND);
         let mut registry = prometheus_client::registry::Registry::default();
         let metrics = RpcMetrics::register(&mut registry);
-        let (responder, _) = by_range(&fake, Some(0), 16, &metrics);
+        let (responder, _) = by_range(&fake, 16, &metrics);
         let control = Control::<Spec>::new(cfg, metrics).with_blocks_responder(responder);
         let transport = crate::transport::TransportMetrics::register(&mut registry);
         let budget = crate::transport::MuxerBudget::with_defaults(&transport);
@@ -8011,6 +7991,7 @@ mod tests {
         let chunks = received(&wire, &range(0, 21)).await;
         assert_eq!(block_slots(&chunks), fixture::canonical(0, 21));
         assert_linked(&chunks);
+        fake.calls();
         let held: Vec<OutboundRequestId> = (0..3)
             .map(|_| {
                 a.behaviour_mut()
@@ -8018,21 +7999,23 @@ mod tests {
             })
             .collect();
         let mut done = Outcomes::new();
-        run_until(&mut a, &mut done, 1).await;
-        let refused = done.values().next().unwrap();
-        assert!(
-            refused.as_ref().map_or(true, Vec::is_empty),
-            "the third stream is reset: {refused:?}"
-        );
         run_until(&mut a, &mut done, 3).await;
-        for id in &held {
-            if let Ok(wire) = &done[id] {
-                if !wire.is_empty() {
-                    let chunks = received(wire, &range(25, 2)).await;
-                    assert_eq!(only_error(&chunks), Some(ResultCode::ServerError));
-                }
-            }
+        // The refused stream is an error, or closed with nothing written.
+        let answered: Vec<&Vec<u8>> = held
+            .iter()
+            .filter_map(|id| done[id].as_ref().ok())
+            .filter(|wire| !wire.is_empty())
+            .collect();
+        assert_eq!(answered.len(), 2, "exactly one stream is reset: {done:?}");
+        for wire in answered {
+            let chunks = received(wire, &range(25, 2)).await;
+            assert_eq!(only_error(&chunks), Some(ResultCode::ServerError));
         }
+        assert_eq!(
+            fake.ranges(),
+            [(Half::Chain, 25, 2); 2],
+            "the reset stream never reached the stores"
+        );
     }
 
     // --- BeaconBlocksByHead dispatched (#230 part B2) ---
@@ -8057,7 +8040,7 @@ mod tests {
         fake: &Fake,
         metrics: &RpcMetrics,
     ) -> (Control<Spec>, ByRangeResponder) {
-        let (_, range) = by_range(fake, Some(0), 16, metrics);
+        let (_, range) = by_range(fake, 16, metrics);
         let responder: Arc<dyn Responder<Spec>> = Arc::new(range.head_responder());
         (control.with_head_responder(responder), range)
     }
@@ -8472,7 +8455,7 @@ mod tests {
             l.rate.blocks_by_root = Quota::new(1, Duration::from_secs(1));
         });
         let fake = Fake::new();
-        let (_, range) = by_range(&fake, Some(0), 16, &metrics);
+        let (_, range) = by_range(&fake, 16, &metrics);
         let responder: Arc<dyn Responder<Spec>> = Arc::new(range.root_responder());
         let mut control = control.with_root_responder(Arc::clone(&responder));
         let peer = peers[0];

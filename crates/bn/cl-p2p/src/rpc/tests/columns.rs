@@ -439,8 +439,11 @@ async fn answers_are_cut_at_a_whole_block_by_count_and_bytes() {
         crate::rpc::limits::DEFAULT_MAX_COLUMN_ANSWERS,
         cl_chain::reqresp::DEFAULT_MAX_READS
     );
-    // The block lookups have a place for each of their answers there too.
+    // The block lookups, and the answers that keep a stream open, have a place there too.
     assert!(limits.max_block_lookups <= cl_chain::reqresp::MAX_BLOCK_ANSWERS);
+    assert!(limits.max_block_lookups <= cl_chain::reqresp::MAX_BLOCK_READS);
+    const CHAIN_ANSWERS: usize = crate::rpc::blocks::MAX_CHAIN_ANSWERS;
+    const _: () = assert!(CHAIN_ANSWERS <= cl_chain::reqresp::MAX_BLOCK_ANSWERS);
     // And the share of one caller has a place for each envelope call, in both servers.
     const CALLS: usize = crate::rpc::envelopes_range::MAX_ENVELOPE_CALLS;
     const _: () = assert!(CALLS <= cl_chain::reqresp::MAX_CALLER_ENVELOPE_ANSWERS);
