@@ -19,6 +19,7 @@ use crate::rpc::inbound::{Control, ControlConfig, SharedStatus, StatusSource};
 use crate::rpc::limits::RpcLimits;
 use crate::rpc::metrics::RpcMetrics;
 use consensus_types::caps::NetworkCaps;
+use consensus_types::forked::SignedBeaconBlock;
 use consensus_types::{EthSpec, ForkName, Mainnet};
 use futures::io::Cursor;
 use libp2p::request_response::Codec as _;
@@ -114,9 +115,16 @@ fn table() -> &'static Arc<ContextTable> {
     })
 }
 
-/// The root that the chain gives to its block at `slot`: 32 times the slot. No responder hashes a
-/// block, and a fuzzer finds this one.
+/// The root of the chain's block at `slot`: that of its message, because the by-root responder
+/// hashes each block. A fuzzer has it from its seeds. A slot off the chain has no block: 32 times the
+/// slot.
 pub fn block_root(slot: u64) -> [u8; 32] {
+    let block = blocks().iter().find(|b| b.slot == slot);
+    block.map_or_else(|| absent_root(slot), |b| b.root)
+}
+
+/// The root that stands for the slot `slot`, which is off the chain.
+fn absent_root(slot: u64) -> [u8; 32] {
     [u8::try_from(slot).expect("a slot of the fixture"); 32]
 }
 
@@ -167,36 +175,42 @@ fn control(backend: Backend) -> Control<E> {
         .with_envelope_responder(Arc::new(envelopes))
 }
 
-/// The blocks and envelopes of the chain, ascending.
-struct Chain {
-    blocks: Vec<ServedBlock>,
-    envelopes: Vec<ServedEnvelope>,
-}
-
-fn chain() -> &'static Chain {
-    static CHAIN: OnceLock<Chain> = OnceLock::new();
-    CHAIN.get_or_init(|| Chain {
-        blocks: (FIRST_SLOT..=LAST_SLOT).map(block).collect(),
-        envelopes: (GLOAS_SLOT..=LAST_SLOT).map(envelope).collect(),
+/// The blocks of the chain, ascending, each on the one before.
+fn blocks() -> &'static [ServedBlock] {
+    static BLOCKS: OnceLock<Vec<ServedBlock>> = OnceLock::new();
+    BLOCKS.get_or_init(|| {
+        let mut parent = absent_root(FIRST_SLOT - 1);
+        (FIRST_SLOT..=LAST_SLOT)
+            .map(|slot| {
+                let block = block(slot, parent);
+                parent = block.root;
+                block
+            })
+            .collect()
     })
 }
 
-fn block(slot: u64) -> ServedBlock {
-    let parent = block_root(slot - 1);
-    let (fork, ssz) = if slot < GLOAS_SLOT {
+/// The envelopes of the chain, ascending.
+fn envelopes() -> &'static [ServedEnvelope] {
+    static ENVELOPES: OnceLock<Vec<ServedEnvelope>> = OnceLock::new();
+    ENVELOPES.get_or_init(|| (GLOAS_SLOT..=LAST_SLOT).map(envelope).collect())
+}
+
+fn block(slot: u64, parent: [u8; 32]) -> ServedBlock {
+    let block = if slot < GLOAS_SLOT {
         let mut block = wire::fulu_block::<E>(slot);
         block.message.parent_root = parent.into();
-        (ForkName::Fulu, block.as_ssz_bytes())
+        SignedBeaconBlock::Fulu(block)
     } else {
         let mut block = wire::gloas_block::<E>(slot);
         block.message.parent_root = parent.into();
-        (ForkName::Gloas, block.as_ssz_bytes())
+        SignedBeaconBlock::Gloas(block)
     };
     ServedBlock {
         slot,
-        root: block_root(slot),
-        fork,
-        ssz,
+        root: block.message_root().0,
+        fork: block.fork_name(),
+        ssz: block.as_ssz_bytes(),
     }
 }
 
@@ -295,8 +309,7 @@ impl BlockSource for Store {
     fn blocks(&self, half: Half, start: u64, count: u64) -> Lookup<Blocks> {
         let asked = start..start.saturating_add(count);
         self.answer(|| {
-            let found: Vec<Result<ServedBlock, Failed>> = chain()
-                .blocks
+            let found: Vec<Result<ServedBlock, Failed>> = blocks()
                 .iter()
                 .filter(|b| self.greedy() || (asked.contains(&b.slot) && holds(half, b.slot)))
                 .cloned()
@@ -310,7 +323,7 @@ impl BlockSource for Store {
         let most = if self.greedy() { u64::MAX } else { count };
         self.answer(|| {
             let walk: Vec<Result<ServedBlock, Failed>> = (0..most)
-                .zip(chain().blocks.iter().rev().skip_while(|b| b.root != root))
+                .zip(blocks().iter().rev().skip_while(|b| b.root != root))
                 .map(|(_, block)| Ok(block.clone()))
                 .collect();
             Box::pin(futures::stream::iter(walk)) as Blocks
@@ -319,10 +332,14 @@ impl BlockSource for Store {
 
     fn by_root(&self, half: Half, roots: Vec<[u8; 32]>) -> Lookup<RootItems> {
         self.answer(|| {
-            let found: Vec<Result<RootItem, Failed>> = chain()
-                .blocks
-                .iter()
-                .filter(|b| self.greedy() || roots.contains(&b.root))
+            let held: Vec<&ServedBlock> = if self.greedy() {
+                blocks().iter().collect()
+            } else {
+                let held = |root: &[u8; 32]| blocks().iter().find(|b| b.root == *root);
+                roots.iter().filter_map(held).collect()
+            };
+            let found: Vec<Result<RootItem, Failed>> = held
+                .into_iter()
                 .filter_map(|b| {
                     if self.greedy() || holds(half, b.slot) {
                         Some(Ok(RootItem::Block(b.clone())))
@@ -345,8 +362,7 @@ impl BlockSource for Store {
             Half::Chain => end,
         };
         self.answer(|| EnvelopePart {
-            envelopes: chain()
-                .envelopes
+            envelopes: envelopes()
                 .iter()
                 .filter(|e| self.greedy() || (start..next_slot).contains(&e.slot))
                 .cloned()
@@ -357,9 +373,9 @@ impl BlockSource for Store {
 
     fn envelopes_by_root(&self, half: Half, roots: Vec<[u8; 32]>) -> Lookup<EnvelopeRootPart> {
         self.answer(|| {
-            let held = &chain().envelopes;
+            let held = envelopes();
             let envelopes = if self.greedy() {
-                held.clone()
+                held.to_vec()
             } else {
                 roots
                     .iter()
@@ -505,6 +521,7 @@ mod tests {
             (blocks(70, 128, 1), vec![70, 71, 72]),
             (head(66, 4), vec![66, 65, 64, 63]),
             (blocks_by_root(&[70, 40, 90]), vec![70, 40]),
+            (blocks_by_root(&[66, 72, 40, 71]), vec![66, 72, 40, 71]),
             (envelopes(60, 9), (64..69).collect()),
             (envelopes_by_root(&[70, 64, 63]), vec![70, 64]),
             (columns(63, 2, &[0, 127]), vec![63, 63, 64, 64]),

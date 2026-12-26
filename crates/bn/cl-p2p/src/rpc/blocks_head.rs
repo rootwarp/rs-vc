@@ -71,7 +71,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::Notify;
 
-/// `GetBlocksByHead` store streams cl-p2p's answers hold at once \[est\]: 24, below cl-store's
+/// `GetBlocksByHead` store streams cl-p2p's answers hold at once, and the `GetBlocksByRoot` calls of
+/// BlocksByRoot answers with them ([`super::blocks_root`]), one pool \[est\]: 24, below cl-store's
 /// `MAX_HEAD_STREAMS` (32, `cl_store::server`; cl-p2p links no cl-store, so its tests check
 /// this is below it when they compile). A stalled reader holds its stream up to cl-store's 10 s
 /// walk; were cl-p2p's answers to fill cl-store's cap, every other walk would be refused there,
@@ -83,7 +84,8 @@ pub const MAX_BYHEAD_STORE_STREAMS: usize = 24;
 /// \[est\]: 4. One IP may open 16 ByHead streams (8 inbound connections, `peer_caps`'
 /// `max_established_incoming_per_ip`, of 2 streams each, `MAX_CONCURRENT_REQUESTS`); at 4,
 /// filling the pool takes 6 IPs, and one peer still has both its streams on each of two
-/// connections.
+/// connections. BlocksByRoot answers to the IP share the 4: with 4 stalled walks a by-root answer
+/// to it waits [`STORE_STREAM_WAIT`], then has no cl-store half.
 pub const MAX_BYHEAD_STORE_STREAMS_PER_IP: usize = 4;
 
 /// How long an answer waits for its store-stream permit \[est\].

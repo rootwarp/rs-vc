@@ -309,14 +309,18 @@ unless `serve_envelopes = false` (see
   the request's SSZ bound: `1: InvalidRequest`. Each root is looked up once: one cl-chain
   `BlocksByRoot` call for all of them (every block it stores above its finalized slot, on any
   branch, orphans included), then one cl-store `GetBlocksByRoot` call for the rest (the
-  finalized chain), under a permit of the BlocksByHead store-stream pool. The answer takes that
-  permit and its place first and its lookup slot second, as a BlocksByHead answer does, so one that waits for a
+  finalized chain), under a permit of the BlocksByHead store-stream pool (24, 4 for the peers of one
+  IP, for both protocols together, so stalled BlocksByHead walks of an IP can cost its by-root
+  answers their cl-store half). The answer takes its place first, then that
+  permit, then its lookup slot, so one that waits for a
   permit holds no slot. With no permit free after 1 s the cl-store half fails: the answer is
-  cl-chain's blocks, or `2` if there are none. A root cl-store holds
-  above its own finalized slot that cl-chain did not serve means finality moved between the
-  two calls: cl-store is asked once more for those roots. The blocks go out in request order,
-  a duplicate once, each with its own epoch's digest; a root neither serves gets no chunk. A
-  half that fails or breaks the contract adds nothing and is counted
+  cl-chain's blocks, or `2` if there are none. cl-store reads after cl-chain, from the env that
+  cl-chain writes, so a root that it names as unfinalized and that cl-chain did not serve was
+  imported between the two reads: it gets no chunk, and cl-store is not asked again. The blocks go out in request order,
+  a duplicate once, each with its own epoch's digest; a root neither serves gets no chunk. Each
+  block is hashed and must have the root of its envelope. A
+  half that fails or breaks the contract (another root, a root twice, not asked for or out of
+  order, two read stamps in one cl-store answer) adds nothing and is counted
   (`rpc_block_lookup_failures_total{half, kind}`); with nothing found the answer is `2`,
   never `3`. The answer holds the blocks it found, as stored, until the last one is read,
   and never more than the peer's send budget of them (`max_queued_bytes_per_peer`, a block

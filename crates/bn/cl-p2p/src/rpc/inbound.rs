@@ -8481,6 +8481,18 @@ mod tests {
             .collect();
         assert_eq!(got, [asked[0], asked[1]]);
 
+        // #1648: every root named was looked up, so one that found nothing stays booked too.
+        let unknown = roots(&[[0xee; 32], [0xef; 32], [0xf0; 32], [0xf1; 32]]);
+        let from = due_on(&control, peer, ROOT).max(Instant::now());
+        let answer = control.answer_streamed(peer, ROOT, unknown.clone(), &responder);
+        let chunks = write_root(&control, answer.expect("dispatched"), unknown).await;
+        assert!(chunks.is_empty(), "none is stored: {chunks:?}");
+        assert_eq!(
+            due_on(&control, peer, ROOT) - from,
+            Duration::from_secs(4),
+            "nothing goes back"
+        );
+
         let (mut bare, _, peers) = serving(1, |_| {});
         let request = roots(&asked);
         let none = Arc::clone(&bare.root_responder);

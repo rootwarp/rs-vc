@@ -1,10 +1,12 @@
 //! BeaconBlocksByRoot answers over the `blocks::testing` fixture: the chain-first split with
-//! its IPC calls, the retry when finality moved, half failures, deadlines, the store-stream
+//! its IPC calls, a block imported between them, half failures, deadlines, the store-stream
 //! pool and the send budget.
 
 use super::{cost, Held};
 use crate::rpc::blocks::testing::{self as fixture, block, failed, Act, Fake, Step};
-use crate::rpc::blocks::{ByRangeResponder, Half, ServedBlock, MAX_CHAIN_ANSWERS};
+use crate::rpc::blocks::{
+    ByRangeResponder, Half, RootItem, ServedBlock, BLOCK_LOOKUP_TIMEOUT, MAX_CHAIN_ANSWERS,
+};
 use crate::rpc::blocks_head::{
     MAX_BYHEAD_STORE_STREAMS, MAX_BYHEAD_STORE_STREAMS_PER_IP, STORE_STREAM_WAIT,
 };
@@ -205,40 +207,85 @@ async fn byroot_chain_first_then_store() {
     assert_eq!(range.held_store_streams(), 0);
 }
 
-/// Default 3: a root cl-chain left to the store as finalized while the store's own
-/// finalized slot was behind (here 12, cl-chain's 20) comes back as held unfinalized, and
-/// the store is asked once more for those roots only, which keep their place in the order.
-/// A store still behind then is not asked a third time. With no cl-chain answer there is no
-/// finality to have moved: no second call.
+/// cl-store reads after cl-chain, so a root it names as unfinalized that cl-chain did not serve was
+/// imported between the two reads: it gets no chunk, cl-store is not asked again, and nothing is
+/// counted as a failure. The rest of the answer is whole.
 #[tokio::test(start_paused = true)]
-async fn byroot_retry_once_when_finality_moved() {
+async fn byroot_block_imported_between_the_halves_gets_no_chunk() {
+    let metrics = metrics();
     let fake = Fake::new();
-    let (responder, _) = responders(&fake, &metrics());
-    let asked = [at(18), at(30), at(10), at(14)];
-    fake.lag_store([12]);
+    let (responder, _) = responders(&fake, &metrics);
+    let late = block(41, at(40), 3);
+    fake.import_late(late.clone());
+    let asked = [at(18), late.root, at(30), at(10)];
     let chunks = serve(&responder, by_root(&asked)).await;
-    assert_eq!(roots_of(&chunks), [at(18), at(30), at(10), at(14)]);
+    assert_eq!(roots_of(&chunks), [at(18), at(30), at(10)]);
     assert_eq!(
         fake.root_calls(),
         [
             (Half::Chain, asked.to_vec()),
-            (Half::Store, vec![at(18), at(10), at(14)]),
-            (Half::Store, vec![at(18), at(14)]),
-        ]
+            (Half::Store, vec![at(18), late.root, at(10)]),
+        ],
+        "one call per half"
     );
-    fake.lag_store([12, 12]);
-    let chunks = serve(&responder, by_root(&asked)).await;
-    assert_eq!(roots_of(&chunks), [at(30), at(10)], "once only");
-    assert_eq!(fake.root_calls().len(), 3);
+    let chunks = serve(&responder, by_root(&[late.root])).await;
+    assert!(chunks.is_empty(), "an empty success: {chunks:?}");
+    assert_eq!(fake.root_calls().len(), 2);
+    assert_eq!(metrics.block_lookup_failures("store", "contract"), 0);
+}
 
-    fake.script(
-        Step::Open(Half::Chain),
-        Act::Fail(failed(ResultCode::ServerError, "status")),
-    );
-    fake.lag_store([12]);
-    let chunks = serve(&responder, by_root(&asked)).await;
-    assert_eq!(roots_of(&chunks), [at(10)]);
-    assert_eq!(fake.root_calls().len(), 2, "the chain failed: no retry");
+/// A half answers each root asked for at most once, as a block or as a name, in request order, and
+/// each block is the one its envelope names. A half that breaks that adds nothing, not even the
+/// good blocks before the break, and is counted as `contract`; the other half still goes out.
+#[tokio::test(start_paused = true)]
+async fn byroot_half_out_of_contract_adds_nothing() {
+    let served = |slot| RootItem::Block(fixture::at(slot));
+    let named = RootItem::Unfinalized;
+    let renamed = |slot, root| {
+        RootItem::Block(ServedBlock {
+            root,
+            ..fixture::at(slot)
+        })
+    };
+    let asked = [at(10), at(30), at(11), at(12)];
+    for (case, items) in [
+        (
+            "named twice",
+            vec![served(10), named(at(11)), named(at(11))],
+        ),
+        ("served and named", vec![served(10), named(at(10))]),
+        ("named and served", vec![named(at(10)), served(10)]),
+        ("named, not asked for", vec![served(10), named(UNKNOWN)]),
+        ("served, not asked for", vec![served(10), served(13)]),
+        ("served twice", vec![served(10), served(10)]),
+        ("blocks out of order", vec![served(11), served(10)]),
+        ("names out of order", vec![served(12), named(at(11))]),
+        ("another block", vec![served(10), renamed(13, at(11))]),
+    ] {
+        let metrics = metrics();
+        let fake = Fake::new();
+        let (responder, _) = responders(&fake, &metrics);
+        fake.answer_roots(Half::Store, items);
+        let chunks = serve(&responder, by_root(&asked)).await;
+        assert_eq!(roots_of(&chunks), [at(30)], "{case}");
+        let counted = metrics.block_lookup_failures("store", "contract");
+        assert_eq!(counted, 1, "{case}");
+    }
+
+    let asked = [at(30), at(10), at(31)];
+    for (case, items) in [
+        ("another block", vec![served(30), renamed(32, at(31))]),
+        ("out of order", vec![served(31), served(30)]),
+    ] {
+        let metrics = metrics();
+        let fake = Fake::new();
+        let (responder, _) = responders(&fake, &metrics);
+        fake.answer_roots(Half::Chain, items);
+        let chunks = serve(&responder, by_root(&asked)).await;
+        assert_eq!(roots_of(&chunks), [at(10)], "{case}");
+        let counted = metrics.block_lookup_failures("chain", "contract");
+        assert_eq!(counted, 1, "{case}");
+    }
 }
 
 /// A half that fails adds nothing and is counted; the other half's blocks still go out.
@@ -453,6 +500,42 @@ async fn byroot_waits_for_a_place_without_a_store_stream() {
     assert_eq!(refused, MAX_BYHEAD_STORE_STREAMS as u64);
     assert_eq!(fake.root_calls(), [], "neither half asked");
     drop(stalled);
+    closed(&fake).await;
+}
+
+/// #1648: a by-root answer takes its lookup slot from the share of its peer's IP, one with the range
+/// answers. With the share held it waits one IPC step, then is `2`, and neither half is asked. A
+/// peer at another IP does not wait.
+#[tokio::test(start_paused = true)]
+async fn byroot_lookup_slot_is_of_its_ip_share() {
+    let fake = Fake::new();
+    fake.script(Step::Head, Act::Stall);
+    let (responder, range) = responders(&fake, &metrics());
+    let ranges: Arc<dyn Responder<E>> = Arc::new(range.clone());
+    let (crowd, other) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+    let request = Request::BlocksByRange(BlocksByRangeV2Request {
+        start_slot: 1,
+        count: 4,
+        step: 1,
+    });
+    let held: Vec<_> = (0..DEFAULT_MAX_BLOCK_LOOKUPS_PER_IP)
+        .map(|_| testing::start_from(&ranges, Some(crowd.into()), request.clone(), ROOMY))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let free = LOOKUPS - DEFAULT_MAX_BLOCK_LOOKUPS_PER_IP;
+    assert_eq!(range.free_lookups(), free);
+    let _ = fake.root_calls();
+
+    let start = Instant::now();
+    let chunks = serve_from(&responder, Some(other.into()), by_root(&[at(30), at(10)])).await;
+    assert_eq!(roots_of(&chunks), [at(30), at(10)]);
+    assert_eq!(Instant::now(), start, "another IP: no wait");
+    assert_eq!(fake.root_calls().len(), 2);
+    let chunks = serve_from(&responder, Some(crowd.into()), by_root(&[at(30)])).await;
+    assert_eq!(only_error(&chunks), Some(ResultCode::ServerError));
+    assert_eq!(Instant::now() - start, BLOCK_LOOKUP_TIMEOUT);
+    assert_eq!(fake.root_calls(), [], "neither half asked");
+    drop(held);
     closed(&fake).await;
 }
 
