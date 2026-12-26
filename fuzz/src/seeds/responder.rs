@@ -1,18 +1,18 @@
 //! The `responder` seeds: for each protocol, a request that the fixture chain answers, from each
-//! kind of source, and its stream cut short and with a byte after it; and the requests that the
-//! checks before a lookup refuse.
+//! kind of source, and its stream cut short and with a byte after it; the requests that the checks
+//! before a lookup refuse; and a by-root request of as many roots as one can name, and of one more.
 
 use super::{cat, Seed};
 use crate::{responder_selector, BACKENDS};
 use cl_p2p::testkit::serve::{block_root, column_root, FIRST_SLOT};
 use consensus_types::primitives::Root;
-use p2p_wire::rpc::codec::encode_request;
+use p2p_wire::rpc::codec::{encode_chunk, encode_request};
 use p2p_wire::rpc::messages::{
     BlocksByHeadV1Request, BlocksByRangeV2Request, BlocksByRootV2Request,
     DataColumnsByRangeV1Request, DataColumnsByRootIdentifier, DataColumnsByRootV1Request,
     EnvelopesByRangeV1Request, EnvelopesByRootV1Request, Goodbye, Ping,
 };
-use p2p_wire::rpc::protocols::{Protocol, Request};
+use p2p_wire::rpc::protocols::{Protocol, Request, MAX_REQUEST_BLOCKS_DENEB};
 use p2p_wire::testkit;
 
 pub fn all(seeds: &mut Vec<Seed>) {
@@ -44,6 +44,16 @@ pub fn all(seeds: &mut Vec<Seed>) {
             }
         }
     }
+    let past: Vec<u8> = (0..=MAX_REQUEST_BLOCKS_DENEB)
+        .flat_map(|_| block_root(70))
+        .collect();
+    let wire = encode_chunk(&past).expect("within MAX_PAYLOAD_SIZE");
+    seeds.push(Seed {
+        target: "responder",
+        slow: false,
+        name: "blocks-root-past-the-limit".to_owned(),
+        bytes: cat(&[&[responder_selector(Protocol::BlocksByRootV2, 0)], &wire]),
+    });
 }
 
 /// The requests by name, the first of each protocol one with a whole answer.
@@ -59,6 +69,10 @@ fn requests() -> Vec<(&'static str, Request)> {
         let roots: Vec<Root> = slots.iter().map(|s| block_root(*s).into()).collect();
         Request::BlocksByRoot(BlocksByRootV2Request(roots.try_into().expect("few roots")))
     };
+    // The whole chain, newest first, after roots that it does not have.
+    let most: Vec<u64> = (FIRST_SLOT..FIRST_SLOT + MAX_REQUEST_BLOCKS_DENEB)
+        .rev()
+        .collect();
     let envelope_roots: Vec<Root> = [70, 64, 63].map(|s| block_root(s).into()).to_vec();
     let columns = |start_slot, count, columns: &[u64]| {
         Request::DataColumnsByRange(DataColumnsByRangeV1Request {
@@ -91,6 +105,8 @@ fn requests() -> Vec<(&'static str, Request)> {
         ),
         ("blocks-root", blocks_by_root(&[70, 40, 90])),
         ("blocks-root-no-root", blocks_by_root(&[])),
+        ("blocks-root-out-of-slot-order", blocks_by_root(&[66, 72, 40, 71])),
+        ("blocks-root-at-the-limit", blocks_by_root(&most)),
         (
             "envelopes-range",
             Request::EnvelopesByRange(EnvelopesByRangeV1Request {

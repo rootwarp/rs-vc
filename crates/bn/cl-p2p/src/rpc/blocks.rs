@@ -223,8 +223,9 @@ pub trait BlockSource: Send + Sync + 'static {
     /// parent walk (#230): none for a root it does not hold.
     fn by_head(&self, root: [u8; 32], count: u64) -> Lookup<Blocks>;
 
-    /// What `half` serves of `roots`, in their order: cl-chain every block above its finalized
-    /// slot, cl-store the finalized ones and the roots it holds above its own ([`RootItem`]).
+    /// What `half` serves of `roots`, in their order, at most one item for each: cl-chain every
+    /// block above its finalized slot, cl-store the finalized ones and the roots it holds above its
+    /// own ([`RootItem`]). The caller checks that ([`super::blocks_root`]).
     fn by_root(&self, half: Half, roots: Vec<[u8; 32]>) -> Lookup<RootItems>;
 
     /// The payload envelopes of `[start, start + count)` from `half`, as far as one answer of it
@@ -259,6 +260,17 @@ pub enum RootItem {
     Block(ServedBlock),
     /// A root cl-store holds above its finalized slot, not served (never cl-chain's).
     Unfinalized([u8; 32]),
+}
+
+impl RootItem {
+    /// The root it is of.
+    #[must_use]
+    pub fn root(&self) -> [u8; 32] {
+        match self {
+            Self::Block(block) => block.root,
+            Self::Unfinalized(root) => *root,
+        }
+    }
 }
 
 /// One half's answer to a by-root lookup, read one item at a time (never collected): the
@@ -836,9 +848,10 @@ pub(crate) mod testing {
         overserve: AtomicU64,
         /// The blocks parent walks handed over so far.
         walk_reads: AtomicUsize,
-        /// The finalized slots the store's next by-root lookups read, one each, before
-        /// `finalized` again: a store behind the chain.
-        store_lags: Mutex<std::collections::VecDeque<u64>>,
+        /// Blocks the store half alone holds: imported after the chain half's read.
+        imported_late: Mutex<Vec<ServedBlock>>,
+        /// What a half's by-root lookups hand over in place of [`Fake::root_lookup`]'s items.
+        root_answers: Mutex<HashMap<Half, Vec<RootItem>>>,
     }
 
     /// A [`BlockSource`] over [`chain`]: the store half holds the blocks at or below its
@@ -915,9 +928,15 @@ pub(crate) mod testing {
             self.0.overserve.store(extra, Ordering::SeqCst);
         }
 
-        /// The store's next by-root lookups read these finalized slots, one each.
-        pub(crate) fn lag_store(&self, slots: impl IntoIterator<Item = u64>) {
-            self.0.store_lags.lock().unwrap().extend(slots);
+        /// The store half alone holds `block` (off [`chain`]), found by its root: imported between
+        /// the chain half's read and the store's.
+        pub(crate) fn import_late(&self, block: ServedBlock) {
+            self.0.imported_late.lock().unwrap().push(block);
+        }
+
+        /// By-root lookups of `half` hand over `items`, whatever they are asked for.
+        pub(crate) fn answer_roots(&self, half: Half, items: Vec<RootItem>) {
+            self.0.root_answers.lock().unwrap().insert(half, items);
         }
 
         /// The by-root calls so far, and forgets every call.
@@ -1117,17 +1136,20 @@ pub(crate) mod testing {
         /// The chain half: every block of `roots` held above the finalized slot (any branch,
         /// [`Fake::replace`]d); the store half: the canonical ones (or
         /// [`Fake::add_finalized`]) at or below its finalized slot, and the roots held above
-        /// it. In the order of `roots`.
+        /// it, [`Fake::import_late`]'s included. In the order of `roots`. Or
+        /// [`Fake::answer_roots`]'s items.
         fn root_lookup(&self, half: Half, roots: &[[u8; 32]]) -> Vec<RootItem> {
+            if let Some(items) = self.0.root_answers.lock().unwrap().get(&half) {
+                return items.clone();
+            }
             let mut known = chain();
             known.extend(self.0.known.lock().unwrap().iter().cloned());
             let held_final = self.0.finalized_known.lock().unwrap().clone();
             known.extend(held_final.iter().cloned());
-            let lag = match half {
-                Half::Store => self.0.store_lags.lock().unwrap().pop_front(),
-                Half::Chain => None,
-            };
-            let finalized = lag.unwrap_or_else(|| self.0.finalized.load(Ordering::SeqCst));
+            if half == Half::Store {
+                known.extend(self.0.imported_late.lock().unwrap().iter().cloned());
+            }
+            let finalized = self.0.finalized.load(Ordering::SeqCst);
             let (canonical, replaced) = (chain(), self.0.replaced.lock().unwrap().clone());
             let mut answer = Vec::new();
             for root in roots {

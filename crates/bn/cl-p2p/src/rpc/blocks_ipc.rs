@@ -13,7 +13,10 @@
 //!   `2: ServerError`, never decoded.
 //! - **The read stamp.** cl-p2p links no cl-store (`scripts/check-m2a-deps.sh`), so it checks
 //!   cl-store's `ReadMeta` itself, as `cl_store::stamp::check_read_meta` does: a store answer or
-//!   body without its full stamp breaks the contract.
+//!   body without its full stamp breaks the contract. A `GetBlocksByRoot` answer is one read
+//!   transaction, so a body with another stamp than the first breaks it too, and so does one with
+//!   both a block and an `unfinalized_root`. That the bodies are of the roots asked for, once each
+//!   and in order, [`super::blocks_root`] checks of both halves.
 //! - **Codes.** A range that cl-store refuses `OUT_OF_RANGE` (below what it has) is
 //!   `3: ResourceUnavailable`, any other failed store call `2`, one with nothing stamped or with an
 //!   env that cannot be read included ([`super::store_status`]). cl-chain's
@@ -354,26 +357,49 @@ where
 }
 
 /// cl-store's `GetBlocksByRoot` answer `stream`, a body at a time, each step within `step`: a
-/// body without its block or an error names a root cl-store holds unfinalized. The first
-/// failure ends it, and drops the stream.
+/// body without its block or an error names a root cl-store holds unfinalized. Every body has the
+/// stamp of the first. The first failure ends it, and drops the stream.
 fn read_by_root<S>(link: Link, stream: S, step: Duration) -> RootItems
 where
     S: Stream<Item = Result<store::GetBlocksByRootResponse, Status>> + Unpin + Send + 'static,
 {
-    read_items(link, stream, Half::Store, step, root_item)
+    let mut stamp = None;
+    read_items(link, stream, Half::Store, step, move |link, accepted| {
+        root_item(link, accepted, &mut stamp)
+    })
 }
 
+/// The read stamp of a body: `as_of_seq`, `as_of_root` and `as_of_slot`.
+type Stamp = (u64, Vec<u8>, u64);
+
 /// One accepted body of cl-store's `GetBlocksByRoot` answer: its block, or the root it holds
-/// unfinalized.
+/// unfinalized. `stamp` is that of the bodies before it, `None` for the first.
 fn root_item(
     link: &Link,
     accepted: Accepted<store::GetBlocksByRootResponseBody>,
+    stamp: &mut Option<Stamp>,
 ) -> Result<RootItem, Failed> {
     let body = &accepted.body;
-    if body.block.is_some() || body.error.is_some() {
+    if body.error.is_some() {
         return served(link, accepted).map(RootItem::Block);
     }
     check_read_meta(body.meta.as_ref())?;
+    let read = body
+        .meta
+        .as_ref()
+        .map(|m| (m.as_of_seq, m.as_of_root.clone(), m.as_of_slot));
+    if stamp.is_some() && *stamp != read {
+        return Err(contract("store bodies of one answer with two stamps"));
+    }
+    *stamp = read;
+    if body.block.is_some() {
+        if !body.unfinalized_root.is_empty() {
+            return Err(contract(
+                "a store body with a block and an unfinalized root",
+            ));
+        }
+        return served(link, accepted).map(RootItem::Block);
+    }
     let root = <[u8; 32]>::try_from(body.unfinalized_root.as_slice())
         .map_err(|_| contract("a store body with neither a block nor a 32-byte root"))?;
     Ok(RootItem::Unfinalized(root))
@@ -546,29 +572,30 @@ where
 
 /// What `item` makes of each body of `half`'s response `stream`, one at a time as it is read,
 /// each step within `step`. The first failure ends them, and drops the stream.
-fn read_items<S, T, I>(
+fn read_items<S, T, I, F>(
     link: Link,
     stream: S,
     half: Half,
     step: Duration,
-    item: fn(&Link, Accepted<T::Body>) -> Result<I, Failed>,
+    item: F,
 ) -> Pin<Box<dyn Stream<Item = Result<I, Failed>> + Send>>
 where
     S: Stream<Item = Result<T, Status>> + Unpin + Send + 'static,
     T: InFrame + Send + 'static,
     T::Body: Envelopes + Send,
     I: Send + 'static,
+    F: FnMut(&Link, Accepted<T::Body>) -> Result<I, Failed> + Send + 'static,
 {
     let broken = move |e: ipc::ContractError| contract(format!("{}: {}", half.label(), e.detail()));
-    let start = (Reading::Opening(Inbound::from_server(stream)), link);
+    let start = (Reading::Opening(Inbound::from_server(stream)), link, item);
     Box::pin(futures::stream::unfold(
         start,
-        move |(state, link)| async move {
+        move |(state, link, mut item)| async move {
             let mut guarded = match state {
                 Reading::Opening(inbound) => match within(step, link.open(inbound)).await {
                     Ok(Ok(guarded)) => Box::new(guarded),
-                    Ok(Err(e)) => return Some((Err(broken(e)), (Reading::Done, link))),
-                    Err(timeout) => return Some((Err(timeout), (Reading::Done, link))),
+                    Ok(Err(e)) => return Some((Err(broken(e)), (Reading::Done, link, item))),
+                    Err(timeout) => return Some((Err(timeout), (Reading::Done, link, item))),
                 },
                 Reading::Open(guarded) => guarded,
                 Reading::Done => return None,
@@ -583,7 +610,7 @@ where
                 Ok(_) => Reading::Open(guarded),
                 Err(_) => Reading::Done,
             };
-            Some((next, (state, link)))
+            Some((next, (state, link, item)))
         },
     ))
 }
@@ -1253,6 +1280,70 @@ mod tests {
         assert_eq!(tokio::time::Instant::now() - start, step);
         assert!(items.next().await.is_none(), "the half ends with it");
         assert!(dropped.load(Ordering::SeqCst), "the call cancelled");
+    }
+
+    /// #1648: a body of cl-store's `GetBlocksByRoot` answer is a block or a name, never both, and
+    /// every body has the stamp of the one read transaction. An answer that breaks either is `2`
+    /// (`contract`) at that body. `finalized` is of the body, not of the stamp: it may differ.
+    #[tokio::test]
+    async fn by_root_bodies_have_one_shape_and_one_stamp() {
+        use crate::rpc::blocks::testing::at;
+        let link = link();
+        let (b10, b30) = (at(10), at(30));
+        let read = |bodies: Vec<store::GetBlocksByRootResponse>| {
+            let hello = store::GetBlocksByRootResponse::hello(server_hello(&link));
+            let frames = std::iter::once(hello).chain(bodies).map(Ok);
+            let stream = futures::stream::iter(frames.collect::<Vec<_>>());
+            read_by_root(link.clone(), stream, Duration::from_secs(2)).collect::<Vec<_>>()
+        };
+        let block = |seq| root_body(Some(envelope(&b10, seq)), meta(), Vec::new());
+        let named = |meta| root_body(None, meta, b30.root.to_vec());
+        let served = Ok(RootItem::Block(b10.clone()));
+
+        let not_final = meta().map(|m| ReadMeta {
+            finalized: false,
+            ..m
+        });
+        let read_back = read(vec![block(1), named(not_final)]).await;
+        assert_eq!(
+            read_back,
+            [served.clone(), Ok(RootItem::Unfinalized(b30.root))]
+        );
+
+        let both = root_body(Some(envelope(&b10, 1)), meta(), b30.root.to_vec());
+        let failed = read(vec![both, block(2)]).await;
+        assert_eq!(failed.len(), 1, "nothing after it");
+        let failed = failed[0].clone().unwrap_err();
+        assert_eq!(
+            (failed.code, failed.kind),
+            (ResultCode::ServerError, "contract")
+        );
+
+        let seq = meta().map(|m| ReadMeta { as_of_seq: 4, ..m });
+        let root = meta().map(|m| ReadMeta {
+            as_of_root: vec![8; 32],
+            ..m
+        });
+        let slot = meta().map(|m| ReadMeta {
+            as_of_slot: 41,
+            ..m
+        });
+        for other in [seq, root, slot] {
+            for second in [
+                named(other.clone()),
+                root_body(Some(envelope(&b30, 2)), other.clone(), Vec::new()),
+            ] {
+                let items = read(vec![block(1), second]).await;
+                assert_eq!(items.len(), 2, "{other:?}");
+                assert_eq!(items[0], served);
+                let failed = items[1].clone().unwrap_err();
+                assert_eq!(
+                    (failed.code, failed.kind),
+                    (ResultCode::ServerError, "contract"),
+                    "{other:?}"
+                );
+            }
+        }
     }
 
     /// A response stream that yields `frames`, then nothing for good; `dropped` once it is

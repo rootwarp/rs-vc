@@ -22,7 +22,9 @@
 //!    slot, as a ByHead answer takes them: an answer that waits for a permit holds no slot, so one
 //!    IP with its share full cannot take the slots of the other peers. Past the pool or the IP's
 //!    share it waits up to [`STORE_STREAM_WAIT`] and goes on without one. It goes back before the
-//!    first block goes out.
+//!    first block goes out. The pool and the IP's share of it are one with BlocksByHead: walks
+//!    whose peer does not read hold a permit each for as long as the walk is open, so they can
+//!    cost a by-root answer to the same IP, or with the pool full to any, its cl-store half.
 //! 3. **A lookup slot** from the range responder's pool, held while the two halves are read and
 //!    not while the blocks go out, so a slow reader holds none; one past the pool or the share of
 //!    its IP waits up to [`super::blocks::BLOCK_LOOKUP_TIMEOUT`], then is `2` (`busy`).
@@ -30,15 +32,20 @@
 //!    `BlocksByRoot`), the blocks it stores above its finalized slot on any branch, orphans it
 //!    still holds included.
 //! 5. **cl-store for the rest**: one call (store.v1 `GetBlocksByRoot`), the finalized blocks.
-//!    Without a permit the half fails (kind `streams` or `ip_streams`). A root cl-store holds above
-//!    its own finalized slot that cl-chain answered without was finalized by cl-chain meanwhile:
-//!    cl-store is asked once more for those roots.
+//!    Without a permit the half fails (kind `streams` or `ip_streams`). cl-store reads the env that
+//!    cl-chain writes, after cl-chain answered, so its finalized slot is never behind the one
+//!    cl-chain answered with: a block finalized meanwhile is in one half or the other. A root it
+//!    names as unfinalized that cl-chain answered without was imported between the two reads (or
+//!    cl-chain's half failed or was cut). It gets no chunk, as a block imported after the answer,
+//!    and cl-store is not asked again: it would name the root again.
 //! 6. **Request order**: the blocks go out in the order of their roots in the request, each
 //!    decoded by the fork of its slot and sent with the digest of its own epoch. A root neither
 //!    half serves gets no chunk (L1598–1600).
 //!
-//! A half whose call fails, or that answers a root it was not asked for, one twice, or a
-//! block that does not decode by the fork of its slot, adds nothing and is counted in
+//! A half answers each root it was asked for at most once, as a block or (cl-store) as a name, in
+//! the order asked, and each block decodes by the fork of its slot to the block of the root its
+//! envelope names (`hash_tree_root`, computed here: neither service is trusted for it). A half
+//! whose call fails or that breaks this, as far as it is read, adds nothing and is counted in
 //! `rpc_block_lookup_failures_total{half, kind}`: the answer is what the other half found, or
 //! `2: ServerError` if neither found anything, never `3`: a failure says nothing about the block, and
 //! a peer can ban a node for `3`. Each IPC step runs under
@@ -60,7 +67,7 @@
 //! root, and so does one pushed out by a block read later for an earlier root; a full budget
 //! cuts it after its last block. Nothing from the cut on is served or read: each half's
 //! stream, in request order, is dropped at its first block past the cut, which cancels the
-//! call, and cl-store is asked, and asked again, only for roots before the cut. A block whose
+//! call, and cl-store is asked only for roots before the cut. A block whose
 //! chunk alone is over the budget is held alone, as the sink queues it alone, so the first
 //! block found always goes out ("MUST respond with at least one block, if they have it"). A
 //! half that fails takes back the blocks it added, not the cut they made.
@@ -74,7 +81,7 @@ use futures::StreamExt as _;
 use libp2p::PeerId;
 use p2p_wire::rpc::codec::max_response_chunk_len;
 use p2p_wire::rpc::protocols::{Request, Response, ResultCode};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -115,11 +122,6 @@ impl Held {
     /// The place of `root` in the request.
     fn place(&self, root: &[u8; 32]) -> Option<usize> {
         self.wanted.iter().position(|r| r == root)
-    }
-
-    /// Whether `root` is asked for before the cut.
-    fn before_cut(&self, root: &[u8; 32]) -> bool {
-        self.place(root).is_some_and(|at| at < self.cut)
     }
 
     /// The roots before the cut with no block held, in request order.
@@ -171,6 +173,15 @@ impl Held {
     }
 }
 
+/// `block`'s bytes are the block at its root, in the fork of its slot.
+fn check<E: EthSpec>(block: &ServedBlock) -> Result<(), Failed> {
+    if decode::<E>(block)?.0.message_root().0 != block.root {
+        let why = format!("slot {}: a block of another root", block.slot);
+        return Err(Failed::server_error("contract", why));
+    }
+    Ok(())
+}
+
 /// Serves BeaconBlocksByRoot v2 from a [`BlockSource`] (see the module docs).
 #[derive(Clone)]
 pub struct ByRootResponder {
@@ -214,34 +225,41 @@ impl ByRootResponder {
 
     /// `half`'s blocks of `roots` into `held` while they fit, all or none: a failure takes back
     /// what it added. Its stream is read a block at a time and dropped at the first block past
-    /// the cut (see "The send budget"). The roots before the cut it holds unfinalized.
+    /// the cut (see "The send budget").
     async fn ask<E: EthSpec>(
         &self,
         half: Half,
         roots: Vec<[u8; 32]>,
         held: &mut Held,
-    ) -> Result<Vec<[u8; 32]>, Failed> {
+    ) -> Result<(), Failed> {
         let opened = self.source.by_root(half, roots.clone()).await;
         let mut items = opened.map_err(|f| self.failed(half, f))?;
-        let (mut added, mut seen, mut unfinalized) = (Vec::new(), HashSet::new(), Vec::new());
+        let mut added = Vec::new();
+        // The roots an item can still be of: those after the last item's.
+        let mut left = roots.iter();
         let read = loop {
-            let block = match items.next().await {
+            let item = match items.next().await {
                 None => break Ok(()),
                 Some(Err(failed)) => break Err(failed),
-                Some(Ok(RootItem::Unfinalized(root))) => {
-                    if roots.contains(&root) {
-                        unfinalized.push(root);
-                    }
+                Some(Ok(item)) => item,
+            };
+            let root = item.root();
+            if !left.any(|r| *r == root) {
+                let why = "a root not asked for, twice, or out of the order asked";
+                break Err(Failed::server_error("contract", why));
+            }
+            let block = match item {
+                RootItem::Block(block) => block,
+                RootItem::Unfinalized(_) => {
+                    tracing::debug!(
+                        half = half.label(),
+                        "a root held above finality: not served"
+                    );
                     continue;
                 }
-                Some(Ok(RootItem::Block(block))) => block,
             };
-            if let Err(failed) = decode::<E>(&block) {
+            if let Err(failed) = check::<E>(&block) {
                 break Err(failed);
-            }
-            if !roots.contains(&block.root) || !seen.insert(block.root) {
-                let why = "a block of a root not asked for, or twice";
-                break Err(Failed::server_error("contract", why));
             }
             match held.hold(block) {
                 Some(at) => added.push(at),
@@ -254,31 +272,18 @@ impl ByRootResponder {
             held.take_back(&added);
             return Err(self.failed(half, failed));
         }
-        unfinalized.retain(|root| held.before_cut(root));
-        Ok(unfinalized)
+        Ok(())
     }
 
-    /// cl-store's blocks of `misses` into `held`, under `permit`: once more for the roots it holds
-    /// unfinalized if `retry`.
+    /// cl-store's blocks of `misses` into `held`, under `permit`.
     async fn ask_store<E: EthSpec>(
         &self,
         permit: Result<StreamPermit, Failed>,
         misses: Vec<[u8; 32]>,
-        retry: bool,
         held: &mut Held,
     ) -> Result<(), Failed> {
         let _permit = permit.map_err(|f| self.failed(Half::Store, f))?;
-        let unfinalized = self.ask::<E>(Half::Store, misses, held).await?;
-        if !retry || unfinalized.is_empty() {
-            return Ok(());
-        }
-        tracing::debug!(
-            roots = unfinalized.len(),
-            "finality moved during a by-root answer: cl-store asked once more"
-        );
-        self.ask::<E>(Half::Store, unfinalized, held)
-            .await
-            .map(drop)
+        self.ask::<E>(Half::Store, misses, held).await
     }
 
     /// The answer to `roots` from a peer at `ip` into `out` (see the module docs).
@@ -304,12 +309,12 @@ impl ByRootResponder {
             .ask::<E>(Half::Chain, held.wanted.clone(), &mut held)
             .await;
         let misses = held.misses();
-        let mut failure = chain.as_ref().err().cloned();
+        let mut failure = chain.err();
         if misses.is_empty() {
             drop(permit);
         } else {
-            let store = self.ask_store::<E>(permit, misses, chain.is_ok(), &mut held);
-            failure = failure.or(store.await.err());
+            let store = self.ask_store::<E>(permit, misses, &mut held).await;
+            failure = failure.or(store.err());
         }
         // Every block is read: the rest waits on the peer.
         drop(slot);
