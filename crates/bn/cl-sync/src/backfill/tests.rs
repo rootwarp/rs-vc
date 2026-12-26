@@ -31,6 +31,7 @@ use tokio::sync::{mpsc, Notify};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::service::Routes;
 use tonic::{Request, Response, Status, Streaming};
+use tree_hash::TreeHash;
 
 /// Gloas on the fixture schedule, then 64 mainnet epochs.
 const CHECKPOINT: u64 = 353_024 * SLOTS_PER_EPOCH;
@@ -133,13 +134,49 @@ fn sidecar(slot: u64, index: u64) -> Vec<u8> {
     bytes
 }
 
+fn fulu_block(slot: u64) -> consensus_types::fulu::SignedBeaconBlock<Mainnet> {
+    let mut block = p2p_wire::testkit::fulu_block::<Mainnet>(slot);
+    block.message.body.blob_kzg_commitments = vec![[0x11; 48]].try_into().unwrap();
+    block
+}
+
+fn fulu_sidecar(slot: u64, index: u64, _root: Root) -> (Vec<u8>, [u8; 32]) {
+    let block = fulu_block(slot);
+    let sidecar = consensus_types::fulu::DataColumnSidecar::<Mainnet> {
+        index,
+        column: vec![FixedVector::default(); 1].try_into().unwrap(),
+        kzg_commitments: vec![[0x11; 48]; 1].try_into().unwrap(),
+        kzg_proofs: vec![[0u8; 48]; 1].try_into().unwrap(),
+        signed_block_header: consensus_types::common::SignedBeaconBlockHeader {
+            message: consensus_types::common::BeaconBlockHeader {
+                slot,
+                proposer_index: block.message.proposer_index,
+                parent_root: block.message.parent_root,
+                state_root: block.message.state_root,
+                body_root: block.message.body.tree_hash_root(),
+            },
+            signature: block.signature,
+        },
+        kzg_commitments_inclusion_proof: consensus_types::fulu::kzg_commitments_inclusion_proof(
+            &block.message.body,
+        ),
+    };
+    let header = sidecar.signed_block_header.message.tree_hash_root().0;
+    (sidecar.as_ssz_bytes(), header)
+}
+
 fn envelope(link: &Link, slot: u64, index: u64, seq: u64) -> Envelope {
+    let ssz = if slot < CHECKPOINT {
+        fulu_sidecar(slot, index, Root::ZERO).0
+    } else {
+        sidecar(slot, index)
+    };
     Envelope {
         fork_digest: link.fork_digest_at_slot(slot).unwrap().to_vec(),
         slot,
         payload_type: PayloadType::DataColumnSidecar as i32,
         seq,
-        ssz: sidecar(slot, index),
+        ssz,
         ..Default::default()
     }
 }
@@ -590,6 +627,7 @@ fn window() -> Result<Job, Error> {
                     root: [0; 32],
                     parent: [0; 32],
                     commitments: vec![commitment],
+                    signature: [0; 96],
                 },
             )
         })
@@ -814,6 +852,7 @@ async fn a_failed_round_keeps_the_imported_columns() {
         root: [0; 32],
         parent: [0; 32],
         commitments: vec![[0x11; 48]],
+        signature: [0; 96],
     };
     let blocks = BTreeMap::from([(CHECKPOINT, block.clone()), (CHECKPOINT + 2, block)]);
     let job = Job::new(CHECKPOINT, [COLUMNS[0]], blocks).unwrap();
@@ -920,6 +959,7 @@ fn resumed_progress_keeps_a_new_head_slot_incomplete() {
         root: [0; 32],
         parent: [0; 32],
         commitments: vec![[0x11; 48]],
+        signature: [0; 96],
     };
     let next = Job::new(
         CHECKPOINT,
@@ -967,6 +1007,7 @@ fn one_block_map() -> BTreeMap<u64, KnownBlock> {
             root: [0; 32],
             parent: [0; 32],
             commitments: vec![[0x11; 48]],
+            signature: [0; 96],
         },
     )])
 }
@@ -1006,6 +1047,7 @@ async fn a_missed_slot_does_not_freeze_the_claim() {
         root: [0; 32],
         parent: [0; 32],
         commitments: vec![[0x11; 48]],
+        signature: [0; 96],
     };
     let blocks = BTreeMap::from([0u64, 1, 2, 4, 5].map(|n| (CHECKPOINT + n, block.clone())));
     let job = Job::new(CHECKPOINT, [COLUMNS[0]], blocks).unwrap();
@@ -1083,4 +1125,59 @@ fn an_import_over_the_frame_cap_is_split() {
     let second = super::import_chunk(&mut ready);
     assert_eq!(second.len(), 1);
     assert!(ready.is_empty());
+}
+
+/// A backfill round fills the last Fulu slot and the first Gloas slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backfill_round_crosses_the_fulu_gloas_boundary() {
+    let fulu_slot = CHECKPOINT - 1;
+    let fulu = fulu_block(fulu_slot);
+    let (_, fulu_root) = fulu_sidecar(fulu_slot, COLUMNS[0], Root::ZERO);
+    let commitment = [0x11u8; 48];
+    let blocks = BTreeMap::from([
+        (
+            fulu_slot,
+            KnownBlock {
+                root: fulu_root,
+                parent: [0; 32],
+                commitments: vec![commitment],
+                signature: fulu.signature,
+            },
+        ),
+        (
+            CHECKPOINT,
+            KnownBlock {
+                root: [0; 32],
+                parent: fulu_root,
+                commitments: vec![commitment],
+                signature: [0; 96],
+            },
+        ),
+    ]);
+    let job = Job::new(fulu_slot, COLUMNS, blocks).unwrap();
+    let link = v1_link();
+    let state = Arc::new(State::new(link.clone(), HashSet::new()));
+    let conn = serve(Arc::clone(&state)).await;
+    let progress = run::<Mainnet, _>(
+        &job,
+        Progress::start(&job),
+        &link,
+        &NetworkCaps::PRESET_BOUND,
+        conn.transport,
+        "a",
+    )
+    .await
+    .expect("the round across the fork completes");
+    assert_eq!(
+        progress.earliest_available_slot, fulu_slot,
+        "the claim drops into the Fulu slot"
+    );
+    for slot in [fulu_slot, CHECKPOINT] {
+        for index in COLUMNS {
+            assert!(
+                progress.imported.contains(&(slot, index)),
+                "slot {slot} column {index} is imported"
+            );
+        }
+    }
 }

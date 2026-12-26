@@ -4,7 +4,7 @@
 
 use std::{borrow::Cow, ops::ControlFlow};
 
-use consensus_types::{forked::SignedBeaconBlock, EthSpec, ForkSchedule};
+use consensus_types::{forked::SignedBeaconBlock, EthSpec, ForkName, ForkSchedule};
 use libmdbx::WriteFlags;
 
 use crate::{
@@ -134,6 +134,54 @@ pub fn bid_has_blobs(ssz: &[u8]) -> Option<bool> {
     // The only list of the bid, so it ends with the bid.
     let commitments = bid.checked_add(offset(ssz, bid.checked_add(BID_COMMITMENTS_AT)?)?)?;
     Some(commitments < end)
+}
+
+/// The blob commitments of a stored Fulu or Gloas block.
+///
+/// A Fulu block keeps them on `body.blob_kzg_commitments`. A Gloas block keeps them on the
+/// execution payload bid. `None` when the bytes are not a block of either fork.
+#[must_use]
+pub fn blob_commitments<E: EthSpec>(ssz: &[u8]) -> Option<Vec<[u8; 48]>> {
+    let copy = |commitment: &[u8]| {
+        let mut bytes = [0u8; 48];
+        bytes.copy_from_slice(commitment);
+        bytes
+    };
+    if let Ok(SignedBeaconBlock::Gloas(block)) =
+        SignedBeaconBlock::<E>::from_ssz_bytes_for_fork(ssz, ForkName::Gloas)
+    {
+        return Some(
+            block
+                .message
+                .body
+                .signed_execution_payload_bid
+                .message
+                .blob_kzg_commitments
+                .iter()
+                .map(|commitment| copy(commitment.as_ref()))
+                .collect(),
+        );
+    }
+    let SignedBeaconBlock::Fulu(block) =
+        SignedBeaconBlock::<E>::from_ssz_bytes_for_fork(ssz, ForkName::Fulu).ok()?
+    else {
+        return None;
+    };
+    Some(
+        block
+            .message
+            .body
+            .blob_kzg_commitments
+            .iter()
+            .map(|commitment| copy(commitment.as_ref()))
+            .collect(),
+    )
+}
+
+/// Whether a stored Fulu or Gloas block has blob commitments.
+#[must_use]
+pub fn has_blobs<E: EthSpec>(ssz: &[u8]) -> Option<bool> {
+    blob_commitments::<E>(ssz).map(|commitments| !commitments.is_empty())
 }
 
 /// The offset at `at` of `ssz`.
@@ -311,5 +359,104 @@ mod tests {
             blocks.keys().map(|k| k.1).collect::<BTreeSet<_>>(),
             index.keys().copied().collect()
         );
+    }
+
+    fn gloas_ssz(blobs: usize) -> Vec<u8> {
+        let block = consensus_types::gloas::SignedBeaconBlock::<E> {
+            message: consensus_types::gloas::BeaconBlock {
+                slot: 32,
+                proposer_index: 1,
+                parent_root: [1; 32].into(),
+                state_root: [2; 32].into(),
+                body: consensus_types::gloas::BeaconBlockBody {
+                    randao_reveal: [0x11; 96],
+                    eth1_data: consensus_types::gloas::Eth1Data {
+                        deposit_root: [4; 32].into(),
+                        deposit_count: 5,
+                        block_hash: [6; 32].into(),
+                    },
+                    graffiti: [0x20; 32].into(),
+                    proposer_slashings: Default::default(),
+                    attester_slashings: Default::default(),
+                    attestations: Default::default(),
+                    deposits: Default::default(),
+                    voluntary_exits: Default::default(),
+                    sync_aggregate: consensus_types::gloas::SyncAggregate {
+                        sync_committee_bits: ssz_types::BitVector::new(),
+                        sync_committee_signature: [0xc0; 96],
+                    },
+                    bls_to_execution_changes: Default::default(),
+                    signed_execution_payload_bid:
+                        consensus_types::gloas::SignedExecutionPayloadBid {
+                            message: consensus_types::gloas::ExecutionPayloadBid {
+                                parent_block_hash: [0x30; 32].into(),
+                                parent_block_root: [0x31; 32].into(),
+                                block_hash: [0x32; 32].into(),
+                                prev_randao: [0x33; 32].into(),
+                                fee_recipient: alloy_primitives::Address::repeat_byte(0x34),
+                                gas_limit: 35,
+                                builder_index: 36,
+                                slot: 32,
+                                value: 37,
+                                execution_payment: 38,
+                                blob_kzg_commitments: vec![[0xc0; 48]; blobs].try_into().unwrap(),
+                                execution_requests_root: [0x39; 32].into(),
+                            },
+                            signature: [0x22; 96],
+                        },
+                    payload_attestations: Default::default(),
+                    parent_execution_requests: consensus_types::gloas::ExecutionRequests {
+                        deposits: Default::default(),
+                        withdrawals: Default::default(),
+                        consolidations: Default::default(),
+                        builder_deposits: Default::default(),
+                        builder_exits: Default::default(),
+                    },
+                },
+            },
+            signature: [0x22; 96],
+        };
+        block.as_ssz_bytes()
+    }
+
+    /// A Fulu block reports the commitments on its body, and a Gloas block those of its bid.
+    #[test]
+    fn blob_commitments_cover_fulu_and_gloas_blocks() {
+        let mut fulu = fulu_block(12, [1; 32], 3);
+        fulu.message.body.blob_kzg_commitments = vec![[0xab; 48]].try_into().unwrap();
+        let fulu_ssz = fulu.as_ssz_bytes();
+        assert_eq!(
+            blob_commitments::<E>(&fulu_ssz),
+            Some(vec![[0xab; 48]]),
+            "a Fulu block keeps blob commitments on the body"
+        );
+        assert_eq!(
+            has_blobs::<E>(&fulu_ssz),
+            Some(true),
+            "a Fulu block with commitments has blobs"
+        );
+
+        let empty = fulu_block(12, [1; 32], 3).as_ssz_bytes();
+        assert_eq!(
+            blob_commitments::<E>(&empty),
+            Some(Vec::new()),
+            "a Fulu block with no commitments has an empty list"
+        );
+        assert_eq!(
+            has_blobs::<E>(&empty),
+            Some(false),
+            "a Fulu block with no commitments has no blobs"
+        );
+
+        let gloas = gloas_ssz(1);
+        assert_eq!(
+            blob_commitments::<E>(&gloas),
+            Some(vec![[0xc0; 48]]),
+            "a Gloas block keeps blob commitments on the bid"
+        );
+        assert_eq!(has_blobs::<E>(&gloas), Some(true));
+        assert_eq!(has_blobs::<E>(&gloas_ssz(0)), Some(false));
+        assert_eq!(blob_commitments::<E>(&fulu_ssz[..20]), None, "truncated bytes are not a block");
+        assert_eq!(has_blobs::<E>(&[0u8; 7]), None);
     }
 }

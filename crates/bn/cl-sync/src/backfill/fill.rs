@@ -53,16 +53,15 @@ use crate::range::peers::{PeerId, PeerView};
 use crate::range::validate::RangeFault;
 use crate::sync_loop::{chain_status, Report, SyncLoop, Waits};
 use consensus_types::caps::NetworkCaps;
-use consensus_types::gloas::SignedBeaconBlock;
+use consensus_types::forked::SignedBeaconBlock;
 use consensus_types::primitives::Slot;
-use consensus_types::EthSpec;
+use consensus_types::{EthSpec, ForkName};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::chain::import_service_client::ImportServiceClient;
 use ethswarm_proto::common::{Envelope, ErrorCode};
 use ethswarm_proto::sync::SyncState;
 use ipc::ContractError;
 use pb::import_failed_item::Item;
-use ssz::Decode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::future::Future;
@@ -711,29 +710,53 @@ struct ColumnHold {
     leading: Option<LeadingGap>,
 }
 
-/// The root and the blob commitments of one Gloas block.
+/// The root and the blob commitments of one Fulu or Gloas block.
 fn known_of<E: EthSpec>(envelope: &Envelope) -> Option<KnownBlock> {
-    let block = SignedBeaconBlock::<E>::from_ssz_bytes(&envelope.ssz).ok()?;
-    if block.message.slot != envelope.slot {
+    let copy = |commitment: &[u8]| {
+        let mut bytes = [0u8; 48];
+        bytes.copy_from_slice(commitment);
+        bytes
+    };
+    let slot = SignedBeaconBlock::<E>::peek_slot(&envelope.ssz).ok()?;
+    if slot != envelope.slot {
         return None;
     }
+    if let Ok(SignedBeaconBlock::Gloas(block)) =
+        SignedBeaconBlock::<E>::from_ssz_bytes_for_fork(&envelope.ssz, ForkName::Gloas)
+    {
+        let commitments = block
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .blob_kzg_commitments
+            .iter()
+            .map(|commitment| copy(commitment.as_ref()))
+            .collect();
+        return Some(KnownBlock {
+            root: block.message.tree_hash_root().0,
+            parent: block.message.parent_root.0,
+            commitments,
+            signature: block.signature,
+        });
+    }
+    let SignedBeaconBlock::Fulu(block) =
+        SignedBeaconBlock::<E>::from_ssz_bytes_for_fork(&envelope.ssz, ForkName::Fulu).ok()?
+    else {
+        return None;
+    };
     let commitments = block
         .message
         .body
-        .signed_execution_payload_bid
-        .message
         .blob_kzg_commitments
         .iter()
-        .map(|commitment| {
-            let mut bytes = [0u8; 48];
-            bytes.copy_from_slice(commitment.as_ref());
-            bytes
-        })
+        .map(|commitment| copy(commitment.as_ref()))
         .collect();
     Some(KnownBlock {
         root: block.message.tree_hash_root().0,
         parent: block.message.parent_root.0,
         commitments,
+        signature: block.signature,
     })
 }
 
@@ -791,6 +814,8 @@ fn judge(answer: &pb::ImportBatchResponseBody, sent: usize) -> Result<(), Refuse
 mod tests {
     use super::*;
     use ethswarm_proto::common;
+    use ssz::Encode;
+    use tree_hash::TreeHash;
 
     fn blocks(sizes: &[usize]) -> Vec<Envelope> {
         let block = |(slot, bytes): (u64, &usize)| Envelope {
@@ -807,6 +832,7 @@ mod tests {
             root: [1; 32],
             parent: [0; 32],
             commitments: vec![[2; 48]],
+            signature: [0; 96],
         };
         let mut hold = ColumnHold::default();
         let reached = take_block_answer(
@@ -853,11 +879,13 @@ mod tests {
             root: [1; 32],
             parent: [0; 32],
             commitments: vec![[2; 48]],
+            signature: [0; 96],
         };
         let high = KnownBlock {
             root: [4; 32],
             parent: [9; 32],
             commitments: vec![[2; 48]],
+            signature: [0; 96],
         };
         let mut hold = ColumnHold::default();
         let reached = take_block_answer(
@@ -896,6 +924,7 @@ mod tests {
                     root: [1; 32],
                     parent: [0; 32],
                     commitments: vec![[2; 48]],
+                    signature: [0; 96],
                 },
             )]),
         )
@@ -936,11 +965,13 @@ mod tests {
             root: [1; 32],
             parent: [8; 32],
             commitments: vec![[2; 48]],
+            signature: [0; 96],
         };
         let head = KnownBlock {
             root: [4; 32],
             parent: [1; 32],
             commitments: vec![[2; 48]],
+            signature: [0; 96],
         };
         let mut hold = ColumnHold::default();
         let blocks = BTreeMap::from([(11, first), (14, head)]);
@@ -969,11 +1000,13 @@ mod tests {
             root: [1; 32],
             parent: [0; 32],
             commitments: vec![[2; 48]],
+            signature: [0; 96],
         };
         let head = KnownBlock {
             root: [4; 32],
             parent: [1; 32],
             commitments: vec![[2; 48]],
+            signature: [0; 96],
         };
         let mut hold = ColumnHold::default();
         let reached = take_block_answer(
@@ -993,16 +1026,19 @@ mod tests {
             root: [8; 32],
             parent: [0; 32],
             commitments: vec![],
+            signature: [0; 96],
         };
         let first = KnownBlock {
             root: [1; 32],
             parent: [8; 32],
             commitments: vec![[2; 48]],
+            signature: [0; 96],
         };
         let head = KnownBlock {
             root: [4; 32],
             parent: [1; 32],
             commitments: vec![[2; 48]],
+            signature: [0; 96],
         };
         let mut hold = ColumnHold::default();
         let reached = take_block_answer(
@@ -1025,21 +1061,25 @@ mod tests {
             root: [8; 32],
             parent: [0; 32],
             commitments: vec![],
+            signature: [0; 96],
         };
         let nearer = KnownBlock {
             root: [9; 32],
             parent: [8; 32],
             commitments: vec![],
+            signature: [0; 96],
         };
         let first = KnownBlock {
             root: [1; 32],
             parent: [8; 32],
             commitments: vec![[2; 48]],
+            signature: [0; 96],
         };
         let head = KnownBlock {
             root: [4; 32],
             parent: [1; 32],
             commitments: vec![[2; 48]],
+            signature: [0; 96],
         };
         let mut hold = ColumnHold::default();
         let reached = take_block_answer(
@@ -1062,11 +1102,13 @@ mod tests {
             root: [1; 32],
             parent: [8; 32],
             commitments: vec![[2; 48]],
+            signature: [0; 96],
         };
         let head = KnownBlock {
             root: [4; 32],
             parent: [1; 32],
             commitments: vec![[2; 48]],
+            signature: [0; 96],
         };
         let blocks = BTreeMap::from([(40, first), (48, head)]);
         let mut hold = ColumnHold::default();
@@ -1089,11 +1131,13 @@ mod tests {
             root: [4; 32],
             parent: [7; 32],
             commitments: vec![[2; 48]],
+            signature: [0; 96],
         };
         let head = KnownBlock {
             root: [5; 32],
             parent: [4; 32],
             commitments: vec![[2; 48]],
+            signature: [0; 96],
         };
         let mut hold = ColumnHold::default();
         let reached = take_block_answer(
@@ -1247,5 +1291,60 @@ mod tests {
         assert_eq!([(); 7].map(|()| next()), [10, 20, 40, 80, 160, 300, 300]);
         backoff.reset();
         assert_eq!(backoff.next().as_secs(), 10);
+    }
+
+    fn block_envelope(slot: u64, ssz: Vec<u8>) -> Envelope {
+        Envelope {
+            slot,
+            ssz,
+            ..Default::default()
+        }
+    }
+
+    /// A stored Fulu block yields its body commitments, and a Gloas block those of its bid.
+    #[test]
+    fn known_of_reads_fulu_and_gloas_blob_commitments() {
+        let mut fulu = p2p_wire::testkit::fulu_block::<consensus_types::Minimal>(12);
+        fulu.message.body.blob_kzg_commitments = vec![[0xab; 48]].try_into().unwrap();
+        let known = known_of::<consensus_types::Minimal>(&block_envelope(12, fulu.as_ssz_bytes()))
+            .expect("a Fulu block is a known block");
+        assert_eq!(
+            known.commitments,
+            vec![[0xab; 48]],
+            "Fulu commitments come from the block body"
+        );
+        assert_eq!(known.root, fulu.message.tree_hash_root().0);
+        assert_eq!(known.parent, fulu.message.parent_root.0);
+        assert_eq!(
+            known.signature, fulu.signature,
+            "a Fulu known block keeps the signature of the stored block"
+        );
+
+        let mut gloas = p2p_wire::testkit::gloas_block::<consensus_types::Minimal>(32);
+        gloas
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .blob_kzg_commitments = vec![[0xcd; 48]].try_into().unwrap();
+        let known = known_of::<consensus_types::Minimal>(&block_envelope(32, gloas.as_ssz_bytes()))
+            .expect("a Gloas block is a known block");
+        assert_eq!(
+            known.commitments,
+            vec![[0xcd; 48]],
+            "Gloas commitments come from the bid"
+        );
+
+        let empty = p2p_wire::testkit::fulu_block::<consensus_types::Minimal>(13);
+        let known = known_of::<consensus_types::Minimal>(&block_envelope(13, empty.as_ssz_bytes()))
+            .expect("a Fulu block with no blobs is still known");
+        assert!(
+            known.commitments.is_empty(),
+            "a Fulu block with no commitments schedules no column"
+        );
+        assert!(
+            known_of::<consensus_types::Minimal>(&block_envelope(12, vec![0; 8])).is_none(),
+            "bytes that are not a block are refused"
+        );
     }
 }

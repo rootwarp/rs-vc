@@ -14,9 +14,11 @@ use crate::macros::container;
 use crate::preset::{EthSpec, JustificationBitsLength};
 use crate::primitives::*;
 use milhouse::{List, Vector};
+use sha2::{Digest, Sha256};
 use ssz::{BitList, BitVector};
 use ssz_types::typenum::U1;
 use ssz_types::{FixedVector, VariableList};
+use tree_hash::TreeHash;
 
 /// `Transaction` (Bellatrix): an opaque EL transaction.
 pub type Transaction<E> = VariableList<u8, <E as EthSpec>::MaxBytesPerTransaction>;
@@ -205,6 +207,74 @@ container! {
     }
 }
 
+/// Generalized index of `blob_kzg_commitments` in a Fulu `BeaconBlockBody`.
+///
+/// The body has 13 fields, padded to 16, so the index is `16 + 11`.
+pub const KZG_COMMITMENTS_GINDEX: u64 = 27;
+
+fn hash_pair(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(left);
+    hasher.update(right);
+    hasher.finalize().into()
+}
+
+fn root32(root: Root) -> [u8; 32] {
+    root.0
+}
+
+/// The Merkle branch of `body.blob_kzg_commitments` under `body.tree_hash_root()`.
+#[must_use]
+pub fn kzg_commitments_inclusion_proof<E: EthSpec>(
+    body: &BeaconBlockBody<E>,
+) -> KZGCommitmentsInclusionProof<E> {
+    let mut level = vec![
+        root32(body.randao_reveal.tree_hash_root()),
+        root32(body.eth1_data.tree_hash_root()),
+        root32(body.graffiti.tree_hash_root()),
+        root32(body.proposer_slashings.tree_hash_root()),
+        root32(body.attester_slashings.tree_hash_root()),
+        root32(body.attestations.tree_hash_root()),
+        root32(body.deposits.tree_hash_root()),
+        root32(body.voluntary_exits.tree_hash_root()),
+        root32(body.sync_aggregate.tree_hash_root()),
+        root32(body.execution_payload.tree_hash_root()),
+        root32(body.bls_to_execution_changes.tree_hash_root()),
+        root32(body.blob_kzg_commitments.tree_hash_root()),
+        root32(body.execution_requests.tree_hash_root()),
+    ];
+    level.resize(16, [0; 32]);
+    let mut index = 11usize;
+    let mut branch = Vec::with_capacity(4);
+    for _ in 0..4 {
+        branch.push(Root::from(level[index ^ 1]));
+        level = level.chunks(2).map(|pair| hash_pair(pair[0], pair[1])).collect();
+        index /= 2;
+    }
+    branch.try_into().expect("the proof depth is 4")
+}
+
+/// Whether `proof` binds `commitments` to `body_root` (`fulu/das-core.md`).
+#[must_use]
+pub fn verify_kzg_commitments_inclusion_proof<E: EthSpec>(
+    commitments: &BlobKZGCommitments<E>,
+    proof: &KZGCommitmentsInclusionProof<E>,
+    body_root: Root,
+) -> bool {
+    let depth = proof.len();
+    if depth != 4 {
+        return false;
+    }
+    let mut value = root32(commitments.tree_hash_root());
+    let mut index = KZG_COMMITMENTS_GINDEX;
+    for sibling in proof.iter() {
+        let sibling = root32(*sibling);
+        value = if index % 2 == 1 { hash_pair(sibling, value) } else { hash_pair(value, sibling) };
+        index /= 2;
+    }
+    Root::from(value) == body_root
+}
+
 container! {
     /// `BeaconBlock`.
     BeaconBlock<E> {
@@ -264,5 +334,84 @@ container! {
         pending_partial_withdrawals: List<PendingPartialWithdrawal, E::PendingPartialWithdrawalsLimit>,
         pending_consolidations: List<PendingConsolidation, E::PendingConsolidationsLimit>,
         proposer_lookahead: Vector<ValidatorIndex, E::ProposerLookaheadLength>,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Minimal;
+
+    fn body_with_commitment() -> BeaconBlockBody<Minimal> {
+        BeaconBlockBody {
+            randao_reveal: [0xaa; 96],
+            eth1_data: Eth1Data {
+                deposit_root: Root::repeat_byte(4),
+                deposit_count: 5,
+                block_hash: Root::repeat_byte(6),
+            },
+            graffiti: Root::repeat_byte(0x20),
+            proposer_slashings: Default::default(),
+            attester_slashings: Default::default(),
+            attestations: Default::default(),
+            deposits: Default::default(),
+            voluntary_exits: Default::default(),
+            sync_aggregate: SyncAggregate {
+                sync_committee_bits: BitVector::new(),
+                sync_committee_signature: [0xaa; 96],
+            },
+            execution_payload: ExecutionPayload {
+                parent_hash: Root::repeat_byte(7),
+                fee_recipient: Default::default(),
+                state_root: Root::repeat_byte(9),
+                receipts_root: Root::repeat_byte(10),
+                logs_bloom: FixedVector::default(),
+                prev_randao: Root::repeat_byte(11),
+                block_number: 12,
+                gas_limit: 13,
+                gas_used: 14,
+                timestamp: 15,
+                extra_data: Default::default(),
+                base_fee_per_gas: Default::default(),
+                block_hash: Root::repeat_byte(17),
+                transactions: Default::default(),
+                withdrawals: Default::default(),
+                blob_gas_used: 18,
+                excess_blob_gas: 19,
+            },
+            bls_to_execution_changes: Default::default(),
+            blob_kzg_commitments: vec![[0xab; 48]].try_into().unwrap(),
+            execution_requests: ExecutionRequests {
+                deposits: Default::default(),
+                withdrawals: Default::default(),
+                consolidations: Default::default(),
+            },
+        }
+    }
+
+    /// The branch of a Fulu body binds its commitments to the body root.
+    #[test]
+    fn a_fulu_commitments_proof_matches_the_body_root() {
+        // kat_exempt: this test checks the Fulu inclusion-proof branch, not a spec container root
+        let body = body_with_commitment();
+        let proof = kzg_commitments_inclusion_proof(&body);
+        assert!(
+            verify_kzg_commitments_inclusion_proof::<Minimal>(
+                &body.blob_kzg_commitments,
+                &proof,
+                body.tree_hash_root(),
+            ),
+            "the inclusion proof of a Fulu body must match the body root"
+        );
+        let mut bad = proof;
+        bad[0] = Root::repeat_byte(0xff);
+        assert!(
+            !verify_kzg_commitments_inclusion_proof::<Minimal>(
+                &body.blob_kzg_commitments,
+                &bad,
+                body.tree_hash_root(),
+            ),
+            "an inclusion proof that is not the branch of the body must fail"
+        );
     }
 }
